@@ -11,10 +11,12 @@ WORKDIR /app
 ARG PIP_INDEX_URL=https://pypi.org/simple
 
 # 先复制依赖文件，利用 Docker 缓存层
-COPY requirements.txt .
+COPY requirements.* ./
 RUN apt-get update \
     && apt-get install -y --no-install-recommends build-essential \
-    && pip install --no-cache-dir --index-url "$PIP_INDEX_URL" -r requirements.txt \
+    && set -- -r requirements.txt \
+    && if [ -f requirements.lock ]; then set -- "$@" -c requirements.lock; fi \
+    && python -m pip install --no-cache-dir --index-url "$PIP_INDEX_URL" "$@" \
     && apt-get purge -y --auto-remove build-essential \
     && rm -rf /var/lib/apt/lists/*
 

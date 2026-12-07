@@ -12,6 +12,37 @@ permissions:
   contents: read
 
 jobs:
+  dependency-audit:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - resolution: declared
+            python: "3.13"
+          - resolution: locked
+            python: "3.11"
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.source_sha }}
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Audit resolved framework dependencies
+        env:
+          RESOLUTION: ${{ matrix.resolution }}
+        run: |
+          args=(-r requirements.txt)
+          if [[ "$RESOLUTION" == locked ]]; then
+            [[ -f requirements.lock ]] || exit 0
+            args+=(-c requirements.lock)
+          fi
+          python -m pip install pip-audit
+          python -m venv audit-env
+          audit-env/bin/python -m pip install "${args[@]}"
+          audit-env/bin/python -m pip freeze > resolved.txt
+          pip-audit -r resolved.txt --no-deps --disable-pip
+
   check:
     runs-on: ubuntu-latest
     steps:
