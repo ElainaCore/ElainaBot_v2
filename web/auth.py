@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 from aiohttp import web
 
 from core.base.config import cfg
+from core.plugin.bot_scope import current_plugin_scope, use_plugin_scope
 from web.response import error
 
 _BAN_DURATION = 43200
@@ -386,13 +387,18 @@ def authorize_request(request: web.Request):
 
 def require_auth(handler):
     """要求请求已登录。"""
+    # 兼容在加载时通过 require_auth 将面板处理器直接注册到 aiohttp 的插件。
+    scope = current_plugin_scope()
 
     @wraps(handler)
     async def wrapped(request):
         denied = authorize_request(request)
         if denied is not None:
             return denied
-        return await handler(request)
+        if scope is None:
+            return await handler(request)
+        with use_plugin_scope(scope):
+            return await handler(request)
 
     return wrapped
 

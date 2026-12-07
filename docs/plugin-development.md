@@ -210,6 +210,10 @@ bot_config = cfg.get_bot_config(event.appid)
 server_port = cfg.get('settings', 'server.port', 5200)
 ~~~
 
+面板「插件」中的「可用机器人」同时控制事件接收和机器人查询。例如，框架配置了 A、B 两个机器人，某插件只勾选 A，那么该插件的 `cfg.get_bot_configs()` 只列出 A，`cfg.get_bot_config(B)` 和 `get_app().get_bot(B)` 都返回 `None`。处理器、拦截器、加载与卸载钩子以及插件注册的 Web 路由遵循同一设置。
+
+普通插件文件优先使用自己的绑定，没有单独设置时继承目录绑定。包式插件使用目录绑定。未设置绑定时可使用全部机器人。保存后，插件下一次查询就会使用新范围，包括已启动的异步任务。自行创建线程或专用线程池时，用 `contextvars.copy_context().run` 将当前插件上下文传入工作线程。
+
 未 @ 消息由每个机器人配置中的 `non_at_message` 控制：
 
 ~~~yaml

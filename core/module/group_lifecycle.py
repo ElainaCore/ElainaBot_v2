@@ -12,6 +12,7 @@ from uuid import uuid4
 from core.base.tasks import spawn
 from core.message.event import GROUP_JOIN_REQUEST, GROUP_MSG_RECEIVE, GROUP_MSG_REJECT, GROUP_TYPES, INTERACTION_CREATE, SUBSCRIBE_MESSAGE_STATUS
 from core.module.connection_status import ConnectionContext
+from core.plugin.bot_scope import bot_is_visible, current_allowed_bots, current_plugin_scope, use_plugin_scope
 
 GROUP_LIFECYCLE_API_VERSION = 1
 GROUP_LIFECYCLE_TYPES = frozenset({'GROUP_MEMBER_ADD', 'GROUP_MEMBER_REMOVE', 'GROUP_ADD_ROBOT', 'GROUP_DEL_ROBOT'})
@@ -84,6 +85,7 @@ class GroupLifecycleSubscription:
         self.timeout = timeout
         self._manager = manager
         self._callback = callback
+        self._plugin_scope = current_plugin_scope()
         self._closed = asyncio.Event()
         self._close_status = None
         self._history: deque[GroupLifecycleResult] = deque(maxlen=100)
@@ -96,7 +98,8 @@ class GroupLifecycleSubscription:
 
     @property
     def results(self) -> tuple[GroupLifecycleResult, ...]:
-        return tuple(self._history)
+        allowed = current_allowed_bots()
+        return tuple(r for r in self._history if allowed is None or r.event.appid in allowed)
 
     def cancel(self):
         """幂等取消订阅；在途调用返回 unsubscribed 结果。"""
@@ -110,7 +113,13 @@ class GroupLifecycleSubscription:
             for task in self._running.values():
                 task.cancel()
 
+    def _accepts(self, appid):
+        with use_plugin_scope(self._plugin_scope):
+            return (self.appid is None or self.appid == appid) and bot_is_visible(appid)
+
     async def _invoke(self, event):
+        if not self._accepts(event.appid):
+            return None
         started = time.monotonic()
         status, error = self._close_status, None
         key = (event.appid, event.group_openid)
@@ -122,7 +131,8 @@ class GroupLifecycleSubscription:
             if bot_busy or (previous is not None and not previous.done()):
                 status = 'busy'
             else:
-                task = asyncio.create_task(self._callback(event))
+                with use_plugin_scope(self._plugin_scope):
+                    task = asyncio.create_task(self._callback(event))
                 self._running[key] = task
                 closed = asyncio.create_task(self._closed.wait())
                 try:
@@ -232,7 +242,7 @@ class GroupLifecycleManager:
             union_group_openid=_native_id(data.get('union_group_openid')),
             user_openid=_native_id(data.get('user_openid')),
         )
-        subscribers = tuple(s for s in self._subscriptions.values() if s.appid is None or s.appid == appid)
+        subscribers = tuple(s for s in self._subscriptions.values() if s._accepts(appid))
         completion = asyncio.get_running_loop().create_future()
         event.group_lifecycle_delivery = GroupLifecycleDelivery(notification, completion)
         # 排空任务已等待前序事件，入口只需等待本次完成凭据。
@@ -262,8 +272,8 @@ class GroupLifecycleManager:
                 item = pending[0]
                 for previous in item.predecessors:
                     await asyncio.shield(previous)
-                results = tuple(await asyncio.gather(*(s._invoke(item.event) for s in item.subscribers)))
-                item.completion.set_result(results)
+                results = await asyncio.gather(*(s._invoke(item.event) for s in item.subscribers))
+                item.completion.set_result(tuple(result for result in results if result is not None))
                 pending.popleft()
         finally:
             # 事件循环关闭时释放未完成凭据，不把中断误报为成功。

@@ -11,6 +11,7 @@ from core.plugin._dispatch import _DispatchMixin
 from core.plugin._loader import _LoaderMixin
 from core.plugin._plugin_bots import _PluginBotsMixin
 from core.plugin._watcher import _WatcherMixin
+from core.plugin.bot_scope import resolve_allowed_bots
 
 log = get_logger(FRAMEWORK, '插件管理')
 
@@ -65,8 +66,8 @@ class PluginManager(_LoaderMixin, _WatcherMixin, _DispatchMixin, _BlacklistMixin
 
     def _apply_bot_bindings(self):
         pb = self._plugin_bots
-        for h in self._all_handlers:
-            h['_allowed_bots'] = _resolve_allowed_bots(pb, h.get('_plugin', ''), h.get('_file', ''))
+        for callback in (*self._all_handlers, *self._all_interceptors):
+            callback['_allowed_bots'] = resolve_allowed_bots(pb, callback.get('_plugin', ''), callback.get('_file', ''))
 
     # ==================== 管理接口 ====================
 
@@ -171,18 +172,3 @@ class PluginManager(_LoaderMixin, _WatcherMixin, _DispatchMixin, _BlacklistMixin
                 json.dump(sorted(self._disabled_plugins), f, ensure_ascii=False, indent=2)
         except Exception as e:
             log.warning(f'保存禁用插件列表失败: {e}')
-
-
-
-def _resolve_allowed_bots(pb, plugin_name, file_name):
-    if not pb:
-        return None
-    if file_name:
-        bots = pb.get(f'{plugin_name}/{file_name}')
-        if bots is not None:
-            return frozenset(bots) if bots else None
-    if plugin_name:
-        bots = pb.get(plugin_name)
-        if bots is not None:
-            return frozenset(bots) if bots else None
-    return None

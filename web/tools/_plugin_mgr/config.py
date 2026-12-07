@@ -251,5 +251,9 @@ async def handle_set_plugin_bots(request: web.Request):
     data = body.get('plugin_bots')
     if not isinstance(data, dict):
         return web.json_response({'success': False, 'message': 'plugin_bots 必须为 dict'}, status=400)
-    pm.set_plugin_bots(data)
+    try:
+        pm.set_plugin_bots(data)
+    except (OSError, UnicodeError, yaml.YAMLError) as e:
+        log.error(f'保存插件机器人绑定失败: {e}')
+        return web.json_response({'success': False, 'message': '保存插件机器人绑定失败，请查看框架日志'}, status=500)
     return web.json_response({'success': True, 'message': '插件机器人绑定已保存'})

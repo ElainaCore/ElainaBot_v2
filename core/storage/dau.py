@@ -9,6 +9,7 @@ import sqlite3
 from datetime import datetime, timedelta
 
 from core.base.logger import FRAMEWORK, get_logger
+from core.plugin.bot_scope import bot_is_visible
 from core.storage._daily_base import DailyScanService, trim_memory
 from core.storage._schema import DAU_TABLE_SQL
 from core.storage._workers import SQLITE_EXECUTOR
@@ -87,11 +88,15 @@ class DAUService(DailyScanService):
 
     async def load(self, appid, date_str):
         """读取已存储的 DAU 数据"""
+        if not bot_is_visible(appid):
+            return None
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(SQLITE_EXECUTOR, self._load_sync, appid, date_str)
 
     async def recent(self, appid, days=7):
         """读取最近 N 天 DAU"""
+        if not bot_is_visible(appid):
+            return []
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(SQLITE_EXECUTOR, self._recent_sync, appid, days)
 

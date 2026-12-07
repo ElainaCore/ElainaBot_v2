@@ -6,17 +6,15 @@ from collections import defaultdict
 from core.base.logger import FRAMEWORK, get_logger
 from core.module.connection_status import ConnectionStatusManager
 from core.module.group_lifecycle import GroupLifecycleManager
+from core.plugin.bot_scope import current_allowed_bots, current_plugin_scope, use_plugin_scope
 
 log = get_logger(FRAMEWORK, 'Hook')
 
 
-def _make_callback(cb, args, kwargs):
-    """创建闭包以固定 loop 变量, 避免 B023 问题"""
-
-    def _wrapper():
-        return cb(*args, **kwargs)
-
-    return _wrapper
+def _hook_bot_ids(data, appid=None):
+    event = data.get('event') if isinstance(data, dict) else data
+    sender = data.get('appid') if isinstance(data, dict) else None
+    return {str(value) for value in (appid, sender, getattr(event, 'appid', None)) if value is not None}
 
 
 class HookManager:
@@ -27,12 +25,12 @@ class HookManager:
     def __init__(self):
         self.group_lifecycle = GroupLifecycleManager()
         self.connection_status = ConnectionStatusManager()
-        self._hooks = defaultdict(list)  # {name: [(pri, owner, cb, is_coro)]}
+        self._hooks = defaultdict(list)  # {name: [(pri, owner, cb, is_coro, plugin_scope)]}
         self._sorted = {}
 
     def register(self, hook_name, callback, *, owner='unknown', priority=100):
         """注册 hook 回调 (priority 越小越先执行)"""
-        self._hooks[hook_name].append((priority, owner, callback, asyncio.iscoroutinefunction(callback)))
+        self._hooks[hook_name].append((priority, owner, callback, asyncio.iscoroutinefunction(callback), current_plugin_scope()))
         self._sorted.pop(hook_name, None)
 
     def unregister(self, hook_name, callback):
@@ -66,13 +64,17 @@ class HookManager:
 
     async def emit(self, hook_name, *args, **kwargs):
         """广播执行 — 依次调用所有回调, 异常不中断"""
-        loop = asyncio.get_running_loop()
-        for _, owner, cb, is_coro in self._get_sorted(hook_name):
+        appids = _hook_bot_ids(args[0] if args else kwargs.get('data', kwargs), kwargs.get('appid'))
+        for _, owner, cb, is_coro, scope in self._get_sorted(hook_name):
             try:
-                if is_coro:
-                    await cb(*args, **kwargs)
-                else:
-                    await loop.run_in_executor(None, _make_callback(cb, args, kwargs))
+                with use_plugin_scope(scope):
+                    allowed = current_allowed_bots()
+                    if allowed is not None and not appids.issubset(allowed):
+                        continue
+                    if is_coro:
+                        await cb(*args, **kwargs)
+                    else:
+                        await asyncio.to_thread(cb, *args, **kwargs)
             except Exception as e:
                 log.warning(f"[{owner}] hook '{hook_name}': {e}")
 
@@ -80,12 +82,17 @@ class HookManager:
         """管道执行 — 数据依次流过回调, 返回 None 表示拦截"""
         if data is None:
             return None
-        loop = asyncio.get_running_loop()
-        for _, owner, cb, is_coro in self._get_sorted(hook_name):
+        appids = _hook_bot_ids(data)
+        for _, owner, cb, is_coro, scope in self._get_sorted(hook_name):
             try:
-                data = await cb(data) if is_coro else await loop.run_in_executor(None, cb, data)
-                if data is None:
-                    return None
+                with use_plugin_scope(scope):
+                    allowed = current_allowed_bots()
+                    # 上游钩子可以替换事件，原始来源和当前数据都必须可见。
+                    if allowed is not None and not (appids | _hook_bot_ids(data)).issubset(allowed):
+                        continue
+                    data = await cb(data) if is_coro else await asyncio.to_thread(cb, data)
+                    if data is None:
+                        return None
             except Exception as e:
                 log.warning(f"[{owner}] hook '{hook_name}': {e}")
         return data

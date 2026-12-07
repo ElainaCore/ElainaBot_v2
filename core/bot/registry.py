@@ -10,6 +10,7 @@ from core.bot.instance import BotInstance
 from core.module.connection_status import ConnectionStatusManager
 from core.network.access import DEFAULT_API_VERSION
 from core.network.websocket import WSClient
+from core.plugin.bot_scope import bot_is_visible, current_allowed_bots
 
 log = logging.getLogger('ElainaBot.registry')
 
@@ -30,16 +31,26 @@ class BotRegistry:
 
     @property
     def bots(self):
-        return self._bots.copy()
+        allowed = current_allowed_bots()
+        if allowed is None:
+            return self._bots.copy()
+        return {appid: bot for appid, bot in self._bots.items() if appid in allowed}
 
     def get(self, appid):
-        return self._bots.get(str(appid))
+        appid = str(appid)
+        if not bot_is_visible(appid):
+            return None
+        return self._bots.get(appid)
 
     def __iter__(self):
-        return iter(self._bots.values())
+        allowed = current_allowed_bots()
+        if allowed is None:
+            return iter(self._bots.values())
+        return (bot for appid, bot in self._bots.items() if appid in allowed)
 
     def __len__(self):
-        return len(self._bots)
+        allowed = current_allowed_bots()
+        return len(self._bots) if allowed is None else len(self._bots.keys() & allowed)
 
     # ---------- 启动 ----------
 

@@ -13,6 +13,7 @@ from core.base.config import cfg
 from core.base.logger import FRAMEWORK, PLUGIN, get_logger, report_error
 from core.base.tasks import spawn
 from core.message.event import INTERACTION_CREATE
+from core.plugin.bot_scope import bot_is_visible, plugin_bot_scope
 from core.plugin.context import _make_reply_log_cb
 
 if TYPE_CHECKING:
@@ -223,8 +224,12 @@ class _DispatchMixin:
 
         # 拦截器
         for ic in self._all_interceptors:
+            allowed = ic.get('_allowed_bots')
+            if allowed is not None and appid not in allowed:
+                continue
             try:
-                r: bool | None = await ic['func'](event) if ic['is_coro'] else await asyncio.get_running_loop().run_in_executor(None, ic['func'], event)
+                with plugin_bot_scope(self, ic.get('_plugin', ''), ic.get('_file', '')):
+                    r = await ic['func'](event) if ic['is_coro'] else await asyncio.to_thread(ic['func'], event)
                 if r is True:
                     return True
             except Exception as e:
@@ -281,11 +286,11 @@ class _DispatchMixin:
         """内循环: 收集命中的 handler, 遇到 block=True 即停止, 随后顺序执行"""
         matched: list[tuple[dict[str, Any], re.Match[str]]] = []
         for h in handlers:
-            if fallback_stage is not None and _fallback_enabled(h, event) != fallback_stage:
-                continue
-            # 快速过滤: bot 白名单
+            # 先过滤机器人，避免动态 fallback 读取其他机器人的事件。
             ab = h['_allowed_bots']
             if ab is not None and appid not in ab:
+                continue
+            if fallback_stage is not None and _fallback_enabled(self, h, event) != fallback_stage:
                 continue
             # 仅@其他机器人/用户的消息: 没有 ignore_at_check 的 handler 跳过
             if skip_at_other and not h.get('ignore_at_check', False):
@@ -372,10 +377,13 @@ class _DispatchMixin:
         }
         try:
             fn = h['func']
-            coro = fn(event, match) if h['is_coro'] else asyncio.get_running_loop().run_in_executor(None, fn, event, match)
             timeout_ctx = asyncio.timeout(300)
-            async with timeout_ctx:
-                await coro
+            with plugin_bot_scope(self, h.get('_plugin', ''), h.get('_file', '')):
+                # 排队期间可能已重新绑定机器人。
+                if not bot_is_visible(event.appid):
+                    return
+                async with timeout_ctx:
+                    await fn(event, match) if h['is_coro'] else await asyncio.to_thread(fn, event, match)
         except TimeoutError as e:
             # 区分处理器整体超时与 handler 内部抛出的 TimeoutError (如渲染/网络超时)
             err = f'处理器 [{h["name"]}] 超时(300s)' if timeout_ctx is not None and timeout_ctx.expired() else e
@@ -403,13 +411,14 @@ class _DispatchMixin:
         return bot.log_service if bot else None
 
 
-def _fallback_enabled(h: dict[str, Any], event: Event) -> bool:
+def _fallback_enabled(manager, h: dict[str, Any], event: Event) -> bool:
     """Resolve a static fallback flag or a per-event configuration predicate."""
     value = h.get('fallback', False)
     if not callable(value):
         return bool(value)
     try:
-        return bool(value(event))
+        with plugin_bot_scope(manager, h.get('_plugin', ''), h.get('_file', '')):
+            return bool(value(event))
     except Exception as error:
         report_error(PLUGIN, h.get('_plugin', '?'), error)
         return True

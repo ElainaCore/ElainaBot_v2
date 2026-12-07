@@ -9,6 +9,7 @@ import re
 import sqlite3
 from datetime import datetime, timedelta
 
+from core.plugin.bot_scope import bot_is_visible, current_allowed_bots
 from core.storage._workers import DAILY_SCAN_EXECUTOR
 
 try:
@@ -56,6 +57,8 @@ class DailyScanService:
     async def _run_scan(self, appid, date_str, func):
         """同一机器人同一天的在途扫描合并；等待方取消不撤销后台扫描。"""
         key = (str(appid), date_str)
+        if not bot_is_visible(key[0]):
+            return False
         future = self._scan_jobs.get(key)
         if future is None:
             future = asyncio.get_running_loop().run_in_executor(DAILY_SCAN_EXECUTOR, func, appid, date_str)
@@ -105,10 +108,13 @@ class DailyScanService:
         """列出所有有日志记录的 appid (排除 SharedLogService 的日期目录)"""
         if not os.path.isdir(self._log_dir):
             return []
+        allowed = current_allowed_bots()
         return [
             name
             for name in os.listdir(self._log_dir)
-            if os.path.isdir(os.path.join(self._log_dir, name)) and not self._DATE_DIR_PATTERN.match(name)
+            if (allowed is None or name in allowed)
+            and not self._DATE_DIR_PATTERN.match(name)
+            and os.path.isdir(os.path.join(self._log_dir, name))
         ]
 
     def _message_db_path(self, appid, date_str):

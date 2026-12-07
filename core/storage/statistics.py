@@ -11,6 +11,7 @@ from datetime import datetime, timedelta
 
 from core.base.config import cfg
 from core.base.logger import FRAMEWORK, get_logger, now_str
+from core.plugin.bot_scope import bot_is_visible
 from core.storage._daily_base import DailyScanService, trim_memory
 from core.storage._workers import SQLITE_EXECUTOR
 
@@ -354,10 +355,14 @@ class StatisticsService(DailyScanService):
     _GROUP_JSON_KEYS = ('user_messages', 'command_stats', 'daily_messages')
 
     async def get_user_stats(self, appid, userid):
+        if not bot_is_visible(appid):
+            return None
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(SQLITE_EXECUTOR, self._get_one_sync, appid, 'user_stats', 'userid', userid, self._USER_JSON_KEYS)
 
     async def get_group_stats(self, appid, groupid):
+        if not bot_is_visible(appid):
+            return None
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(SQLITE_EXECUTOR, self._get_one_sync, appid, 'group_stats', 'groupid', groupid, self._GROUP_JSON_KEYS)
 

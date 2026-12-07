@@ -20,6 +20,7 @@ from core.bot.registry import BotRegistry
 from core.message.silk import shutdown_pool
 from core.module.hook import HookManager
 from core.module.manager import ModuleManager
+from core.plugin.bot_scope import PluginContextExecutor
 from core.plugin.manager import PluginManager
 from core.server.http_server import HttpServer
 from core.services.auto_update import AutoUpdateService
@@ -193,6 +194,7 @@ class Application(EventHandlerMixin):
     async def start(self):
         global _app
         _app = self
+        asyncio.get_running_loop().set_default_executor(PluginContextExecutor(thread_name_prefix='asyncio'))
 
         try:
             from core.bot import manager as _bot_manager_module

@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from core.base.logger import FRAMEWORK, get_logger
 from core.base.tasks import spawn
+from core.plugin.bot_scope import bot_is_visible, current_allowed_bots, current_plugin_scope, use_plugin_scope
 
 log = get_logger(FRAMEWORK, '连接状态')
 CONNECTION_STATUS_API_VERSION = 1
@@ -84,6 +85,7 @@ class ConnectionStatusSubscription:
         self.timeout = timeout
         self._manager = manager
         self._callback = callback
+        self._plugin_scope = current_plugin_scope()
         self._closed = asyncio.Event()
         self._close_outcome = None
         self._history: deque[ConnectionStatusResult] = deque(maxlen=100)
@@ -97,7 +99,8 @@ class ConnectionStatusSubscription:
 
     @property
     def results(self) -> tuple[ConnectionStatusResult, ...]:
-        return tuple(self._history)
+        allowed = current_allowed_bots()
+        return tuple(r for r in self._history if allowed is None or r.status.appid in allowed)
 
     def cancel(self):
         self._close('unsubscribed')
@@ -113,11 +116,14 @@ class ConnectionStatusSubscription:
     def _enqueue(self, status):
         if (self.appid is not None and self.appid != status.appid) or (self.transport is not None and self.transport != status.transport):
             return
-        key = (status.appid, status.transport)
-        pending = self._pending.setdefault(key, deque())
-        pending.append(status)
-        if key not in self._drainers:
-            self._drainers[key] = spawn(self._drain(key, pending))
+        with use_plugin_scope(self._plugin_scope):
+            if not bot_is_visible(status.appid):
+                return
+            key = (status.appid, status.transport)
+            pending = self._pending.setdefault(key, deque())
+            pending.append(status)
+            if key not in self._drainers:
+                self._drainers[key] = spawn(self._drain(key, pending))
 
     async def _drain(self, key, pending):
         try:
@@ -125,6 +131,8 @@ class ConnectionStatusSubscription:
             await asyncio.sleep(0)
             while pending:
                 status = pending.popleft()
+                if not bot_is_visible(status.appid):
+                    continue
                 outcome, error = await self._invoke(key, status)
                 self._history.append(ConnectionStatusResult(status, self.subscription_id, self.owner, outcome, error))
                 if outcome != 'success':
@@ -183,11 +191,14 @@ class ConnectionStatusManager:
         self._subscriptions: dict[str, ConnectionStatusSubscription] = {}
 
     def get(self, appid, *, transport='websocket') -> ConnectionStatus | None:
+        if not bot_is_visible(appid):
+            return None
         return self._current.get((str(appid), transport))
 
     @property
     def statuses(self) -> tuple[ConnectionStatus, ...]:
-        return tuple(self._current.values())
+        allowed = current_allowed_bots()
+        return tuple(status for status in self._current.values() if allowed is None or status.appid in allowed)
 
     def capabilities(self, appid, *, transport='websocket') -> ConnectionCapabilities | None:
         status = self.get(appid, transport=transport)

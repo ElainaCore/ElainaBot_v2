@@ -31,6 +31,7 @@ import web.ws as panel_ws
 from core.application import get_app
 from core.base import console as _console
 from core.base.config import cfg
+from core.plugin.bot_scope import use_plugin_scope
 from core.plugin.web_pages import get_page_html, get_pages, match_route
 from core.storage.log import SharedLogService
 from web.response import error, json_body, ok
@@ -440,4 +441,5 @@ async def handle_ext_route(request: web.Request):
     denied = auth.authorize_request(request) if entry['auth'] else None
     if denied is not None:
         return denied
-    return await entry['handler'](request)
+    with use_plugin_scope(entry.get('_scope')):
+        return await entry['handler'](request)
