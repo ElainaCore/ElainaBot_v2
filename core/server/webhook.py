@@ -7,7 +7,7 @@ import logging
 
 from aiohttp import web
 
-from core.base.sign import verify_and_respond
+from core.base.sign import verify_and_respond, verify_event_signature
 from core.base.tasks import spawn
 from core.message.event import Event
 
@@ -45,7 +45,6 @@ class WebhookHandler:
 
     async def handle(self, request: web.Request) -> web.Response:
         raw_body = await request.read()
-        headers = dict(request.headers)
 
         appid = request.headers.get('X-Bot-Appid', '') or request.query.get('appid', '')
         if not appid:
@@ -63,18 +62,25 @@ class WebhookHandler:
         if not isinstance(body, dict):
             return web.json_response({'error': 'JSON object required'}, status=400)
 
-        # 签名验证 (op=13)
-        if body.get('op') == 13:
+        is_challenge = body.get('op') == 13
+        timestamp = request.headers.get('X-Signature-Timestamp')
+        signature = request.headers.get('X-Signature-Ed25519')
+        # QQ 注册回调地址时可以不带签名头，握手只返回挑战应答。
+        unsigned_challenge = is_challenge and timestamp is None and signature is None
+        if not unsigned_challenge and not verify_event_signature(bot.secret, timestamp, raw_body, signature):
+            return web.json_response({'error': 'invalid signature'}, status=401)
+
+        if is_challenge:
             sig_resp = verify_and_respond(body, bot.secret)
             success = bool(sig_resp)
-            log.info(f'[Webhook] 签名校验{"成功" if success else "失败"} appid={appid}')
+            log.info(f'[Webhook] 地址验证{"成功" if success else "失败"} appid={appid}')
             return web.Response(text=sig_resp, content_type='application/json') if success else web.json_response({'error': 'invalid validation'}, status=400)
 
         # 事件构造与分发
         is_interaction = body.get('t') == 'INTERACTION_CREATE'
 
         try:
-            event = Event.from_webhook({**headers, 'X-Bot-Appid': appid}, body)
+            event = Event.from_webhook({**request.headers, 'X-Bot-Appid': appid}, body)
             observe = getattr(bot, 'observe_webhook', None)
             if observe is not None:
                 event.connection_context = observe(body.get('s'))
