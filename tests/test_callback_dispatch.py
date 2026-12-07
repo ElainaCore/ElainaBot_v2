@@ -1,6 +1,7 @@
 import asyncio
 import json
 import re
+import threading
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -8,7 +9,9 @@ from unittest.mock import AsyncMock
 import pytest
 
 from core.base.sign import generate_signature, verify_event_signature
-from core.message.event import INTERACTION_CREATE, Event
+from core.bot.registry import BotRegistry
+from core.message.event import C2C_MESSAGE_CREATE, INTERACTION_CREATE, Event
+from core.message.sender import MessageSender
 from core.network.websocket import WSClient
 from core.plugin import _dispatch
 from core.server.webhook import WebhookHandler
@@ -34,6 +37,125 @@ def manager(monkeypatch, callbacks, *, explicit=False, owner=True, blocked=False
     ]
     pm._build_dispatch_index()
     return pm
+
+
+async def test_sync_timeout_releases_dispatch_and_retains_thread_resources(monkeypatch):
+    release = threading.Event()
+    entered = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    contents = []
+
+    def slow(event, match):
+        loop.call_soon_threadsafe(entered.set)
+        release.wait(3)
+        contents.append(event.raw)
+
+    next_handler = AsyncMock()
+    pm = manager(monkeypatch, [(slow, [INTERACTION_CREATE]), (next_handler, [INTERACTION_CREATE])])
+    pm._all_handlers[0]['is_coro'] = False
+    monkeypatch.setattr(_dispatch, '_HANDLER_TIMEOUT', 0.15)
+    event = Event.from_websocket('app', PAYLOAD)
+    dispatching = asyncio.create_task(pm.dispatch(event, None))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        assert await asyncio.wait_for(dispatching, 1)
+        assert event.raw == PAYLOAD
+        next_handler.assert_not_awaited()
+        await pm.wait_for_sync_handlers('other', timeout=0)
+        with pytest.raises(RuntimeError, match='app'):
+            await pm.wait_for_sync_handlers('app', timeout=0)
+    finally:
+        release.set()
+        await pm.wait_for_sync_handlers('app', timeout=2)
+    assert contents == [PAYLOAD]
+    assert event.raw is None
+
+
+@pytest.mark.parametrize('already_running', [False, True])
+async def test_external_dispatch_finishes_before_bot_resources_close(monkeypatch, already_running):
+    loop = asyncio.get_running_loop()
+    entered, draining = asyncio.Event(), asyncio.Event()
+    release = threading.Event()
+    handled = []
+    payload = {'t': C2C_MESSAGE_CREATE, 'd': {'id': 'first', 'content': 'start', 'author': {'id': 'u'}}}
+
+    def callback(event, match):
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(2)
+        handled.append(event.message_id)
+
+    pm = manager(monkeypatch, [(callback, [C2C_MESSAGE_CREATE])])
+    pm._all_handlers[0]['is_coro'] = False
+    pm._all_interceptors = []
+    sender = MessageSender(SimpleNamespace(appid='app'))
+    bot = SimpleNamespace(appid='app', sender=sender, ws_client=None, stop=AsyncMock())
+
+    async def drain(instance):
+        draining.set()
+        await pm.wait_for_sync_handlers(instance.appid, timeout=2)
+
+    registry = BotRegistry('unused', plugin_manager=pm, finish_tracking=drain)
+    registry._bots['app'] = bot
+    assert await pm.dispatch(Event.from_websocket('app', payload), sender)
+    if already_running:
+        await asyncio.wait_for(entered.wait(), 1)
+
+    async def inspect_retirement():
+        await draining.wait()
+        try:
+            assert not await pm.dispatch(Event.from_websocket('app', payload), sender)
+            await asyncio.wait_for(entered.wait(), 1)
+            bot.stop.assert_not_awaited()
+        finally:
+            release.set()
+
+    inspecting = asyncio.create_task(inspect_retirement())
+    try:
+        # 同一任务可在 dispatch 返回后立即停用，此时后台处理链还没开始。
+        await registry._stop_one('app')
+        await inspecting
+    finally:
+        release.set()
+        await asyncio.gather(inspecting, return_exceptions=True)
+    assert handled == ['first']
+    bot.stop.assert_awaited_once()
+    replacement = MessageSender(SimpleNamespace(appid='app'))
+    pm.activate_dispatch('app', replacement)
+    assert not await pm.dispatch(Event.from_websocket('app', payload), sender)
+    assert await pm.dispatch(Event.from_websocket('app', payload), replacement)
+    await pm.wait_for_sync_handlers('app', timeout=2)
+    assert handled == ['first', 'first']
+
+
+async def test_external_interceptor_can_schedule_handler_during_drain(monkeypatch):
+    intercepted, release_interceptor = asyncio.Event(), asyncio.Event()
+    executing, release_handler = asyncio.Event(), asyncio.Event()
+
+    async def intercept(event):
+        intercepted.set()
+        await release_interceptor.wait()
+
+    async def callback(event, match):
+        executing.set()
+        await release_handler.wait()
+
+    pm = manager(monkeypatch, [(callback, [C2C_MESSAGE_CREATE])])
+    pm._all_interceptors = [dict(is_coro=True, func=intercept)]
+    event = Event.from_websocket('app', {'t': C2C_MESSAGE_CREATE, 'd': {'content': 'start', 'author': {'id': 'u'}}})
+    dispatching = asyncio.create_task(pm.dispatch(event, None))
+    await asyncio.wait_for(intercepted.wait(), 1)
+    pm.retire_dispatch('app', None)
+    draining = asyncio.create_task(pm.wait_for_sync_handlers('app', timeout=2))
+    try:
+        await asyncio.sleep(0)
+        release_interceptor.set()
+        assert await dispatching
+        await asyncio.wait_for(executing.wait(), 1)
+        assert not draining.done()
+    finally:
+        release_interceptor.set()
+        release_handler.set()
+        await draining
 
 
 @pytest.mark.parametrize('explicit', [True, False])
@@ -145,3 +267,41 @@ def test_signature_timestamp_window():
         timestamp = str(now + offset)
         signature = generate_signature('test', timestamp, body)['signature']
         assert verify_event_signature('test', timestamp, body.encode(), signature) == accepted
+
+
+async def test_thread_ack_queued_before_dispatch_finishes_wins():
+    event = Event.from_websocket('app', PAYLOAD)
+    event.start_ack_countdown()
+
+    def handler():
+        event.set_callback_code(7)
+        event.set_callback_code(8)
+
+    worker = threading.Thread(target=handler)
+    worker.start()
+    # 在事件循环处理线程的两个回调之前结束分发。
+    worker.join(2)
+    assert not worker.is_alive()
+    event.finish_dispatch()
+    assert await asyncio.wait_for(event.wait_ack_code(), 1) == 7
+
+
+async def test_sync_handler_reschedules_timer_and_sets_ack_code(monkeypatch):
+    loop = asyncio.get_running_loop()
+    was_debug = loop.get_debug()
+    loop.set_debug(True)
+    try:
+        def handle(event, match):
+            event.set_ack_timeout(1)
+            event.set_callback_code(7)
+
+        pm = manager(monkeypatch, [(handle, [INTERACTION_CREATE])])
+        pm._all_handlers[0]['is_coro'] = False
+        event = Event.from_websocket('app', PAYLOAD)
+        event.start_ack_countdown()
+        dispatch = asyncio.create_task(pm.dispatch(event, None))
+        assert await asyncio.wait_for(event.wait_ack_code(), 2) == 7
+        await dispatch
+        assert event._ack_timer is None
+    finally:
+        loop.set_debug(was_debug)

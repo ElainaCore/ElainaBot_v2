@@ -192,18 +192,71 @@ async def unloaded():
 
 @pytest.mark.integration
 @pytest.mark.parametrize('missing', [False, True], ids=['empty-directory', 'missing-directory'])
-async def test_reload_unavailable_directory_preserves_previous_instance(toggle_env, missing):
+async def test_reload_removes_plugin_after_source_disappears(toggle_env, missing):
     _, plugin_dir, pm = toggle_env
     write_plugin(plugin_dir, 'sample')
     await pm.load_all()
-    previous = pm.plugins[NAME]
     (plugin_dir / 'sample.py').unlink()
     if missing:
         shutil.rmtree(plugin_dir)
 
-    await pm.reload(NAME)
-    assert pm.plugins[NAME] is previous
-    assert await replies(pm, 'sample') == ['sample reply']
+    assert NAME in pm._detect_changed_plugins()
+    assert not await pm.reload(NAME)
+    assert NAME not in pm.plugins
+    assert pm.handler_count == 0
+    assert await replies(pm, 'sample') == []
+
+
+@pytest.mark.integration
+async def test_reload_waits_for_source_replacement(toggle_env):
+    _, plugin_dir, pm = toggle_env
+    write_plugin(plugin_dir, 'sample')
+    await pm.load_all()
+    (plugin_dir / 'sample.py').unlink()
+    reload_task = asyncio.create_task(pm.reload(NAME))
+    await asyncio.sleep(0)
+    assert pm.handler_count == 1
+    write_plugin(plugin_dir, 'updated')
+
+    assert await reload_task
+    assert await replies(pm, 'sample') == []
+    assert await replies(pm, 'updated') == ['updated reply']
+
+
+@pytest.mark.integration
+async def test_watcher_recovers_plugin_recreated_after_unload(toggle_env):
+    _, plugin_dir, pm = toggle_env
+    write_plugin(plugin_dir, 'sample')
+    await pm.load_all()
+    shutil.rmtree(plugin_dir)
+    assert not await pm.reload(NAME)
+    plugin_dir.mkdir()
+    write_plugin(plugin_dir, 'restored')
+    pm.start_watcher()
+    try:
+        async with asyncio.timeout(5):
+            while NAME not in pm.plugins:
+                await asyncio.sleep(0.02)
+        assert await replies(pm, 'restored') == ['restored reply']
+    finally:
+        pm.stop_watcher()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize('disabled', [NAME, f'{NAME}/main'])
+async def test_manual_reload_respects_disabled_package(toggle_env, disabled):
+    _, plugin_dir, pm = toggle_env
+    write_plugin(plugin_dir, 'main')
+    await pm.load_all()
+    pm.disable_plugin(disabled)
+
+    assert not await pm.reload(NAME)
+    assert pm.is_plugin_disabled(disabled)
+    assert pm.handler_count == 0
+    assert await replies(pm, 'main') == []
+    pm.enable_plugin(disabled)
+    assert await pm.reload(NAME)
+    assert await replies(pm, 'main') == ['main reply']
 
 
 @pytest.mark.integration

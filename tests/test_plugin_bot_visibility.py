@@ -108,7 +108,13 @@ async def test_plugin_observes_only_selected_bots(tmp_path, monkeypatch, manager
     directory.mkdir(parents=True)
     (directory / filename).write_text(PLUGIN, encoding='utf-8')
     pending = []
-    monkeypatch.setattr(_dispatch, 'spawn', lambda coro: pending.append(asyncio.create_task(coro)))
+
+    def spawn(coro):
+        task = asyncio.create_task(coro)
+        pending.append(task)
+        return task
+
+    monkeypatch.setattr(_dispatch, 'spawn', spawn)
     monkeypatch.setattr('web.auth.authorize_request', lambda request: None)
     asyncio.get_running_loop().set_default_executor(PluginContextExecutor())
     name = directory.name

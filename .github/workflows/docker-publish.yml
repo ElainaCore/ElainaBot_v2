@@ -33,6 +33,12 @@ jobs:
           sparse-checkout: docker
           persist-credentials: false
 
+      - name: Stamp the source revision into the image context
+        working-directory: source
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: git show -s --abbrev=8 --format='{"version":"%h","update_time":"%ci"}' "$SOURCE_SHA" > .elaina-version.json
+
       - name: Stage Docker build assets
         run: |
           mkdir -p source/.ci

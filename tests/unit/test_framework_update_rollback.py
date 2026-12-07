@@ -145,3 +145,29 @@ async def test_online_update_only_restarts_after_a_successful_install(install, t
     assert result['success'] and result['updated'] == 1
     assert install.current_version == 'v2' and blocked.read_text() == 'updated'
     restart.assert_called_once_with()
+
+
+@pytest.mark.parametrize('image_version', ['12345678', None], ids=['stamped-image', 'legacy-image'])
+async def test_docker_recreation_reads_version_from_code_layer(tmp_path, monkeypatch, image_version):
+    monkeypatch.setattr('web.tools._updater.framework.is_docker', lambda: True)
+    root = tmp_path / 'app'
+    (root / 'data').mkdir(parents=True)
+    (root / 'data/version.json').write_text('{"version":"deadbeef"}')
+    stamp = root / '.elaina-version.json'
+    if image_version:
+        stamp.write_text(json.dumps({'version': image_version}))
+    updater = FrameworkUpdater(str(root))
+    assert updater.get_version_info()['version'] == (image_version or 'unknown')
+    bundle = _archive(tmp_path / 'update.zip', {'main.py': 'updated'})
+    assert updater.update_from_upload(bundle, 'abcdef12', skip_backup=True)['success']
+    assert FrameworkUpdater(str(root)).current_version == 'abcdef12'
+    # Recreate from the original image while retaining the data volume.
+    (root / 'main.py').unlink()
+    if image_version:
+        stamp.write_text(json.dumps({'version': image_version}))
+    else:
+        stamp.unlink()
+    rebuilt = FrameworkUpdater(str(root))
+    assert rebuilt.get_version_info()['version'] == (image_version or 'unknown')
+    monkeypatch.setattr(rebuilt, '_main_commits', AsyncMock(return_value=[{'sha': 'abcdef12'}]))
+    assert (await rebuilt.check_for_updates())['has_update']

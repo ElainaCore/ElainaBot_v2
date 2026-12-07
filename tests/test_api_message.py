@@ -158,3 +158,83 @@ class TestMessageRecall:
     async def test_recall_no_auth(self, api_client):
         resp = await api_client.post('/api/message/recall', json={})
         assert resp.status == 401
+
+
+async def test_selected_offline_bot_never_uses_online_sender(api_client, auth_cookies, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    sender = SimpleNamespace(
+        send_to_user=AsyncMock(return_value=(True, {}, {})),
+        delete=AsyncMock(return_value=(True, {})),
+        get_group_record=AsyncMock(),
+    )
+    other_sender = SimpleNamespace(send_to_user=AsyncMock(return_value=(True, {}, {})))
+    bots = {'first': SimpleNamespace(appid='first', sender=sender)}
+    manager = SimpleNamespace(_bots=bots)
+    monkeypatch.setattr('web.tools._message.shared._bot_manager', manager)
+    message = {'chat_type': 'user', 'chat_id': 'user', 'content': 'test'}
+
+    for route, payload in (
+        ('send', message),
+        ('recall', {'chat_type': 'user', 'chat_id': 'user', 'message_id': 'message'}),
+        ('group-member/mute', {'group_id': 'group', 'user_id': 'user'}),
+    ):
+        response = await api_client.post('/api/message/' + route, json={**payload, 'appid': 'selected'}, cookies=auth_cookies)
+        assert response.status == 400
+        assert (await response.json())['success'] is False
+    sender.send_to_user.assert_not_awaited()
+    sender.delete.assert_not_awaited()
+    sender.get_group_record.assert_not_awaited()
+
+    response = await api_client.post('/api/message/send', json=message, cookies=auth_cookies)
+    assert_success_response(await response.json())
+    sender.send_to_user.assert_awaited_once()
+    bots['selected'] = SimpleNamespace(appid='selected', sender=other_sender)
+    response = await api_client.post('/api/message/send', json={**message, 'appid': 'selected'}, cookies=auth_cookies)
+    assert_success_response(await response.json())
+    other_sender.send_to_user.assert_awaited_once()
+    sender.send_to_user.assert_awaited_once()
+
+
+def test_nickname_search_only_looks_up_ids_in_selected_chats(tmp_path, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+    from types import SimpleNamespace
+
+    from core.base.cache import ExpiringCache
+    from web.tools._message import query, shared
+
+    calls = []
+
+    class Store:
+        def __init__(self, name):
+            self.directory = tmp_path / name
+            self.directory.mkdir()
+
+        def _resolve_db_path(self, kind, day=None):
+            return self.directory / f'{kind}.db'
+
+        def query_data(self, sql, params):
+            calls.append(params)
+            with closing(sqlite3.connect(self._resolve_db_path('data'))) as conn:
+                conn.row_factory = sqlite3.Row
+                return [dict(row) for row in conn.execute(sql, params)]
+
+    bots = {name: SimpleNamespace(log_service=Store(name)) for name in ('first', 'second')}
+    for name, bot in bots.items():
+        with closing(sqlite3.connect(bot.log_service._resolve_db_path('data'))) as conn, conn:
+            conn.execute('CREATE TABLE users (user_id TEXT PRIMARY KEY, name TEXT)')
+            conn.executemany('INSERT INTO users VALUES (?,?)', [('active', name), ('historic', name)])
+    with closing(sqlite3.connect(bots['second'].log_service._resolve_db_path('message'))) as conn, conn:
+        conn.execute('CREATE TABLE log (id INTEGER PRIMARY KEY, timestamp, group_id, user_id)')
+        conn.execute("INSERT INTO log VALUES (1,'12:00','','active')")
+    monkeypatch.setattr(shared, '_bot_manager', SimpleNamespace(_bots=bots))
+    monkeypatch.setattr(shared, '_base_dir', str(tmp_path))
+    monkeypatch.setattr(shared, '_nickname_cache', ExpiringCache(10))
+    monkeypatch.setattr('web.tools._message.chat_index._schedule', lambda *args: None)
+    rows, total, _, _ = query.query_chats_page('user', 'second', 'first', 1, 10, {})
+    assert [row['chat_id'] for row in rows] == ['active']
+    assert total == 1
+    assert calls and all(params == ('active',) for params in calls)
+    assert query.query_chats_page('user', 'second', 'second', 1, 10, {})[1] == 0
