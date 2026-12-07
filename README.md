@@ -27,7 +27,7 @@ python -m pip install -r requirements.txt -c requirements.lock
 python main.py
 ```
 
-也可以在 Windows 运行 `start.bat`，或在 Linux 运行 `./start.sh`。两个启动器和 Python 入口都遵循 `pip.auto_install`。关闭后，依赖检查会列出缺少的软件包及受影响的扩展。
+也可以在 Windows 运行 `start.bat`，或在 Linux 运行 `./start.sh`。两个启动器和 Python 入口都允许使用低于声明下限的已安装框架依赖，并在启动时提示实际版本。缺少框架依赖时，开启 `pip.auto_install` 会自动补装，关闭时需手动安装。模块和插件按各自声明的版本范围检查依赖。
 
 启动器发现框架基本文件缺失时，优先用当前工作区的 Git HEAD 补齐文件，独立部署则从 GitHub 官方归档恢复。只能访问镜像时，将 `ELAINABOT_FRAMEWORK_MIRROR` 设为镜像前缀或完整 ZIP 地址，并用 `ELAINABOT_FRAMEWORK_SHA256` 指定从可信渠道取得的 64 位归档摘要。指定摘要后，所有下载来源均须通过校验才会解压。
 

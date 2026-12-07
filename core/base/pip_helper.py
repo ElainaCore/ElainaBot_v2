@@ -239,7 +239,7 @@ def _direct_url_matches(dist, url):
     return all((info.get('subdirectory') if key == 'subdirectory' else hashes.get(key)) == value for key, value in parse_qsl(fragment))
 
 
-def _check_specs(specs, constraints=()):
+def _check_specs(specs, constraints=(), *, older=None):
     """区分确定缺失与无法离线核对的声明，避免配置了私有源就停用插件。"""
     try:
         from packaging.requirements import InvalidRequirement, Requirement
@@ -249,7 +249,7 @@ def _check_specs(specs, constraints=()):
         except ImportError:
             return [], list(specs)
 
-    def satisfied(req, seen):
+    def satisfied(req, seen, *, allow_lower_bound=False):
         try:
             dist = _metadata.distribution(req.name)
         except _metadata.PackageNotFoundError:
@@ -257,7 +257,12 @@ def _check_specs(specs, constraints=()):
         if req.url and not _direct_url_matches(dist, req.url):
             return False
         if req.specifier and not req.specifier.contains(dist.version, prereleases=True):
-            return False
+            if not allow_lower_bound or any(
+                bound.operator not in ('>=', '>') and not bound.contains(dist.version, prereleases=True)
+                for bound in req.specifier
+            ):
+                return False
+            older[req.name] = (dist.version, str(req.specifier))
         # extras 没有独立的已安装标志，逐项核对所请求的可选依赖。
         if not req.extras or str(req) in seen:
             return True
@@ -276,7 +281,7 @@ def _check_specs(specs, constraints=()):
             if req.marker and not req.marker.evaluate():
                 continue
             required_names.add(_norm_pkg(req.name))
-            if not satisfied(req, set()):
+            if not satisfied(req, set(), allow_lower_bound=older is not None):
                 missing.append(spec)
         except (InvalidRequirement, ValueError):
             unknown.append(spec)
@@ -295,7 +300,7 @@ def _missing_specs(specs):
     return None if unknown else missing
 
 
-def _check_files(files):
+def _check_files(files, *, allow_older=False):
     specs, constraints = [], []
     visited = set()
 
@@ -321,7 +326,11 @@ def _check_files(files):
 
     for file in files:
         read(Path(file))
-    return _check_specs(specs, constraints)
+    older = {} if allow_older else None
+    result = _check_specs(specs, constraints, older=older)
+    for name, (version, declared) in (older or {}).items():
+        log.warning(f'[框架] {name} 已安装 {version}，低于声明版本 {declared}，继续使用当前版本')
+    return result
 
 
 def all_requirements_met(req_path):
@@ -362,16 +371,38 @@ def _install_requirements_sync(name, target_dir, no_cache):
     return _ensure_specs(name, (), no_cache, req_files)
 
 
+def _pip_file_args(files):
+    """合并安装时沿用已接受的旧版框架包；扩展和含 pip 指令的清单交给 pip 原样解析。"""
+    framework = os.path.join(_ROOT_DIR, 'requirements.txt')
+    args = []
+    for path in files:
+        if path == framework:
+            lines = Path(path).read_text(encoding='utf-8-sig').splitlines()
+            specs = [spec for line in lines if (spec := re.split(r'(?:^|\s)#', line.strip(), maxsplit=1)[0].strip())]
+            flags = {'--no-index', '--pre', '--prefer-binary'}
+            if all(spec in flags or re.fullmatch(r'[\w.-]+(?:\s*>=\s*[\w.]+)?', spec) for spec in specs):
+                older = {}
+                _check_specs([spec for spec in specs if spec not in flags], older=older)
+                if older:
+                    for spec in specs:
+                        name = spec.split('>=', 1)[0].strip()
+                        args.append(name if name in older else spec)
+                    continue
+        args.extend(('-r', path))
+    return args
+
+
 def _ensure_specs(name, specs, no_cache=False, req_files=()):
-    missing, unknown = _check_files(req_files) if req_files else _check_specs(specs)
+    framework = os.path.join(_ROOT_DIR, 'requirements.txt')
+    is_framework = framework in req_files
+    missing, unknown = _check_files(req_files, allow_older=is_framework) if req_files else _check_specs(specs)
     if not missing and not unknown:
         return True
     if not _auto_install_enabled():
-        return _report_manual_deps(name, missing, unknown, require_known=name == '框架')
-    requirement_args = [arg for path in req_files for arg in ('-r', path)] if req_files else specs
-    framework = os.path.join(_ROOT_DIR, 'requirements.txt')
-    if req_files and framework not in req_files and os.path.isfile(framework):
-        requirement_args = ['-r', framework, *requirement_args]
+        return _report_manual_deps(name, missing, unknown, require_known=is_framework)
+    if req_files and not is_framework and os.path.isfile(framework):
+        req_files = [framework, *req_files]
+    requirement_args = _pip_file_args(req_files) if req_files else specs
     return _install_packages(name, requirement_args, missing or unknown, no_cache)
 
 
@@ -455,7 +486,7 @@ def _prepare_launcher_dependencies(*, setup_only=False):
     for name, files in groups.items():
         required = name == '框架' or setup_only
         try:
-            missing, unknown = _check_files(files)
+            missing, unknown = _check_files(files, allow_older=name == '框架')
         except (OSError, UnicodeError) as exc:
             log.warning(f'[{name}] 无法读取依赖清单: {exc}')
             if required or auto_install:
@@ -467,7 +498,7 @@ def _prepare_launcher_dependencies(*, setup_only=False):
             ready = False
     if pending:
         # 框架和各扩展共享同一个解释器，交给 pip 一起解析，避免后装的扩展覆盖先前的版本。
-        args = [arg for files in groups.values() for file in files for arg in ('-r', file)]
+        args = _pip_file_args([file for files in groups.values() for file in files])
         ready = _install_packages('启动环境', args, pending, False)
     return ready
 
