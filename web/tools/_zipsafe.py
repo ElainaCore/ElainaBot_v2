@@ -5,6 +5,8 @@ import shutil
 import stat
 import tempfile
 import zipfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 
 def is_within(base_dir: str, target: str) -> bool:
@@ -82,26 +84,48 @@ def safe_extractall(zf: zipfile.ZipFile, dest_dir: str) -> None:
                 shutil.copyfileobj(src, dst, length=1024 * 1024)
 
 
-def replace_dir_from_zip(zf: zipfile.ZipFile, target_dir: str, top_dir: str = '') -> None:
-    parent = os.path.dirname(target_dir)
-    stage = tempfile.mkdtemp(prefix='__update-', dir=parent)
-    backup_dir = backup_target = None
+@contextmanager
+def staged_zip(zf: zipfile.ZipFile, parent_dir: str) -> Iterator[str]:
+    """在目标目录所在文件系统暂存完整安装包，以便切换前检查。"""
+    stage = tempfile.mkdtemp(prefix='__update-', dir=parent_dir)
     try:
         safe_extractall(zf, stage)
-        source = os.path.join(stage, top_dir) if top_dir else stage
-        if top_dir and not os.path.isdir(source):
-            raise ValueError(f'压缩包缺少顶层目录: {top_dir!r}')
-        if os.path.exists(target_dir):
-            backup_dir = tempfile.mkdtemp(prefix='__update-old-', dir=parent)
-            backup_target = os.path.join(backup_dir, os.path.basename(os.path.normpath(target_dir)))
-            shutil.move(target_dir, backup_target)
-        shutil.move(source, target_dir)
-    except Exception:
-        if backup_target:
-            remove_path(target_dir, ignore_errors=True)
-            if os.path.exists(backup_target) and not os.path.exists(target_dir):
-                shutil.move(backup_target, target_dir)
-        raise
+        yield stage
     finally:
         remove_path(stage, ignore_errors=True)
+
+
+def replace_staged_dir(source: str, target_dir: str) -> None:
+    """用同文件系统上的暂存目录替换安装，恢复失败时保留旧目录。"""
+    if not os.path.lexists(target_dir):
+        os.rename(source, target_dir)
+        return
+
+    backup_dir = tempfile.mkdtemp(prefix='__update-old-', dir=os.path.dirname(target_dir))
+    backup_target = os.path.join(backup_dir, os.path.basename(os.path.normpath(target_dir)))
+    try:
+        os.rename(target_dir, backup_target)
+    except BaseException:
+        # 同文件系统 rename 失败时旧安装仍在原位，备份容器为空。
         remove_path(backup_dir, ignore_errors=True)
+        raise
+
+    try:
+        os.rename(source, target_dir)
+    except BaseException:
+        try:
+            os.rename(backup_target, target_dir)
+        except OSError as exc:
+            raise RuntimeError(f'恢复旧安装失败，原目录保留在 {backup_target}') from exc
+        remove_path(backup_dir, ignore_errors=True)
+        raise
+
+    remove_path(backup_dir, ignore_errors=True)
+
+
+def replace_dir_from_zip(zf: zipfile.ZipFile, target_dir: str, top_dir: str = '') -> None:
+    with staged_zip(zf, os.path.dirname(target_dir)) as stage:
+        source = os.path.join(stage, top_dir) if top_dir else stage
+        if not is_within(stage, source) or not os.path.isdir(source):
+            raise ValueError(f'压缩包缺少顶层目录: {top_dir!r}')
+        replace_staged_dir(source, target_dir)

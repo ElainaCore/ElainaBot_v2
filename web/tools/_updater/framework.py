@@ -7,7 +7,9 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import tempfile
+import threading
 import zipfile
 from datetime import datetime
 from pathlib import Path
@@ -28,9 +30,11 @@ from web.tools._updater.shared import (
     _load_mirror_cache,
     log,
 )
-from web.tools._zipsafe import safe_extractall
+from web.tools._zipsafe import remove_path, safe_extractall
 
 _SHA_RE = re.compile(r'[0-9a-f]{8,40}', re.IGNORECASE)
+_SQLITE_EXTENSIONS = ('.db', '.db3', '.s3db', '.sl3', '.sqlite', '.sqlite3')
+_INSTALL_LOCK = threading.Lock()  # 面板、定时任务和插件命令可使用不同的更新器实例
 
 
 def _normalize_version(version):
@@ -77,8 +81,10 @@ class FrameworkUpdater:
 
     def _save_version(self, version):
         version = _normalize_version(version)
+        temp_path = None
         try:
-            with open(self.version_file, 'w', encoding='utf-8') as f:
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=self.version_file.parent, delete=False) as f:
+                temp_path = f.name
                 json.dump(
                     {
                         'version': version,
@@ -88,9 +94,12 @@ class FrameworkUpdater:
                     indent=2,
                     ensure_ascii=False,
                 )
-            self.current_version = version
-        except (OSError, TypeError, ValueError):
-            pass
+            os.replace(temp_path, self.version_file)
+        finally:
+            if temp_path is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(temp_path)
+        self.current_version = version
 
     def _load_setting(self, key, default):
         try:
@@ -291,11 +300,88 @@ class FrameworkUpdater:
 
     # ==================== 备份 ====================
 
+    @staticmethod
+    def _has_sqlite_header(path):
+        if path.stat().st_size == 0:
+            return False
+        # 仅识别主文件格式，避免 SQLite 对其他格式的同名 journal 尝试恢复。
+        # 用 SQLite 自己打开，直接 open/close 活动库会释放本进程的 POSIX 文件锁。
+        try:
+            uri = path.resolve().as_uri() + '?mode=ro&immutable=1'
+            with contextlib.closing(sqlite3.connect(uri, uri=True)) as reader:
+                reader.execute('PRAGMA page_count').fetchone()
+        except sqlite3.DatabaseError as error:
+            if error.sqlite_errorcode == sqlite3.SQLITE_NOTADB:
+                return False
+            raise
+        return True
+
+    @staticmethod
+    def _backup_sqlite(archive, source, arcname, snapshot):
+        uri = source.resolve().as_uri() + '?mode=ro'
+        with (
+            contextlib.closing(sqlite3.connect(uri, uri=True)) as reader,
+            contextlib.closing(sqlite3.connect(snapshot)) as writer,
+        ):
+            # 固定读快照，包含 WAL 中已提交的事务。独占锁按连接超时返回。
+            reader.execute('BEGIN')
+            reader.execute('SELECT count(*) FROM sqlite_master').fetchone()
+            reader.backup(writer, pages=256)
+        info = zipfile.ZipInfo.from_file(source, arcname)
+        info.file_size = snapshot.stat().st_size
+        info.compress_type = archive.compression
+        with snapshot.open('rb') as payload, archive.open(info, 'w') as member:
+            shutil.copyfileobj(payload, member)
+        snapshot.unlink()
+
+    def _backup_files(self, log_dir_name):
+        log_prefix = os.path.join('data', log_dir_name)
+        skip_prefixes = (
+            'plugins', 'modules', os.path.join('data', 'backup'), os.path.join('data', 'temp_update'),
+            os.path.join('data', 'media'), log_prefix,
+        )
+        skip_contains = ('.git', '__pycache__', 'node_modules')
+
+        def walk_error(error):
+            raise error
+
+        for root, dirs, files in os.walk(self.base_dir, onerror=walk_error):
+            rel = os.path.relpath(root, self.base_dir)
+            if rel.startswith(skip_prefixes) or any(s in rel for s in skip_contains):
+                dirs.clear()
+                continue
+            dirs[:] = [d for d in dirs if not os.path.relpath(os.path.join(root, d), self.base_dir).startswith(skip_prefixes)]
+            paths = [Path(root, name) for name in files if not any(s in name for s in skip_contains)]
+            databases = {
+                path.name for path in paths
+                if path.suffix.lower() in _SQLITE_EXTENSIONS and path.is_file() and self._has_sqlite_header(path)
+            }
+            for path in paths:
+                stem, _, suffix = path.name.rpartition('-')
+                if suffix in ('wal', 'shm', 'journal') and stem in databases:
+                    continue
+                if path.is_symlink() and not path.exists():
+                    log.warning(f'备份跳过无效链接: {path}')
+                    continue
+                if not path.is_file() and path.exists():
+                    continue
+                yield path, path.name in databases
+
+        # 日志目录仅备份各个机器人的这两个业务数据库。
+        log_dir = self.base_dir / log_prefix
+        if log_dir.is_dir():
+            for appid_dir in log_dir.iterdir():
+                if appid_dir.is_dir():
+                    for db_name in ('data.db', 'dau.db'):
+                        db_file = appid_dir / db_name
+                        if db_file.is_file():
+                            yield db_file, True
+
     def backup_current_version(self):
         try:
             backup_dir = self.base_dir / 'data' / 'backup'
             backup_dir.mkdir(parents=True, exist_ok=True)
-            ts = datetime.now().strftime('%Y%m%d_%H%M%S')
+            ts = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
             backup_file = backup_dir / f'backup_{self.current_version}_{ts}.zip'
 
             # 读取日志目录名 (默认 'log')
@@ -303,61 +389,19 @@ class FrameworkUpdater:
                 with open(self.base_dir / 'config' / 'settings.yaml', encoding='utf-8') as f:
                     _s = yaml.safe_load(f) or {}
                 log_dir_name = (_s.get('logging') or {}).get('dir', 'log')
-            except Exception:
+            except FileNotFoundError:
                 log_dir_name = 'log'
-            log_prefix = f'data/{log_dir_name}'
-            log_prefix_win = f'data\\{log_dir_name}'
-
-            skip_prefixes = (
-                'plugins',
-                'modules',
-                'data/backup',
-                'data/temp_update',
-                'data/media',
-                'data\\backup',
-                'data\\temp_update',
-                'data\\media',
-                log_prefix,
-                log_prefix_win,
-            )
-            skip_contains = ('.git', '__pycache__', 'node_modules')
-
-            # 日志目录中仅备份的文件 (每个 appid 子目录下的)
-            log_keep_names = frozenset({'data.db', 'dau.db'})
-
-            with zipfile.ZipFile(backup_file, 'w', zipfile.ZIP_DEFLATED) as zf:
-                for root, dirs, files in os.walk(self.base_dir):
-                    rel = os.path.relpath(root, self.base_dir)
-                    if any(rel.startswith(p) for p in skip_prefixes) or any(s in rel for s in skip_contains):
-                        dirs[:] = []
-                        continue
-                    dirs[:] = [d for d in dirs if not any(os.path.relpath(os.path.join(root, d), self.base_dir).startswith(p) for p in skip_prefixes)]
-                    for fname in files:
-                        fp = os.path.join(root, fname)
-                        if any(s in fp for s in skip_contains):
-                            continue
-                        if not os.path.isfile(fp):  # 悬空符号链接等
-                            log.warning(f'备份跳过无效文件: {fp}')
-                            continue
-                        try:
-                            zf.write(fp, os.path.relpath(fp, self.base_dir))
-                        except OSError as e:
-                            log.warning(f'备份跳过 {fp}: {e}')
-
-                # 单独收集日志目录中的 data.db / dau.db
-                log_abs = self.base_dir / 'data' / log_dir_name
-                if log_abs.is_dir():
-                    for appid_dir in log_abs.iterdir():
-                        if not appid_dir.is_dir():
-                            continue
-                        for db_name in log_keep_names:
-                            db_file = appid_dir / db_name
-                            if db_file.is_file():
-                                zf.write(
-                                    str(db_file),
-                                    os.path.relpath(str(db_file), self.base_dir),
-                                )
-
+            with tempfile.TemporaryDirectory(dir=backup_dir) as staging:
+                temp_archive = Path(staging, 'backup.tmp')
+                snapshot = Path(staging, 'snapshot.db')
+                with zipfile.ZipFile(temp_archive, 'w', zipfile.ZIP_DEFLATED) as zf:
+                    for path, is_sqlite in self._backup_files(log_dir_name):
+                        arcname = os.path.relpath(path, self.base_dir)
+                        if is_sqlite:
+                            self._backup_sqlite(zf, path, arcname, snapshot)
+                        else:
+                            zf.write(path, arcname)
+                os.replace(temp_archive, backup_file)
             return str(backup_file)
         except Exception as e:
             log.error(f'备份失败: {e}')
@@ -378,6 +422,78 @@ class FrameworkUpdater:
                 return True
         return False
 
+    def _install_files(self, source, version, result):
+        # 暂存文件和旧副本与目标同卷，包括被单独挂载的插件目录。
+        work_dirs: dict[Path, Path] = {}
+        keep_dirs: set[Path] = set()
+        created_dirs: set[Path] = set()
+        staged: list[tuple[Path, Path, Path | None]] = []
+        installed: list[tuple[Path, Path | None]] = []
+        try:
+            for root, _, names in os.walk(source):
+                for name in names:
+                    src = Path(root) / name
+                    rel = src.relative_to(source)
+                    if self._should_skip(str(rel)):
+                        result['skipped'] += 1
+                        continue
+                    dst = self.base_dir / rel
+                    if dst.parent not in work_dirs:
+                        parent = dst.parent
+                        while not parent.exists():
+                            created_dirs.add(parent)
+                            parent = parent.parent
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        work = Path(tempfile.mkdtemp(prefix='.elaina-update-', dir=dst.parent))
+                        work_dirs[dst.parent] = work
+                        (work / 'new').mkdir()
+                        (work / 'old').mkdir()
+                    work = work_dirs[dst.parent]
+                    new = work / 'new' / name
+                    shutil.copy2(src, new)
+                    previous = None
+                    if os.path.lexists(dst):
+                        previous = work / 'old' / name
+                        shutil.copy2(dst, previous, follow_symlinks=False)
+                        if dst.is_file():
+                            new.chmod(new.stat().st_mode | (dst.stat().st_mode & 0o111))
+                    staged.append((new, dst, previous))
+
+            for new, dst, previous in staged:
+                os.replace(new, dst)
+                installed.append((dst, previous))
+            # 版本记录也在事务内，写入失败时仍有全部旧文件可供恢复。
+            self._save_version(version)
+            result['updated'] = len(installed)
+        except BaseException as exc:
+            failures = []
+            for dst, previous in reversed(installed):
+                try:
+                    if previous is None:
+                        dst.unlink(missing_ok=True)
+                    else:
+                        os.replace(previous, dst)
+                except OSError as restore_error:
+                    if previous is not None:
+                        keep_dirs.add(work_dirs[dst.parent])
+                    recovery = f'旧文件保存在 {previous}' if previous is not None else '需移除本次新增文件'
+                    failures.append(f'{dst}: {restore_error}（{recovery}）')
+            if failures:
+                result['updated'] = len(failures)
+                raise RuntimeError(f'{exc}；回滚未完成：' + '；'.join(failures)) from exc
+            raise
+        finally:
+            for work in work_dirs.values():
+                if work not in keep_dirs:
+                    try:
+                        remove_path(str(work))
+                    except OSError as cleanup_error:
+                        log.warning(f'更新暂存目录未能清理 {work}: {cleanup_error}')
+            # 仅移除本次创建且仍为空的目录。
+            for directory in sorted(created_dirs, key=lambda p: len(p.parts), reverse=True):
+                with contextlib.suppress(OSError):
+                    directory.rmdir()
+
     def apply_update(self, zip_file, version, skip_backup=False):
         result = {
             'success': False,
@@ -386,67 +502,33 @@ class FrameworkUpdater:
             'skipped': 0,
             'config_diff': None,
         }
-        try:
-            if skip_backup:
-                self._report('backing_up', '跳过备份...', 45)
-            else:
-                self._report('backing_up', '正在备份...', 45)
-                backup = self.backup_current_version()
-                if not backup:
-                    self._report('failed', '备份失败', 0)
-                    return result
-
-            self._report('updating', '正在解压...', 55)
-            temp = self.base_dir / 'data' / 'temp_extract'
-            if temp.exists():
-                shutil.rmtree(temp)
-            temp.mkdir(parents=True)
-
-            with zipfile.ZipFile(zip_file, 'r') as zf:
-                safe_extractall(zf, str(temp))
-
-            items = list(temp.iterdir())
-            source = items[0] if len(items) == 1 and items[0].is_dir() else temp
-
-            self._report('updating', '正在更新文件...', 60)
-            # 两阶段原子更新: 先全部写入 .update_new 暂存文件, 再逐个 os.replace 替换
-            # 避免中途失败 (断网/磁盘满/权限) 留下新旧混杂的半更新状态 (如 Docker 重启后 No module named 'core.base.tasks')
-            staged = []
+        with _INSTALL_LOCK:
             try:
-                for root, _, files in os.walk(source):
-                    for fname in files:
-                        src = os.path.join(root, fname)
-                        rel = os.path.relpath(src, source)
-                        if self._should_skip(rel):
-                            result['skipped'] += 1
-                            continue
-                        dst = self.base_dir / rel
-                        dst.parent.mkdir(parents=True, exist_ok=True)
-                        tmp = dst.with_name(dst.name + '.update_new')
-                        shutil.copy2(src, tmp)
-                        staged.append((tmp, dst))
-                for tmp, dst in staged:
-                    # 保留原文件的可执行位（zip 解压会丢失，否则容器入口脚本覆盖后无法重启）
-                    with contextlib.suppress(OSError):
-                        os.chmod(tmp, os.stat(tmp).st_mode | (os.stat(dst).st_mode & 0o111))
-                    os.replace(tmp, dst)
-                    result['updated'] += 1
-            except BaseException:
-                for tmp, _dst in staged:
-                    with contextlib.suppress(OSError):
-                        os.unlink(tmp)
-                raise
+                if skip_backup:
+                    self._report('backing_up', '跳过备份...', 45)
+                else:
+                    self._report('backing_up', '正在备份...', 45)
+                    if not self.backup_current_version():
+                        raise OSError('备份失败')
 
-            shutil.rmtree(temp, ignore_errors=True)
-            if os.path.exists(zip_file):
-                os.remove(zip_file)
-
-            result['success'] = True
-            result['message'] = f'更新成功！更新 {result["updated"]} 个文件，跳过 {result["skipped"]} 个'
-            self._report('completed', result['message'], 100, result['config_diff'])
-        except Exception as e:
-            result['message'] = f'更新失败: {e}'
-            self._report('failed', result['message'], 0)
+                self._report('updating', '正在解压...', 55)
+                temp_root = self.base_dir / 'data' / 'temp_update'
+                temp_root.mkdir(exist_ok=True)
+                with tempfile.TemporaryDirectory(dir=temp_root, ignore_cleanup_errors=True) as temp:
+                    with zipfile.ZipFile(zip_file) as zf:
+                        safe_extractall(zf, temp)
+                    items = list(Path(temp).iterdir())
+                    source = items[0] if len(items) == 1 and items[0].is_dir() else Path(temp)
+                    self._report('updating', '正在更新文件...', 60)
+                    self._install_files(source, version, result)
+                with contextlib.suppress(OSError):
+                    os.remove(zip_file)
+                result['success'] = True
+                result['message'] = f'更新成功！更新 {result["updated"]} 个文件，跳过 {result["skipped"]} 个'
+                self._report('completed', result['message'], 100, result['config_diff'])
+            except Exception as e:
+                result['message'] = f'更新失败: {e}'
+                self._report('failed', result['message'], 0)
         return result
 
     # ==================== 更新流程 ====================
@@ -465,7 +547,6 @@ class FrameworkUpdater:
         # apply_update 为同步阻塞操作 (备份/解压/复制), 放线程执行避免阻塞事件循环导致进度接口无响应
         result = await asyncio.to_thread(self.apply_update, zip_file, version, skip_backup)
         if result['success']:
-            self._save_version(version)
             result['environment'] = env
             if auto_restart:
                 self._trigger_restart()
@@ -520,10 +601,8 @@ class FrameworkUpdater:
             version = version_name or f'upload_{datetime.now().strftime("%Y%m%d_%H%M%S")}'
             self._report('updating', '正在应用更新...', 40)
             result = self.apply_update(zip_file_path, version, skip_backup=skip_backup)
-            if result['success']:
-                self._save_version(version)
-                if auto_restart:
-                    self._trigger_restart()
+            if result['success'] and auto_restart:
+                self._trigger_restart()
             return result
         except Exception as e:
             self._report('failed', f'更新失败: {e}', 0)

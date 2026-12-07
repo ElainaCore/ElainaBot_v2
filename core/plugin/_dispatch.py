@@ -124,13 +124,14 @@ class _DispatchMixin:
         event.appid = appid
         et: str = event.event_type
         event._sender = sender
+        is_interaction = et == INTERACTION_CREATE
 
         # 按机器人配置决定按钮回调是否仅交给显式订阅者，默认沿用通配分发。
-        if et == INTERACTION_CREATE and cfg.get_bot_setting(appid, 'message.interaction_explicit_only', False):
+        if is_interaction and cfg.get_bot_setting(appid, 'message.interaction_explicit_only', False):
             explicit_only = True
 
-        # ── 非消息事件快速路径: 跳过黑名单/维护/权限检查 ──
-        if et not in _FULL_CHECK_TYPES:
+        # 生命周期等通知沿用订阅路径，用户主动触发的按钮与消息共用权限检查。
+        if not is_interaction and et not in _FULL_CHECK_TYPES:
             handlers = self._handlers_for(et, explicit_only=explicit_only)
             if not handlers:
                 event.finish_dispatch()
@@ -155,7 +156,6 @@ class _DispatchMixin:
             spawn(self._run_chain(matched, event, user_id, et, content))
             return True
 
-        # ── 消息事件: 完整检查链 ──
         _get = cfg.get_bot_setting
         is_group_msg: bool = et == 'GROUP_MESSAGE_CREATE'
         is_at_self: bool = getattr(event, 'is_at_self', False)
@@ -178,7 +178,9 @@ class _DispatchMixin:
         # 黑名单 (始终拦截，启用回复时按用户或群冷却)
         bl: tuple[str, str] | None = self._check_blacklist(event)
         if bl:
-            if not suppress_reply and _get(appid, 'blacklist.reply', True):
+            if is_interaction:
+                event.finish_dispatch()
+            elif not suppress_reply and _get(appid, 'blacklist.reply', True):
                 kind, reason = bl
                 target_id = user_id if kind == 'user' else event.group_id
                 if self._reserve_blacklist_reply(appid, kind, str(target_id)):
@@ -189,9 +191,22 @@ class _DispatchMixin:
 
         # 维护模式
         if _get(appid, 'maintenance.enabled', False) and not self._is_owner(event):
-            if not suppress_reply and _get(appid, 'maintenance.reply', True):
+            if is_interaction:
+                event.finish_dispatch()
+            elif not suppress_reply and _get(appid, 'maintenance.reply', True):
                 spawn(event.reply(template_name='maintenance'))
             return True
+
+        if is_interaction:
+            # 按钮数据按原文匹配一次，保留订阅、优先级和 block 规则。
+            handled = self._match_handlers(
+                self._handlers_for(et, explicit_only=explicit_only), content, event, appid,
+                is_non_at=False, non_at_ok=False, scene=_event_scene(event),
+                user_id=user_id, et=et, content=content,
+            )
+            if not handled:
+                event.finish_dispatch()
+            return handled
 
         # 非AT群消息权限
         non_at_ok: bool = False
@@ -287,7 +302,10 @@ class _DispatchMixin:
             # 权限
             if h['owner_only'] and not self._is_owner(event):
                 self._fire_chain(matched, event, user_id, et, content)
-                if not is_non_at:
+                if et == INTERACTION_CREATE:
+                    if not matched:
+                        event.finish_dispatch()
+                elif not is_non_at:
                     spawn(
                         event.reply(
                             template_name='owner_only',
