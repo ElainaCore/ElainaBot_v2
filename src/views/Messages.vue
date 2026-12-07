@@ -6,6 +6,7 @@ import axios from '../utils/axios'
 import { parseMessageReference } from '../utils/messageReference'
 import { safeResourceUrl, parseMessageMedia } from '../utils/messageMarkdown'
 import { copyText } from '../utils/clipboard'
+import { createMessageBuffer, useTimelineWindow } from '../utils/messageTimeline'
 import SvgIcon from '../components/SvgIcon.vue'
 import MessageAvatar from '../components/messages/MessageAvatar.vue'
 import MessageContent from '../components/messages/MessageContent.vue'
@@ -277,6 +278,10 @@ const visibleMessages = computed(() => {
     )
   })
 })
+const timeline = useTimelineWindow(visibleMessages, historyRef, messageKey, () => stickToBottom.value)
+const timelineWindow = timeline.window
+const inbox = createMessageBuffer(messageKey)
+const shownKeys = computed(() => new Set(history.value.map(messageKey)))
 const isFiltering = computed(() => !!messageSearch.value.trim() || messageDirection.value !== 'all')
 const canSend = computed(() => {
   if (!current.value || sending.value) return false
@@ -828,6 +833,9 @@ function fetchChatsDebounced() {
 }
 
 function resetConversation() {
+  inbox.clear()
+  _historyRevision++
+  _recoverOlder = false
   _selectId++
   current.value = null
   history.value = []
@@ -859,11 +867,14 @@ function resetConversation() {
 }
 
 let _refreshSelection = null
+let _historyRevision = 0
+let _recoverOlder = false
 async function refreshCurrentChat(prune = false) {
   if (!current.value || _unmounted || historyLoading.value) return
   const selection = _selectId
   if (_refreshSelection === selection) return
   _refreshSelection = selection
+  const revision = _historyRevision
   const before = prune ? new Set(history.value.map(messageKey)) : null
   try {
     const res = await axios.post('/api/message/history', {
@@ -874,14 +885,21 @@ async function refreshCurrentChat(prune = false) {
     if (_unmounted || selection !== _selectId || !current.value) return
     const msgs = res.data?.data?.messages || []
     lastMsgId.value = res.data?.data?.last_msg_id || lastMsgId.value
-    if (prune && stickToBottom.value) {
+    if (prune && stickToBottom.value && !loadingOlder.value && revision === _historyRevision &&
+        (!_recoverOlder || msgs.some(message => shownKeys.value.has(messageKey(message))))) {
       const seen = new Set(msgs.map(messageKey))
-      const live = history.value.filter(message => !before.has(messageKey(message)) && !seen.has(messageKey(message)))
+      // Logs still waiting for a database flush can be newer than the latest HTTP page.
+      const newestStored = String(msgs[msgs.length - 1]?.timestamp || '')
+      const live = history.value.filter(message => !seen.has(messageKey(message)) &&
+        (!before.has(messageKey(message)) ||
+          (/^(?:rt_|lc_rt_)/.test(String(message.id)) && String(message.timestamp) >= newestStored)))
       msgs.forEach(prepareMessage)
       history.value = [...msgs, ...live].sort((a, b) => String(a.timestamp).localeCompare(String(b.timestamp)))
       historyCursor.value = res.data?.data?.next_cursor || ''
       oldestDate.value = res.data?.data?.oldest_date || localDate()
       hasMore.value = res.data?.data?.has_more === true
+      _recoverOlder = false
+      _historyRevision++
       collectMentions(msgs)
       resolveMessageReferences(history.value)
       await nextTick()
@@ -889,18 +907,21 @@ async function refreshCurrentChat(prune = false) {
       return
     }
     const seen = new Set(history.value.map(messageKey))
-    const fresh = msgs.filter((message) => !seen.has(messageKey(message)))
+    const boundary = _recoverOlder ? String(history.value[0]?.timestamp || '') : ''
+    const fresh = msgs.filter((message) => !seen.has(messageKey(message)) && String(message.timestamp) >= boundary)
     if (!fresh.length) return
-    const stick = stickToBottom.value
+    if (!stickToBottom.value) {
+      for (const message of fresh) queueLiveMessage(prepareMessage(message))
+      return
+    }
     for (const message of fresh) prepareMessage(message)
     collectMentions(fresh)
     history.value = [...history.value, ...fresh].sort((a, b) =>
       String(a.timestamp).localeCompare(String(b.timestamp))
     )
     resolveMessageReferences(history.value)
-    if (!stick) newMessageCount.value += fresh.length
     await nextTick()
-    if (stick) scrollBottom()
+    if (stickToBottom.value) scrollBottom()
   } catch {
     /* Keep the current history visible while reconnecting. */
   } finally {
@@ -955,6 +976,7 @@ let _selectId = 0
 async function selectChat(chat) {
   resetConversation()
   const selection = _selectId
+  const revision = _historyRevision
   current.value = chat
   msgText.value = ''
   stickToBottom.value = true
@@ -966,7 +988,7 @@ async function selectChat(chat) {
       chat_id: chat.chat_id,
       appid: currentAppid(), limit: HISTORY_PAGE, include_raw: false
     })
-    if (_unmounted || selection !== _selectId) return
+    if (_unmounted || selection !== _selectId || revision !== _historyRevision) return
     const msgs = res.data?.data?.messages || []
     for (const message of msgs) prepareMessage(message)
     resolveMessageReferences(msgs)
@@ -992,7 +1014,7 @@ async function selectChat(chat) {
     await nextTick()
     scrollBottom()
   } catch (error) {
-    if (selection === _selectId && !_unmounted) {
+    if (selection === _selectId && !_unmounted && revision === _historyRevision) {
       historyError.value = error.normalizedMessage || '消息加载失败，请重试'
       hasMore.value = false
     }
@@ -1005,46 +1027,66 @@ async function loadOlder() {
   if (loadingOlder.value || historyLoading.value || !hasMore.value || !current.value || !oldestDate.value)
     return
   const selection = _selectId
+  const revision = _historyRevision
   loadingOlder.value = true
   olderError.value = ''
   try {
-    const res = await axios.post('/api/message/history', {
-      chat_type: apiChatType.value,
-      chat_id: current.value.chat_id,
-      appid: currentAppid(),
-      ...(historyCursor.value ? { cursor: historyCursor.value } : { before_date: oldestDate.value }),
-      limit: HISTORY_PAGE, include_raw: false
-    })
-    if (_unmounted || selection !== _selectId) return
-    const msgs = res.data?.data?.messages || []
-    const seen = new Set(history.value.map(messageKey))
-    const fresh = msgs.filter((message) => !seen.has(messageKey(message)))
+    // A trimmed live row has no server cursor. Walk the server pages for its day until
+    // one reaches the retained window. Failed or superseded requests leave the repair pending.
+    const boundary = _recoverOlder ? String(history.value[0]?.timestamp || '') : ''
+    let pageParams = historyCursor.value ? { cursor: historyCursor.value } : { before_date: oldestDate.value }
+    if (boundary) {
+      const day = new Date(boundary.slice(0, 10) + 'T00:00:00Z')
+      if (Number.isFinite(day.getTime())) {
+        day.setUTCDate(day.getUTCDate() + 1)
+        pageParams = { before_date: day.toISOString().slice(0, 10) }
+      } else pageParams = {}
+    }
+    let page, fresh
+    do {
+      const res = await axios.post('/api/message/history', {
+        chat_type: apiChatType.value, chat_id: current.value.chat_id, appid: currentAppid(),
+        ...pageParams, limit: HISTORY_PAGE, include_raw: false
+      })
+      if (_unmounted || selection !== _selectId || revision !== _historyRevision) return
+      page = res.data?.data || {}
+      const msgs = page.messages || []
+      if (boundary && !pageParams.cursor && String(msgs[msgs.length - 1]?.timestamp || '') < boundary) {
+        olderError.value = '最近的实时消息尚未写入历史，请稍后重试'
+        return
+      }
+      const seen = shownKeys.value
+      fresh = msgs.filter(message => !seen.has(messageKey(message)) && (!boundary || String(message.timestamp) <= boundary))
+      if (!boundary || fresh.length || !page.has_more || !page.next_cursor || page.next_cursor === pageParams.cursor) break
+      pageParams = { cursor: page.next_cursor }
+    } while (true)
     for (const message of fresh) prepareMessage(message)
     collectMentions(fresh)
-    const el = historyRef.value
-    const prevHeight = el?.scrollHeight || 0
-    const prevTop = el?.scrollTop || 0
+    const anchor = timeline.anchor()
     stickToBottom.value = false
-    history.value = [...fresh, ...history.value]
+    history.value = [...fresh, ...history.value].sort((a, b) => String(a.timestamp).localeCompare(String(b.timestamp)))
     resolveMessageReferences(history.value)
-    const nextDate = res.data?.data?.oldest_date
-    const nextCursor = res.data?.data?.next_cursor || ''
-    hasMore.value = res.data?.data?.has_more !== false && (nextCursor ? nextCursor !== historyCursor.value : !!nextDate && nextDate < oldestDate.value)
+    const nextDate = page.oldest_date
+    const nextCursor = page.next_cursor || ''
+    hasMore.value = page.has_more !== false && (nextCursor ? nextCursor !== pageParams.cursor : !!nextDate && nextDate < oldestDate.value)
     historyCursor.value = nextCursor
     oldestDate.value = nextDate || oldestDate.value
+    _recoverOlder = false
+    _historyRevision++
     if (apiChatType.value === 'group') fetchGroupRoles(current.value.chat_id, currentAppid())
     await nextTick()
-    if (el) el.scrollTop = prevTop + el.scrollHeight - prevHeight
+    timeline.restore(anchor, true)
   } catch (error) {
-    if (selection === _selectId) olderError.value = error.normalizedMessage || '历史消息加载失败'
+    if (selection === _selectId && revision === _historyRevision) olderError.value = error.normalizedMessage || '历史消息加载失败'
   } finally {
     if (selection === _selectId) loadingOlder.value = false
   }
 }
 
 function onHistoryScroll() {
+  timeline.readViewport()
   stickToBottom.value = isNearBottom()
-  if (stickToBottom.value) newMessageCount.value = 0
+  if (stickToBottom.value && inbox.count) flushLiveMessages()
 }
 function onMediaLoad() {
   if (stickToBottom.value && !loadingOlder.value) nextTick(scrollBottom)
@@ -1163,9 +1205,11 @@ function isNearBottom() {
   return el.scrollHeight - el.scrollTop - el.clientHeight < 80
 }
 function scrollBottom() {
+  stickToBottom.value = true
+  if (inbox.count) flushLiveMessages()
   const el = historyRef.value
   if (el) el.scrollTop = el.scrollHeight
-  stickToBottom.value = true
+  timeline.readViewport()
   newMessageCount.value = 0
 }
 watch(historyRef, (element) => {
@@ -1230,26 +1274,32 @@ function matchesCurrentLog(data) {
   return apiChatType.value === 'group' ? gid === current.value.chat_id : uid === current.value.chat_id && (!gid || gid === 'c2c')
 }
 
-const _liveMessages = []
 let _liveFrame = null
 let _rolesTimer = null
+let liveSerial = 0
+
 function flushLiveMessages() {
   _liveFrame = null
-  if (_unmounted) return
-  const seen = new Set(history.value.map(messageKey))
-  const fresh = []
-  for (const { selection, item } of _liveMessages.splice(0)) {
-    if (selection !== _selectId || seen.has(messageKey(item))) continue
-    seen.add(messageKey(item))
-    fresh.push(item)
+  if (_unmounted || !stickToBottom.value || !inbox.count) return
+  const { items, overflow } = inbox.take()
+  const fresh = items.filter(item => !shownKeys.value.has(messageKey(item)))
+  newMessageCount.value = 0
+  if (!fresh.length && !overflow) return
+  for (const item of fresh) {
     if (!item.is_self && item.user_id && !nickCache[item.user_id]) queueNickname(item.user_id)
   }
-  if (!fresh.length) return
-  const stick = stickToBottom.value
   collectMentions(fresh)
-  history.value = [...history.value, ...fresh].sort((a, b) => String(a.timestamp).localeCompare(String(b.timestamp)))
-  const latest = [...history.value].reverse().find(message => !message.is_self && !message.event_type && message.message_id && String(message.timestamp).startsWith(localDate()))
-  if (latest) lastMsgId.value = latest.message_id
+  const merged = [...history.value, ...fresh].sort((a, b) => String(a.timestamp).localeCompare(String(b.timestamp)))
+  const compact = merged.length > 800
+  history.value = overflow ? items.sort((a, b) => String(a.timestamp).localeCompare(String(b.timestamp)))
+    : compact ? merged.slice(-400) : merged
+  if (compact || overflow) {
+    _historyRevision++
+    _recoverOlder = true
+    historyCursor.value = ''
+    oldestDate.value = history.value[0]?.timestamp?.slice(0, 10) || localDate()
+    hasMore.value = true
+  }
   resolveMessageReferences(history.value)
   if (apiChatType.value === 'group' && !_rolesTimer) {
     _rolesTimer = setTimeout(() => {
@@ -1257,14 +1307,19 @@ function flushLiveMessages() {
       if (current.value) fetchGroupRoles(current.value.chat_id, currentAppid())
     }, 250)
   }
-  if (stick) {
-    nextTick(scrollBottom)
-    if (history.value.length > 800) refreshCurrentChat(true)
-  } else newMessageCount.value += fresh.length
+  nextTick(() => { if (stickToBottom.value) scrollBottom() })
+  if (compact || overflow) refreshCurrentChat(true)
 }
+
 function queueLiveMessage(item) {
-  _liveMessages.push({ selection: _selectId, item })
-  if (_liveFrame === null) _liveFrame = requestAnimationFrame(flushLiveMessages)
+  if (shownKeys.value.has(messageKey(item))) return
+  if (!item.is_self && !item.event_type && item.message_id && String(item.timestamp).startsWith(localDate())) {
+    lastMsgId.value = item.message_id
+  }
+  inbox.add(item)
+  if (stickToBottom.value) {
+    if (_liveFrame === null) _liveFrame = requestAnimationFrame(flushLiveMessages)
+  } else newMessageCount.value = inbox.count
 }
 function onNewLog(data) {
   if (!data || _unmounted) return
@@ -1283,7 +1338,7 @@ function onNewLog(data) {
   const uid = data.user_id || ''
   const nick = data.is_bot ? data.bot_name || 'Bot' : nickCache[uid] || `用户${uid.slice(-6)}`
   const item = prepareMessage({
-    id: `rt_${Date.now()}_${_liveMessages.length}`,
+    id: `rt_${Date.now()}_${++liveSerial}`,
     message_id: data.message_id || '',
     reference_id: data.reference_id || '',
     user_id: uid,
@@ -1307,7 +1362,7 @@ function onLifecycleLog(data) {
   if (!['group_member_add', 'group_member_del'].includes(data.type)) return
   const uid = data.user_id || ''
   queueLiveMessage({
-    id: `lc_rt_${Date.now()}_${_liveMessages.length}`,
+    id: `lc_rt_${Date.now()}_${++liveSerial}`,
     message_id: '',
     user_id: data.user_id || '',
     appid: data.appid || '',
@@ -1322,7 +1377,8 @@ function onLifecycleLog(data) {
 function onAuditLog(data) {
   if (data.appid && currentAppid() && String(data.appid) !== currentAppid()) return
   if (!data.audit_id) return
-  const m = history.value.find((msg) => msg.message_id === data.audit_id)
+  const matches = (msg) => msg.message_id === data.audit_id
+  const m = history.value.find(matches) || inbox.find(matches)
   if (m) {
     if (data.passed && data.message_id) {
       m.message_id = data.message_id
@@ -1506,6 +1562,7 @@ onUnmounted(() => {
   clearTimeout(_searchTimer)
   clearTimeout(_copyTimer)
   historyResizeObserver?.disconnect()
+  inbox.clear()
   clearImg()
 })
 </script>
@@ -1833,12 +1890,18 @@ onUnmounted(() => {
                       <div v-else-if="history.length" class="history-start">
                         <span class="history-start-label">没有更早的消息了</span>
                       </div>
-                      <template v-for="(message, index) in visibleMessages" :key="messageKey(message)">
+                      <div aria-hidden="true" data-timeline-start :style="{ height: timelineWindow.before + 'px' }"></div>
+                      <div
+                        v-for="(message, index) in timelineWindow.rows"
+                        :key="messageKey(message)"
+                        :data-timeline-key="messageKey(message)"
+                        style="display: flow-root"
+                      >
                         <div
                           v-if="
-                            !index ||
+                            !(index + timelineWindow.first) ||
                             message.timestamp?.slice(0, 10) !==
-                              visibleMessages[index - 1].timestamp?.slice(0, 10)
+                              visibleMessages[index + timelineWindow.first - 1].timestamp?.slice(0, 10)
                           "
                           class="date-divider"
                         >
@@ -2059,7 +2122,8 @@ onUnmounted(() => {
                             </div>
                           </div>
                         </article>
-                      </template>
+                      </div>
+                      <div aria-hidden="true" :style="{ height: timelineWindow.after + 'px' }"></div>
                       <div v-if="!visibleMessages.length" class="timeline-empty">
                         <span><SvgIcon :name="isFiltering ? 'search' : 'chat-group'" :size="28" /></span>
                         <h3>{{ isFiltering ? '没有找到匹配的消息' : '还没有消息记录' }}</h3>
