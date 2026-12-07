@@ -23,7 +23,8 @@ from aiohttp.helpers import get_env_proxy_for_url
 from yarl import URL
 
 from core.application import get_app
-from web.tools._updater.mirror import detect_environment
+from core.base.tasks import finish_in_thread as _finish_in_thread
+from web.tools._updater.mirror import detect_environment, is_docker
 from web.tools._updater.shared import (
     DEFAULT_SKIP,
     DEFAULT_WHITELIST,
@@ -57,28 +58,11 @@ async def _proxy_settings(url):
     return {'proxy': proxy, 'proxy_auth': auth}
 
 
-async def _finish_in_thread(operation, *args):
-    """取消等待者时，先让已接手文件的工作线程结束。"""
-    worker = asyncio.get_running_loop().run_in_executor(None, operation, *args)
-    cancellation = None
-    while True:
-        try:
-            result = await asyncio.shield(worker)
-            break
-        except asyncio.CancelledError as exc:
-            cancellation = exc
-            if worker.done():
-                result = worker.result()
-                break
-    if cancellation is not None:
-        raise cancellation
-    return result
-
-
 class FrameworkUpdater:
     def __init__(self, base_dir: str):
         self.base_dir = Path(base_dir)
-        self.version_file = self.base_dir / 'data' / 'version.json'
+        # 默认 Docker 部署只持久化 data 等目录，版本必须和框架代码一起替换。
+        self.version_file = self.base_dir / ('.elaina-version.json' if is_docker() else 'data/version.json')
         self.settings_file = self.base_dir / 'data' / 'update_settings.json'
         (self.base_dir / 'data').mkdir(exist_ok=True)
 

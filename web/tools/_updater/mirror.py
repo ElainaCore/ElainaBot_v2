@@ -79,19 +79,20 @@ async def get_fast_mirrors(force=False):
 # ==================== 环境检测 ====================
 
 
+def is_docker():
+    if os.path.exists('/.dockerenv'):
+        return True
+    try:
+        with open('/proc/1/cgroup') as f:
+            cgroup = f.read()
+        return 'docker' in cgroup or 'containerd' in cgroup
+    except OSError:
+        return False
+
+
 def detect_environment():
     """检测运行环境, 返回 {docker, writable, warning}"""
-    info = {'docker': False, 'writable': True, 'warnings': []}
-    # Docker 检测
-    if os.path.exists('/.dockerenv'):
-        info['docker'] = True
-    else:
-        try:
-            with open('/proc/1/cgroup') as f:
-                if 'docker' in f.read() or 'containerd' in f.read():
-                    info['docker'] = True
-        except OSError:
-            pass
+    info = {'docker': is_docker(), 'writable': True, 'warnings': []}
     # 可写性检测
     try:
         test_file = os.path.join(

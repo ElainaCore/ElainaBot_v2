@@ -24,6 +24,7 @@ def mask_id(value: object, visible: int = 3, mask: str = '****') -> str:
 _PLUGIN_DIR = Path(__file__).resolve().parent
 IMG = 'https://i0.hdslb.com/bfs/openplatform/559162218f455ea859c783dceeda65cb1c724f4c.png'
 # 固定模板 ID；使用其他机器人时，直接在这里替换为该机器人自己的模板。
+# 单次订阅模板还需在该机器人的 subscribe.once_template_ids 列表中填写带引号的 ID。
 SUBSCRIBE_TEMPLATE_ID = '102134274_1749040268'
 MARKDOWN_TEMPLATE_ID = '102134274_1749040268'  # 消息展示模板，需包含 text 参数
 
@@ -225,7 +226,7 @@ async def send_subscribe_message(event, match):
         return await event.reply('📭 该群未订阅此模板')
     ok, data, _ = await event.send_to_group(group_id, '🔔 这是一条订阅消息推送', subscribe_id=t['subscribe_id'])
     if ok and t['sub_type'] == 'once':  # 单次订阅发送后作废
-        await ls.subscribe_consume(markdown_id, group_id)
+        await ls.subscribe_consume(markdown_id, group_id, t['subscribe_id'])
     await event.reply('✅ 订阅消息已发送' if ok else f'❌ 发送失败: {data}')
 
 

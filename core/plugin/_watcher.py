@@ -42,9 +42,11 @@ class _WatcherMixin:
 
     def _detect_changed_plugins(self):
         """单次遍历同时检测新增/修改/删除, 避免逐文件 getmtime + 二次 os.walk"""
-        changed = set()
+        # 已加载插件的最后一个源文件可能被编辑器或部署工具临时移走。
+        changed = {name for name in self._missing_sources.copy()
+                   if any(self._find_sources(os.path.join(self._dir, name)))}
         current = {}
-        for name in self._plugins:
+        for name in tuple(self._plugins):
             pdir = os.path.join(self._dir, name)
             if os.path.isdir(pdir):
                 current.update(self._iter_py_mtimes(pdir))
@@ -63,7 +65,7 @@ class _WatcherMixin:
                 await asyncio.sleep(2)
                 changed = await loop.run_in_executor(None, self._detect_changed_plugins)
                 for name in changed:
-                    if name in self._plugins:
+                    if name in self._plugins or name in self._missing_sources:
                         try:
                             await self.reload(name)
                         except Exception as e:

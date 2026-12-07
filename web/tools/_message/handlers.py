@@ -10,14 +10,14 @@ import traceback
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date as _date
 from datetime import datetime, timedelta
-from typing import Any, cast
+from typing import cast
 from urllib.parse import quote
 
 from aiohttp import BodyPartReader, web
 
 import web.tools._message.shared as _shared
-from core.base.tasks import spawn
 from core.storage.group_profile import group_profile_fields
+from web.tools._bots import iter_bots
 from web.tools._message.history import compact_reference, query_page, query_raw, query_reply_id
 from web.tools._message.log_utils import (
     _build_display,
@@ -26,15 +26,13 @@ from web.tools._message.log_utils import (
 )
 from web.tools._message.media import _send_ark, _send_card, _send_media_bytes, _send_media_url, _send_text_with_image
 from web.tools._message.query import (
-    _aggregate_chats_sync,
     _fill_chat_previews_sync,
+    query_chats_page,
+    query_group_directory,
 )
 from web.tools._message.shared import (
     _batch_get_nicknames,
     _get_bot,
-    _get_full_access_group_ids,
-    _get_full_access_group_rows,
-    _get_group_metadata,
     _get_nickname,
     _get_proactive_group_ids,
     _invalidate_full_access_cache,
@@ -42,11 +40,12 @@ from web.tools._message.shared import (
 
 log = logging.getLogger('ElainaBot.web.message')
 
-_chat_list_cache: dict[tuple[str, str], tuple[float, list[dict[str, Any]]]] = {}
-_CHAT_LIST_TTL = 10
-_chat_list_locks: dict[tuple[str, str], asyncio.Lock] = {}
-_chat_refreshing: set[tuple[str, str]] = set()  # 后台刷新中的 cache_key, 防重复刷新
 _chat_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix='chat-agg')
+
+
+def _bot_unavailable(appid):
+    message = '所选机器人未运行' if appid != '' else '无可用机器人'
+    return web.json_response({'success': False, 'message': message}, status=400)
 
 
 def _lookup_reference_id(bot, chat_type, chat_id, message_id):
@@ -109,89 +108,58 @@ def _enrich_group_chat(chat, remarks, metadata, full_access_ids):
         'in_group': bool(meta.get('in_group', True)),
         'remark': remark,
         'group_qq': _remark_qq(remark_value),
-        'is_full_access': bool(meta.get('is_full_access', chat.get('is_full_access', gid in full_access_ids))),
+        'is_full_access': bool(meta.get('is_full_access', gid in full_access_ids)),
         'allow_proactive_msg': bool(meta.get('allow_proactive_msg', chat.get('allow_proactive_msg', False))),
     })
     return chat
 
 
-def _build_chat_list_sync(chat_type, appid_filter):
-    """所有列表查询和资料补全在专用线程执行，不阻塞机器人事件循环。"""
-    if chat_type in ('full_access', 'remark'):
-        # 全量群/备注群直接从各 bot 的 data.db 获取
-        bots = _shared._bot_manager._bots if _shared._bot_manager else {}
-        remarks = _load_remarks()
-        fa_ids = _get_full_access_group_ids()
-        metadata = _get_group_metadata(appid_filter)
-        if chat_type == 'remark':
-            appid_default = next(iter(bots), '')
-            result = []
-            for gid in remarks:
-                appid = appid_filter or appid_default
-                bot = bots.get(appid)
-                result.append(_enrich_group_chat({
-                    'chat_id': gid,
-                    'appid': appid,
-                    'bot_name': getattr(bot, 'name', appid_default) if bot else '',
-                }, remarks, metadata, fa_ids))
-            return result
-        rows = _get_full_access_group_rows()
-        if appid_filter:
-            rows = [r for r in rows if r.get('appid') == appid_filter]
-        result = []
-        seen_gids: set[str] = set()
-        for r in rows:
-            gid = r.get('group_id', '')
-            if not gid or gid in seen_gids:
+def _build_chat_page(chat_type, appid_filter, search, page, page_size):
+    remarks = _load_remarks() if chat_type != 'user' else {}
+    labels = {gid: _remark_name(value) for gid, value in remarks.items()} if search or chat_type == 'remark' else {}
+    query = query_group_directory if chat_type in ('full_access', 'remark') else query_chats_page
+    items, total, page, pending = query(chat_type, appid_filter, search, page, page_size, labels)
+    if chat_type == 'user':
+        names = _batch_get_nicknames([item['chat_id'] for item in items])
+        for item in items:
+            item['nickname'] = names.get(item['chat_id'], f"用户{item['chat_id'][-6:]}")
+    else:
+        metadata = {}
+        by_bot = {}
+        for item in items:
+            by_bot.setdefault(item['appid'], []).append(item['chat_id'])
+        for appid, ids in by_bot.items():
+            bot = _get_bot(appid)
+            if not bot:
                 continue
-            seen_gids.add(gid)
-            appid = r.get('appid', '')
-            result.append(_enrich_group_chat({
-                'chat_id': gid,
-                'appid': appid,
-                'bot_name': getattr(bots.get(appid), 'name', '') or appid,
-                'group_name': r.get('group_name', ''),
-                'group_member_num': r.get('group_member_num', 0),
-                'in_group': r.get('in_group', True),
-                'is_full_access': True,
-                'allow_proactive_msg': bool(r.get('allow_proactive_msg')),
-            }, remarks, metadata, fa_ids))
-        return result
-    chats = _aggregate_chats_sync(chat_type, appid_filter)
-    if chat_type != 'user':
-        fa_ids = _get_full_access_group_ids()
-        remarks = _load_remarks()
-        metadata = _get_group_metadata(appid_filter)
-        for c in chats:
-            _enrich_group_chat(c, remarks, metadata, fa_ids)
-    return chats
-
-
-async def _build_chat_list(chat_type, appid_filter):
-    return await asyncio.get_running_loop().run_in_executor(_chat_executor, _build_chat_list_sync, chat_type, appid_filter)
-
-
-async def _refresh_chat_list(cache_key, chat_type, appid_filter):
-    """后台刷新聊天列表缓存"""
-    try:
-        chats = await _build_chat_list(chat_type, appid_filter)
-        _chat_list_cache[cache_key] = (time.time(), chats)
-    except Exception as e:
-        log.debug(f'聊天列表缓存刷新失败: {e}')
-    finally:
-        _chat_refreshing.discard(cache_key)
-
-
-async def _add_user_nicknames(chats):
-    if not chats:
-        return chats
-    loop = asyncio.get_running_loop()
-    nicks = await loop.run_in_executor(_chat_executor, _batch_get_nicknames, [c['chat_id'] for c in chats])
-    return [{**c, 'nickname': nicks.get(c['chat_id'], f'用户{c["chat_id"][-6:]}')} for c in chats]
+            placeholders = ','.join('?' for _ in ids)
+            try:
+                rows = bot.log_service.query_data(
+                    'SELECT group_id,group_name,group_member_num,in_group,is_full_access,allow_proactive_msg,'
+                    f'group_finger_memo,group_class_text,group_tags FROM groups_users WHERE group_id IN ({placeholders})',
+                    tuple(ids),
+                )
+            except Exception as exc:
+                log.debug('查询本页群资料失败 %s: %s', appid, exc)
+                continue
+            metadata.update(((appid, row['group_id']), row) for row in rows)
+        missing = {item['chat_id'] for item in items if (item['appid'], item['chat_id']) not in metadata}
+        full_access_ids = set()
+        if missing:
+            placeholders = ','.join('?' for _ in missing)
+            sql = f'SELECT group_id FROM groups_users WHERE in_group=1 AND is_full_access=1 AND group_id IN ({placeholders})'
+            for appid, bot in iter_bots(_shared._bot_manager):
+                try:
+                    full_access_ids.update(row['group_id'] for row in bot.log_service.query_data(sql, tuple(missing)))
+                except Exception as exc:
+                    log.debug('查询全量群状态失败 %s: %s', appid, exc)
+        for item in items:
+            _enrich_group_chat(item, remarks, metadata, full_access_ids)
+    return _fill_chat_previews_sync(items), total, page, pending
 
 
 async def handle_get_chats(request: web.Request):
-    """读取增量会话索引；过期先返缓存、后台刷新，只补本页预览。"""
+    """在索引快照上分页，只补本页的资料和预览。"""
     try:
         body = await request.json()
     except Exception:
@@ -205,39 +173,9 @@ async def handle_get_chats(request: web.Request):
     except (TypeError, ValueError):
         page, page_size = 1, 50
 
-    cache_key = (chat_type, appid_filter)
-    cached = _chat_list_cache.get(cache_key)
-    if cached:
-        # 命中缓存 (即使过期) 立即返回, 过期时后台刷新, 避免请求在锁后排队超时
-        chats = cached[1]
-        ttl = 1 if getattr(chats, 'indexing', False) else _CHAT_LIST_TTL
-        if time.time() - cached[0] >= ttl and cache_key not in _chat_refreshing:
-            _chat_refreshing.add(cache_key)
-            spawn(_refresh_chat_list(cache_key, chat_type, appid_filter))
-    else:
-        # 首次无缓存, 同类请求合并等待一次构建
-        async with _chat_list_locks.setdefault(cache_key, asyncio.Lock()):
-            cached = _chat_list_cache.get(cache_key)
-            if cached:
-                chats = cached[1]
-            else:
-                chats = await _build_chat_list(chat_type, appid_filter)
-                _chat_list_cache[cache_key] = (time.time(), chats)
-
-    indexing = getattr(chats, 'indexing', False)
-    if search:
-        if chat_type == 'user':
-            chats = await _add_user_nicknames(chats)
-        chats = [c for c in chats if search in c['chat_id'].lower() or search in c.get('nickname', '').lower() or search in c.get('remark', '').lower()]
-
-    total = len(chats)
-    page = min(page, max((total + page_size - 1) // page_size, 1))
-    start = (page - 1) * page_size
-    paged = chats[start : start + page_size]
-    if chat_type == 'user' and not search and paged:
-        paged = await _add_user_nicknames(paged)
-    if paged:
-        paged = await asyncio.get_running_loop().run_in_executor(_chat_executor, _fill_chat_previews_sync, paged)
+    paged, total, page, indexing = await asyncio.get_running_loop().run_in_executor(
+        _chat_executor, _build_chat_page, chat_type, appid_filter, search, page, page_size,
+    )
 
     return web.json_response(
         {
@@ -281,7 +219,7 @@ async def handle_get_chat_history(request: web.Request):
             raw = await loop.run_in_executor(None, query_raw, chat_type, chat_id, appid_filter, str(body.get('date', '')), int(body['raw_id']))
             return web.json_response({'success': True, 'data': {'raw_message': raw}})
         all_rows, next_cursor, oldest_date, has_more = await loop.run_in_executor(
-            None, partial(query_page, chat_type, chat_id, appid_filter, cursor=cursor, before_date=before_date, limit=limit)
+            None, partial(query_page, chat_type, chat_id, appid_filter, cursor=cursor, before_date=before_date, limit=limit, include_raw=include_raw)
         )
     except (ValueError, TypeError):
         return web.json_response({'success': False, 'message': '无效的消息分页参数'}, status=400)
@@ -315,7 +253,7 @@ async def handle_get_chat_history(request: web.Request):
         plugin_name = r.get('plugin_name', '')
         source = 'web_panel' if plugin_name == 'WebPanel' else ('onebot' if plugin_name == 'onebot_adapter' else '')
         raw = r.get('raw_message', '')
-        recalled = raw == '[recalled]'
+        recalled = raw == '[recalled]' if include_raw else r['recalled']
         messages.append(
             {
                 'id': r.get('id', len(messages)),
@@ -331,8 +269,8 @@ async def handle_get_chat_history(request: web.Request):
                 'is_self': is_bot,
                 'source': source,
                 'raw_message': raw if include_raw and not recalled else '',
-                'raw_available': bool(raw and not recalled),
-                'reference': compact_reference(raw) if not recalled else None,
+                'raw_available': bool(raw and not recalled) if include_raw else r['raw_available'],
+                'reference': compact_reference(raw) if include_raw else r['reference'],
                 'recalled': recalled,
             }
         )
@@ -434,7 +372,7 @@ async def handle_send_message(request: web.Request):
 
         bot = _get_bot(appid)
         if not bot:
-            return web.json_response({'success': False, 'message': '无可用机器人'}, status=400)
+            return _bot_unavailable(appid)
 
         sender = bot.sender
         bot_appid = getattr(bot, 'appid', '') or appid
@@ -580,7 +518,7 @@ async def handle_recall_message(request: web.Request):
 
     bot = _get_bot(appid)
     if not bot:
-        return web.json_response({'success': False, 'message': '无可用机器人'}, status=400)
+        return _bot_unavailable(appid)
 
     endpoint = f'/v2/{"groups" if chat_type == "group" else "users"}/{chat_id}/messages/{quote(message_id, safe="")}'
 
@@ -669,12 +607,6 @@ def _save_remarks(remarks: dict):
     _remarks_cache_ts = time.time()
 
 
-def _invalidate_remark_caches():
-    for key in list(_chat_list_cache):
-        if key[0] != 'user':
-            _chat_list_cache.pop(key, None)
-
-
 async def handle_get_remarks(request: web.Request):
     """获取所有群备注 — 返回统一格式 {gid: {name, qq}}"""
     raw = _load_remarks()
@@ -698,7 +630,6 @@ async def handle_set_remark(request: web.Request):
     else:
         remarks.pop(group_id, None)
     _save_remarks(remarks)
-    _invalidate_remark_caches()
     return web.json_response({'success': True, 'message': '备注已保存'})
 
 
@@ -711,7 +642,6 @@ async def handle_delete_remark(request: web.Request):
     remarks = dict(_load_remarks())
     remarks.pop(group_id, None)
     _save_remarks(remarks)
-    _invalidate_remark_caches()
     return web.json_response({'success': True, 'message': '备注已删除'})
 
 
@@ -719,12 +649,12 @@ async def handle_refresh_group_info(request: web.Request):
     """手动更新单群资料及机器人状态。"""
     body = await request.json()
     group_id = str(body.get('group_id') or '').strip()
-    appid = str(body.get('appid') or '').strip()
+    appid = body.get('appid', '')
     if not group_id:
         return web.json_response({'success': False, 'message': '缺少 group_id'}, status=400)
     bot = _get_bot(appid)
     if not bot:
-        return web.json_response({'success': False, 'message': '无可用机器人'}, status=400)
+        return _bot_unavailable(appid)
     try:
         result = await bot.sender.refresh_group_info(group_id)
     except Exception as e:
@@ -733,7 +663,6 @@ async def handle_refresh_group_info(request: web.Request):
     group_info = result.get('group_info')
     bot_state = result.get('bot_state')
     _invalidate_full_access_cache()
-    _chat_list_cache.clear()
     if group_info is None and bot_state is None:
         return web.json_response(
             {
@@ -829,22 +758,21 @@ async def handle_set_group_member_mute(request: web.Request):
         body = {}
     group_id = str(body.get('group_id') or '').strip()
     user_id = str(body.get('user_id') or '').strip()
-    appid = str(body.get('appid') or '').strip()
+    appid = body.get('appid', '')
     if not group_id or not user_id:
         return web.json_response({'success': False, 'message': '缺少 group_id/user_id'}, status=400)
 
     bot = _get_bot(appid)
     if not bot:
-        return web.json_response({'success': False, 'message': '无可用机器人'}, status=400)
+        return _bot_unavailable(appid)
 
-    record = await bot.sender.get_group_record(group_id)
-    if not record or not record.get('in_group'):
+    info = await bot.log_service.group_moderation_info(group_id, user_id)
+    if not info or not info[0]:
         return web.json_response({'success': False, 'message': '机器人不在该群或群信息未同步'}, status=409)
-    if not record.get('is_admin'):
+    _, is_admin, member = info
+    if not is_admin:
         return web.json_response({'success': False, 'message': '机器人不是该群管理员，无法执行禁言'}, status=403)
 
-    member = next((item for item in record.get('users') or []
-                   if isinstance(item, dict) and str(item.get('userid') or '') == user_id), {})
     role = str(member.get('member_role') or member.get('role') or '')
     if member.get('is_bot'):
         return web.json_response({'success': False, 'message': '不能禁言机器人账号'}, status=400)
@@ -917,10 +845,9 @@ async def handle_get_group_members(request: web.Request):
     appid = body.get('appid', '')
     if not isinstance(group_id, str) or not group_id.strip() or not isinstance(appid, str):
         return web.json_response({'success': False, 'message': '无效的 group_id/appid'}, status=400)
-    manager = _shared._bot_manager
-    bot = manager._bots.get(appid) if manager and appid else _get_bot()
+    bot = _get_bot(appid)
     if not bot:
-        return web.json_response({'success': False, 'message': '无可用机器人'}, status=400)
+        return _bot_unavailable(appid)
     members = await asyncio.get_running_loop().run_in_executor(
         None, bot.log_service.query_data,
         'SELECT user_id FROM group_members WHERE group_id=? ORDER BY user_id',

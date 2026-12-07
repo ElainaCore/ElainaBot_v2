@@ -96,11 +96,14 @@ docker run -d \
 | `./modules/` | 模块文件 |
 | `./data/` | 数据库、日志、媒体等运行数据 |
 
+面板内更新的框架代码和版本号保存在当前容器。重建容器时，两者都恢复为所用镜像的版本。要让升级在重建后保留，请更新部署使用的镜像。
+
 ### 自行构建（可选）
 
 ```bash
 git clone https://github.com/ElainaCore/ElainaBot_v2.git
 cd ElainaBot_v2
+git log -1 --abbrev=8 --format='{"version":"%h","update_time":"%ci"}' > .elaina-version.json
 mkdir -p .ci
 curl -o .ci/Dockerfile https://raw.githubusercontent.com/ElainaCore/ElainaBot_v2/ci-assets/docker/Dockerfile
 curl -o .ci/Dockerfile.dockerignore https://raw.githubusercontent.com/ElainaCore/ElainaBot_v2/ci-assets/docker/Dockerfile.dockerignore

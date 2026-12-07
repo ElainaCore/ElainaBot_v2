@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import re
+import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Coroutine, Iterator
+from contextvars import copy_context
 from typing import TYPE_CHECKING, Any
+from weakref import WeakSet
 
 from core.base.config import cfg
 from core.base.logger import FRAMEWORK, PLUGIN, get_logger, report_error
 from core.base.tasks import spawn
 from core.message.event import INTERACTION_CREATE, MESSAGE_TYPES
+from core.message.sender import MessageSender
 from core.plugin.bot_scope import bot_is_visible, plugin_bot_scope
 from core.plugin.context import _make_reply_log_cb
 
@@ -23,6 +27,8 @@ log = get_logger(FRAMEWORK, '插件管理')
 
 _non_at_debug_ts: dict[str, float] = {}  # {appid: last_log_time}
 _BLACKLIST_REPLY_COOLDOWN = 60
+_HANDLER_TIMEOUT = 300
+
 
 # ==================== 场景位掩码 ====================
 
@@ -65,6 +71,110 @@ class _DispatchMixin:
     _check_blacklist: Callable[[Event], tuple[str, str] | None]
     _blacklist_reply_until: OrderedDict[tuple[str, str, str], float]
     _is_owner: Callable[[Event], bool]
+    def __init__(self):
+        super().__init__()
+        self._detached_sync: dict[int, tuple[str, asyncio.Future]] = {}
+        self._dispatch_calls: dict[str, dict[asyncio.Future, asyncio.Task | None]] = {}
+        self._retiring_bots: set[str] = set()
+        self._retired_senders: WeakSet[MessageSender] = WeakSet()
+
+    def retire_dispatch(self, appid, sender):
+        self._retiring_bots.add(appid)
+        if isinstance(sender, MessageSender):
+            self._retired_senders.add(sender)
+
+    def activate_dispatch(self, appid, sender):
+        self._retiring_bots.discard(appid)
+        if isinstance(sender, MessageSender):
+            self._retired_senders.discard(sender)
+
+    def owns_dispatch_task(self, task):
+        return any(task in calls.values() for calls in self._dispatch_calls.values())
+
+    def _begin_dispatch(self, appid):
+        calls = self._dispatch_calls.setdefault(appid, {})
+        done = asyncio.get_running_loop().create_future()
+        calls[done] = asyncio.current_task()
+        return done
+
+    def _end_dispatch(self, appid, done):
+        calls = self._dispatch_calls[appid]
+        del calls[done]
+        if not calls:
+            del self._dispatch_calls[appid]
+        done.set_result(None)
+
+    async def _run_dispatch_work(self, appid: str, work: Coroutine[Any, Any, Any], wait: bool) -> None:
+        if wait:
+            await work
+            return
+        # 在首次调度前取得名额，外部适配器可在 dispatch 返回后立即停用机器人。
+        done = self._begin_dispatch(appid)
+
+        async def run():
+            self._dispatch_calls[appid][done] = asyncio.current_task()
+            await work
+
+        def finished(_):
+            work.close()  # 首次运行前取消时也释放内部协程。
+            self._end_dispatch(appid, done)
+
+        runner = run()
+        try:
+            spawn(runner).add_done_callback(finished)
+        except BaseException:
+            runner.close()
+            finished(None)
+            raise
+
+    async def _run_sync_handler(self, fn, event, *args):
+        """排队中的线程可取消，已开始的线程脱离分发后仍由所属机器人跟踪。"""
+        state_lock = threading.Lock()
+        appid = event.appid
+        started = cancelled = False
+
+        def invoke():
+            nonlocal started
+            with state_lock:
+                if cancelled:
+                    return None
+                started = True
+            return fn(event, *args)
+
+        def finished(task):
+            self._detached_sync.pop(id(event), None)
+            event._reply_log_cb = None
+            event._reply_plugin_name = ''
+            event.raw = None
+            if not task.cancelled() and (exc := task.exception()) is not None:
+                log.warning('[%s] 超时或取消后的同步插件退出时发生错误: %r', event.appid, exc)
+
+        # executor Future 对应实际线程。事件循环退出时取消剩余 Task 不会让它提前完成。
+        worker = asyncio.get_running_loop().run_in_executor(None, copy_context().run, invoke)
+        try:
+            return await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            with state_lock:
+                cancelled = True
+                if not started:
+                    worker.cancel()
+                    raise
+            self._detached_sync[id(event)] = appid, worker
+            worker.add_done_callback(finished)
+            raise
+
+    async def wait_for_sync_handlers(self, appid, timeout=5):
+        deadline = None if timeout is None else asyncio.get_running_loop().time() + timeout
+        while True:
+            # 已准入的分发在挂起后仍可生成后台处理链，也可能在取消后留下实际线程。
+            workers = set(self._dispatch_calls.get(appid, ()))
+            workers.update(task for owner, task in self._detached_sync.values() if owner == appid and not task.done())
+            if not workers:
+                return
+            remaining = None if deadline is None else max(0, deadline - asyncio.get_running_loop().time())
+            _, pending = await asyncio.wait(workers, timeout=remaining)
+            if pending:
+                raise RuntimeError(f'{appid} 仍有 {len(pending)} 项插件工作正在使用机器人资源')
 
     # ---------- 索引构建 (由 _rebuild_handler_list 调用) ----------
 
@@ -106,16 +216,24 @@ class _DispatchMixin:
         cooldowns[key] = now + _BLACKLIST_REPLY_COOLDOWN
         return True
 
-    async def dispatch(self, event: Event, sender: Any, *, explicit_only: bool = False) -> bool:
-        """分发事件；explicit_only 或机器人回调设置可要求处理器显式声明 event_types。"""
+    async def dispatch(self, event: Event, sender: Any, *, explicit_only: bool = False, wait_handlers: bool = False) -> bool:
+        """分发事件。内置传输等待整条处理链，外部调用默认仍在普通处理器调度后返回。"""
         is_interaction = event.event_type == INTERACTION_CREATE
+        appid = str(event.appid or self._appid)
+        if appid in self._retiring_bots or (isinstance(sender, MessageSender) and sender in self._retired_senders):
+            if is_interaction:
+                event.finish_dispatch()
+            return False
+        done = self._begin_dispatch(appid)
+        event.appid = appid
         try:
-            return await self._dispatch_event(event, sender, explicit_only=explicit_only)
+            return await self._dispatch_event(event, sender, explicit_only=explicit_only, wait_handlers=wait_handlers or is_interaction)
         finally:
+            self._end_dispatch(appid, done)
             if is_interaction:
                 event.finish_dispatch()
 
-    async def _dispatch_event(self, event: Event, sender: Any, *, explicit_only: bool) -> bool:
+    async def _dispatch_event(self, event: Event, sender: Any, *, explicit_only: bool, wait_handlers: bool = False) -> bool:
         content: str = event.content or ''
         user_id: str = event.user_id or ''
         appid: str = event.appid or self._appid
@@ -158,14 +276,14 @@ class _DispatchMixin:
                 if self._reserve_blacklist_reply(appid, kind, str(target_id)):
                     tpl: str = 'blacklist' if kind == 'user' else 'group_blacklist'
                     tvars: dict[str, str] = {'user_id': user_id, 'reason': reason}
-                    spawn(event.reply(template_name=tpl, template_vars=tvars))
+                    await self._run_dispatch_work(appid, event.reply(template_name=tpl, template_vars=tvars), wait_handlers)
             return True
 
         # 维护模式
         maintenance = _get(appid, 'maintenance.enabled', False) and not self._is_owner(event)
         if maintenance and not is_notification:
             if is_message and not suppress_reply and _get(appid, 'maintenance.reply', True):
-                spawn(event.reply(template_name='maintenance'))
+                await self._run_dispatch_work(appid, event.reply(template_name='maintenance'), wait_handlers)
             return True
 
         if not is_message:
@@ -175,7 +293,7 @@ class _DispatchMixin:
             return await self._match_handlers(
                 self._handlers_for(et, explicit_only=explicit_only), content, event, appid,
                 is_non_at=False, non_at_ok=False, scene=_event_scene(event),
-                user_id=user_id, et=et, content=content,
+                user_id=user_id, et=et, content=content, wait_handlers=wait_handlers,
             )
 
         # 非AT群消息权限
@@ -198,11 +316,17 @@ class _DispatchMixin:
                 continue
             try:
                 with plugin_bot_scope(self, ic.get('_plugin', ''), ic.get('_file', '')):
-                    r = await ic['func'](event) if ic['is_coro'] else await asyncio.to_thread(ic['func'], event)
+                    if ic['is_coro']:
+                        r = await ic['func'](event)
+                    else:
+                        async with asyncio.timeout(_HANDLER_TIMEOUT):
+                            r = await self._run_sync_handler(ic['func'], event)
                 if r is True:
                     return True
             except Exception as e:
                 report_error(PLUGIN, ic.get('_plugin', '?'), e)
+                if id(event) in self._detached_sync:
+                    return True
 
         # 普通处理器先完成原文和斜杠兼容匹配，均未命中才进入 fallback。
         scene = _event_scene(event)
@@ -213,19 +337,19 @@ class _DispatchMixin:
 
         if await self._match_handlers(
             handlers, handler_content, event, appid, is_non_at, non_at_ok,
-            scene, user_id, et, content, skip_at_other, fallback_stage=False,
+            scene, user_id, et, content, skip_at_other, fallback_stage=False, wait_handlers=wait_handlers,
         ):
             return True
         alt = handler_content[1:] if handler_content[:1] == '/' else '/' + handler_content
         if await self._match_handlers(
             handlers, alt, event, appid, is_non_at, non_at_ok,
-            scene, user_id, et, content, skip_at_other, fallback_stage=False,
+            scene, user_id, et, content, skip_at_other, fallback_stage=False, wait_handlers=wait_handlers,
         ):
             return True
 
         if await self._match_handlers(
             handlers, handler_content, event, appid, is_non_at, non_at_ok,
-            scene, user_id, et, content, skip_at_other, fallback_stage=True,
+            scene, user_id, et, content, skip_at_other, fallback_stage=True, wait_handlers=wait_handlers,
         ):
             return True
 
@@ -234,7 +358,7 @@ class _DispatchMixin:
         if should_default and _get(appid, 'message.send_default_response', True):
             excluded: list[str] = _get(appid, 'message.default_response_excluded_regex', []) or []
             if not any(re.search(p, content) for p in excluded if p):
-                spawn(event.reply(template_name='default', template_vars={'user_id': user_id}))
+                await self._run_dispatch_work(appid, event.reply(template_name='default', template_vars={'user_id': user_id}), wait_handlers)
         return False
 
     async def _match_handlers(
@@ -251,6 +375,7 @@ class _DispatchMixin:
         content: str,
         skip_at_other: bool = False,
         fallback_stage: bool | None = None,
+        wait_handlers: bool = False,
     ) -> bool:
         """内循环: 收集命中的 handler, 遇到 block=True 即停止, 随后顺序执行"""
         matched: list[tuple[dict[str, Any], re.Match[str]]] = []
@@ -278,13 +403,11 @@ class _DispatchMixin:
                 if et not in MESSAGE_TYPES and et != INTERACTION_CREATE:
                     # 被过滤的观察器不影响其他插件接收同一条平台通知。
                     continue
-                await self._fire_chain(matched, event, user_id, et, content)
+                await self._fire_chain(matched, event, user_id, et, content, wait_handlers, fallback_stage)
                 if et in MESSAGE_TYPES and not is_non_at:
-                    spawn(
-                        event.reply(
-                            template_name='owner_only',
-                            template_vars={'user_id': user_id},
-                        )
+                    await self._run_dispatch_work(
+                        appid, event.reply(template_name='owner_only', template_vars={'user_id': user_id}),
+                        wait_handlers,
                     )
                 return True
             matched.append((h, m))
@@ -292,7 +415,7 @@ class _DispatchMixin:
                 break
         if not matched:
             return False
-        await self._fire_chain(matched, event, user_id, et, content)
+        await self._fire_chain(matched, event, user_id, et, content, wait_handlers, fallback_stage)
         return True
 
     async def _fire_chain(
@@ -302,15 +425,21 @@ class _DispatchMixin:
         user_id: str,
         et: str,
         content: str,
+        wait_handlers: bool = False,
+        fallback_stage: bool | None = None,
     ) -> None:
         """调度命中的 handler 链顺序执行 (空则跳过)"""
         if matched:
             chain = self._run_chain(matched, event, user_id, et, content)
-            if et == INTERACTION_CREATE:
-                # 两种传输均用 dispatch 完成作为提前默认 ACK 的条件。
-                await chain
-            else:
-                spawn(chain)
+            if fallback_stage is False and (record := getattr(event, '_record_command', None)) is not None:
+                event._record_command = None
+                pending = record(matched[0][0]['name'])
+                if asyncio.iscoroutine(pending):
+                    async with asyncio.TaskGroup() as tasks:
+                        tasks.create_task(pending)
+                        await self._run_dispatch_work(event.appid, chain, wait_handlers or et == INTERACTION_CREATE)
+                    return
+            await self._run_dispatch_work(event.appid, chain, wait_handlers or et == INTERACTION_CREATE)
 
     async def _run_chain(
         self,
@@ -328,8 +457,11 @@ class _DispatchMixin:
                 event._reply_log_cb = _make_reply_log_cb(plugin_name, log_service)
                 event._reply_plugin_name = plugin_name or ''
                 await self._exec_handler(h, event, match, plugin_name, user_id, et, content)
+                if id(event) in self._detached_sync:
+                    break  # 线程仍持有本事件，不能交给下一个处理器同时修改。
         finally:
-            event.raw = None
+            if id(event) not in self._detached_sync:
+                event.raw = None
 
     async def _exec_handler(
         self,
@@ -351,13 +483,16 @@ class _DispatchMixin:
         }
         try:
             fn = h['func']
-            timeout_ctx = asyncio.timeout(300)
+            timeout_ctx = asyncio.timeout(_HANDLER_TIMEOUT)
             with plugin_bot_scope(self, h.get('_plugin', ''), h.get('_file', '')):
                 # 排队期间可能已重新绑定机器人。
                 if not bot_is_visible(event.appid):
                     return
                 async with timeout_ctx:
-                    await fn(event, match) if h['is_coro'] else await asyncio.to_thread(fn, event, match)
+                    if h['is_coro']:
+                        await fn(event, match)
+                    else:
+                        await self._run_sync_handler(fn, event, match)
         except TimeoutError as e:
             # 区分处理器整体超时与 handler 内部抛出的 TimeoutError (如渲染/网络超时)
             err = f'处理器 [{h["name"]}] 超时(300s)' if timeout_ctx is not None and timeout_ctx.expired() else e
@@ -365,8 +500,9 @@ class _DispatchMixin:
         except Exception as e:
             report_error(PLUGIN, plugin_name or '?', e, context=ctx)
         finally:
-            event._reply_log_cb = None
-            event._reply_plugin_name = ''
+            if id(event) not in self._detached_sync:
+                event._reply_log_cb = None
+                event._reply_plugin_name = ''
 
     # ---------- 日志服务 ----------
 

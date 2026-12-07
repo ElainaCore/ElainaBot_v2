@@ -7,8 +7,11 @@ import contextlib
 import hashlib
 import os
 import tempfile
+from functools import partial
+from pathlib import Path
 
 from core.base.logger import FRAMEWORK, get_logger
+from core.base.tasks import finish_in_thread
 
 log = get_logger(FRAMEWORK, '媒体上传')
 
@@ -38,20 +41,8 @@ async def upload_media_bytes(sender, file_bytes, file_type, endpoint, *, file_na
         return None
     # 大文件走分片 (带重试)
     if isinstance(file_bytes, bytes) and len(file_bytes) > CHUNK_THRESHOLD:
-        last_err = None
-        for retry in range(3):
-            try:
-                result = await _chunked_upload_from_bytes(sender, file_bytes, file_type, endpoint, file_name=file_name)
-                if result:
-                    return result
-                last_err = '分片上传返回空结果 (无 file_info)'
-            except Exception as e:
-                last_err = e
-                _log_upload_issue(file_type, f'[{sender._appid}] 分片上传第{retry + 1}次失败: {e}')
-                if retry < 2:
-                    await asyncio.sleep(2 * (retry + 1))
-        _log_upload_issue(file_type, f'[{sender._appid}] 分片上传3次均失败, 最后错误: {last_err}')
-        return None
+        upload = partial(_chunked_upload_from_bytes, sender, file_bytes, file_type, endpoint, file_name=file_name)
+        return await _retry_chunked_upload(sender, file_type, upload)
 
     req_data = {
         'srv_send_msg': False,
@@ -128,14 +119,102 @@ async def upload_media_via_url(
 # ==================== 分片上传 ====================
 
 
+async def _retry_chunked_upload(sender, file_type, upload):
+    last_err = None
+    for retry in range(3):
+        try:
+            result = await upload()
+            if result:
+                return result
+            last_err = '分片上传返回空结果 (无 file_info)'
+        except Exception as e:
+            last_err = e
+            _log_upload_issue(file_type, f'[{sender._appid}] 分片上传第{retry + 1}次失败: {e}')
+            if retry < 2:
+                await asyncio.sleep(2 * (retry + 1))
+    _log_upload_issue(file_type, f'[{sender._appid}] 分片上传3次均失败, 最后错误: {last_err}')
+    return None
+
+
+def _prepare_local_upload(file_path, size, media_dir, file_type=4):
+    """复用分片哈希作为面板媒体名，只有首次保存才流式复制文件。"""
+    version = _file_version(file_path)
+    hashes = compute_file_hashes(file_path, size)
+    label, extension = ('[语音]', '.silk') if file_type == 3 else ('[文件]', '.dat')
+    if media_dir:
+        tmp_path = None
+        try:
+            filename = hashes['md5'] + extension
+            stored = os.path.join(media_dir, filename)
+            if not os.path.isfile(stored) or os.path.getsize(stored) != size:
+                with tempfile.NamedTemporaryFile(dir=media_dir, delete=False) as cached:
+                    tmp_path = cached.name
+                _snapshot_local_file(file_path, tmp_path, size)
+                if _file_version(file_path) != version:
+                    raise OSError('文件在准备上传期间发生变化')
+                os.replace(tmp_path, stored)
+                tmp_path = None
+            else:
+                os.utime(stored)  # 发送期间保留已有的媒体副本。
+            return stored, (size, hashes, None), f'{label}/api/media/{filename}'
+        except OSError as e:
+            log.debug(f'[媒体保存] {e}')
+        finally:
+            if tmp_path:
+                with contextlib.suppress(OSError):
+                    os.remove(tmp_path)
+    return file_path, (size, hashes, version), label
+
+
+def _file_version(path):
+    stat = os.stat(path)
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
+def _snapshot_local_file(source, destination, size):
+    # 日志等文件可能一直追加，只发送调用时已经存在的前缀。
+    with open(source, 'rb') as reader, open(destination, 'wb') as writer:
+        remaining = size
+        while remaining:
+            block = reader.read(min(remaining, 256 * 1024))
+            if not block:
+                raise OSError('文件在准备上传期间被截短')
+            writer.write(block)
+            remaining -= len(block)
+
+
+async def upload_local_file(sender, file_path, size, endpoint, *, file_name, file_type=4, event=None):
+    label = '[语音]' if file_type == 3 else '[文件]'
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            # 有不可变的面板副本时直接复用；活跃文件和无面板缓存的发送使用私有快照。
+            path = None
+            if sender._media_dir:
+                try:
+                    cached, prepared, label = await finish_in_thread(_prepare_local_upload, file_path, size, sender._media_dir, file_type)
+                    if prepared[2] is None:
+                        path = cached
+                except OSError:
+                    pass
+            if path is None:
+                snapshot = Path(directory) / 'upload'
+                await finish_in_thread(_snapshot_local_file, file_path, snapshot, size)
+                path, prepared, label = await finish_in_thread(_prepare_local_upload, snapshot, size, sender._media_dir, file_type)
+            upload = partial(chunked_upload, sender, path, file_type, endpoint, file_name=file_name, prepared=prepared)
+            return await _retry_chunked_upload(sender, file_type, upload), label
+    except OSError as error:
+        response = {'code': -1, 'message': f'无法准备本地上传文件: {error}'}
+        _record_upload_error(event, response)
+        _log_upload_issue(file_type, f'[{sender._appid}] {response["message"]}')
+        return None, label
+
+
 async def _chunked_upload_from_bytes(sender, file_bytes, file_type, endpoint, *, file_name=None):
     """内存数据分片上传 (写临时文件)"""
     suffix = os.path.splitext(file_name)[1] if file_name else ''
-    tmp_path = None
-    try:
-        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as f:
-            f.write(file_bytes)
-            tmp_path = f.name
+    with tempfile.TemporaryDirectory() as directory:
+        tmp_path = Path(directory) / ('upload' + suffix)
+        await finish_in_thread(tmp_path.write_bytes, file_bytes)
         return await chunked_upload(
             sender,
             tmp_path,
@@ -143,17 +222,17 @@ async def _chunked_upload_from_bytes(sender, file_bytes, file_type, endpoint, *,
             endpoint,
             file_name=file_name or os.path.basename(tmp_path),
         )
-    finally:
-        if tmp_path and os.path.exists(tmp_path):
-            with contextlib.suppress(OSError):
-                os.remove(tmp_path)
 
 
-async def chunked_upload(sender, file_path, file_type, endpoint, *, file_name=None):
+async def chunked_upload(sender, file_path, file_type, endpoint, *, file_name=None, prepared=None):
     """分片上传本地文件, 返回 file_info"""
-    file_size = os.path.getsize(file_path)
+    if prepared is None:
+        file_size = os.path.getsize(file_path)
+        hashes = await finish_in_thread(compute_file_hashes, file_path, file_size)
+        version = None
+    else:
+        file_size, hashes, version = prepared
     fname = file_name or os.path.basename(file_path)
-    hashes = await asyncio.get_running_loop().run_in_executor(None, compute_file_hashes, file_path, file_size)
 
     # 提取 scope 路径: /v2/groups/{id}/files -> /v2/groups/{id}
     scope = endpoint.rsplit('/files', 1)[0]
@@ -185,7 +264,7 @@ async def chunked_upload(sender, file_path, file_type, endpoint, *, file_name=No
         idx = part['index']
         offset = (idx - 1) * block_size
         chunk_size = min(block_size, file_size - offset)
-        chunk = await asyncio.get_running_loop().run_in_executor(None, _read_chunk, file_path, offset, chunk_size)
+        chunk = await finish_in_thread(_read_chunk, file_path, offset, chunk_size)
 
         for retry in range(3):
             try:
@@ -214,6 +293,8 @@ async def chunked_upload(sender, file_path, file_type, endpoint, *, file_name=No
         )
 
     # 3. 完成上传
+    if version is not None and await asyncio.to_thread(_file_version, file_path) != version:
+        raise OSError('文件在分片上传期间发生变化')
     success, result = await sender.post_json(f'{scope}/files', {'upload_id': upload_id})
     if success:
         return result.get('file_info')
@@ -241,7 +322,7 @@ def compute_file_hashes(file_path, file_size):
     need_10m = file_size > _10m
     bytes_read = 0
     with open(file_path, 'rb') as f:
-        while chunk := f.read(65536):
+        while bytes_read < file_size and (chunk := f.read(min(65536, file_size - bytes_read))):
             md5_h.update(chunk)
             sha1_h.update(chunk)
             if need_10m:
@@ -249,6 +330,8 @@ def compute_file_hashes(file_path, file_size):
                 if remaining > 0:
                     md5_10m_h.update(chunk[:remaining] if remaining < len(chunk) else chunk)
             bytes_read += len(chunk)
+        if bytes_read != file_size or f.read(1):
+            raise OSError('文件大小在准备上传期间发生变化')
     md5 = md5_h.hexdigest()
     return {
         'md5': md5,

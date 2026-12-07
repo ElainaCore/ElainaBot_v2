@@ -102,7 +102,7 @@ async def handle_reload_plugin(request: web.Request):
                     'handler_count': count,
                 }
             )
-        return web.json_response({'success': False, 'message': '重载失败 (大型插件不支持热重载)'})
+        return web.json_response({'success': False, 'message': '未重载：插件已停用或缺少可加载的源文件'})
     except Exception as e:
         log.error(f'热重载 [{plugin_name}] 失败: {e}')
         return web.json_response({'success': False, 'message': f'重载异常: {e}'}, status=500)

@@ -5,6 +5,7 @@ import json
 import logging
 import os
 from pathlib import Path
+from uuid import uuid4
 
 from core.base.config import cfg
 from core.message._http import MSG_TYPE_TEXT
@@ -68,8 +69,10 @@ class AutoUpdateService:
             log.warning('自动更新通知跳过: 未找到第一个机器人的主人')
             return False
         try:
-            await bot.sender.send_to_user(owner, text, msg_type=MSG_TYPE_TEXT, skip_suffix=True)
-            return True
+            delivered, response, _ = await bot.sender.send_to_user(owner, text, msg_type=MSG_TYPE_TEXT, skip_suffix=True)
+            if not delivered:
+                log.warning('自动更新通知未送达: %s', response)
+            return delivered
         except Exception:
             log.exception('自动更新通知发送失败')
             return False
@@ -105,20 +108,29 @@ class AutoUpdateService:
                 await self._notify(f'框架自动更新失败：{result.get("message", "未知错误")}')
                 return
             self._pending.parent.mkdir(parents=True, exist_ok=True)
-            temp = self._pending.with_suffix('.tmp')
+            # 上一次重启通知可能仍待送达，每次更新都保留自己的记录。
+            pending = self._pending
+            if pending.exists():
+                pending = pending.with_suffix(f'.{uuid4().hex}.json')
+            temp = pending.with_suffix('.tmp')
             temp.write_text(json.dumps({'version': latest, 'updated': result.get('updated', 0)}, ensure_ascii=False), encoding='utf-8')
-            os.replace(temp, self._pending)
+            os.replace(temp, pending)
             await self._notify(f'框架更新完成：{latest}，更新 {result.get("updated", 0)} 个文件，即将重启。')
             updater._trigger_restart()
         finally:
             self._running = False
 
     async def _notify_pending(self):
-        if not self._pending.is_file():
-            return
-        try:
-            data = json.loads(self._pending.read_text(encoding='utf-8'))
-        except (OSError, ValueError):
-            return
-        if await self._notify(f'自动重启完成，当前版本 {data.get("version", "未知")}，更新 {data.get("updated", 0)} 个文件。'):
-            self._pending.unlink(missing_ok=True)
+        records = self._pending.parent.glob(f'{self._pending.stem}.*.json')
+        for pending in (self._pending, *records):
+            try:
+                data = json.loads(pending.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            if await self._notify(f'框架已启动。此前的更新记录为版本 {data.get("version", "未知")}，更新 {data.get("updated", 0)} 个文件。'):
+                try:
+                    pending.unlink(missing_ok=True)
+                except OSError as e:
+                    log.warning('更新通知已送达，待通知记录清理失败: %s', e)

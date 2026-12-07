@@ -1,11 +1,12 @@
 """插件市场 — 安装/卸载/预览/版本对比"""
 
+import asyncio
 import io
 import os
 import shutil
 import tempfile
 import zipfile
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, asynccontextmanager, contextmanager
 from importlib.util import cache_from_source
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from aiohttp import web
 
 from core.application import get_app
 from core.base.python_source import read_dict_assignment
+from core.base.tasks import finish_before_cancel, finish_in_thread
 from core.module.manager import ModuleManager
 from web.tools._market.fetch import (
     _download_file,
@@ -327,34 +329,45 @@ def _extract_zip_subset(content, item_name, subdir_path='', *, dest_root=None, d
         return {'success': False, 'message': str(exc)}
 
 
+@asynccontextmanager
+async def _retire_install_backups():
+    retired = []
+    try:
+        yield retired
+    finally:
+        if retired:
+            def cleanup():
+                for path in retired:
+                    remove_path(path, ignore_errors=True)
+            await finish_in_thread(cleanup)
+
+
 async def _activate_stage(source, target, *, module=False, overlay=False):
     """切换、启动和回滚使用同一份旧代码，并串行化短暂的切换阶段。"""
     app = get_app()
     mm = app.module_manager if app and module else None
     pm = app.plugin_manager if app and not module else None
     name = target.name
-    async with extension_install_lock(target):
+    async with _retire_install_backups() as retired, extension_install_lock(target):
         previous_plugin = pm.plugins.get(name) if pm else None
-        was_running = mm.is_enabled(name) if mm else previous_plugin is not None
+        was_running = mm.is_enabled(name) if mm else bool(previous_plugin and previous_plugin.enabled)
         existing_module = module and (target / 'main.py').is_file()
         strict_files = {file.stem for file in source.glob('*.py')} if overlay and name == _ALONE_DIR else None
         overlay = overlay and target.is_dir()
         bytecode = [cache_from_source(str(target / file.name)) for file in source.glob('*.py')] if overlay else []
         try:
             if was_running:
-                if mm:
-                    await mm.disable(name, _persist=False)
-                elif pm:
-                    await pm.unload(name)
+                teardown = mm.disable(name, _persist=False) if mm else pm.unload(name)
+                await finish_before_cancel(asyncio.create_task(teardown))
             with ExitStack() as installation:
                 if overlay:
                     for file in source.iterdir():
-                        installation.enter_context(installed_path(str(file), str(target / file.name)))
+                        installation.enter_context(installed_path(str(file), str(target / file.name), retired=retired))
                     for path in bytecode:
                         remove_path(path)
                 else:
-                    _preserve_local(source, target)
-                    installation.enter_context(installed_path(str(source), str(target)))
+                    await finish_in_thread(_preserve_local, source, target)
+                    installation.enter_context(installed_path(str(source), str(target), retired=retired))
                 if mm:
                     if mm.discover_module(name) is None:
                         raise RuntimeError(f'未能发现已安装模块 {name}')
@@ -366,6 +379,9 @@ async def _activate_stage(source, target, *, module=False, overlay=False):
                             raise RuntimeError(f'模块 {name} 启用状态保存失败')
                 elif pm and not pm.is_load_disabled(name):
                     await pm.reload(name, strict=True, strict_files=strict_files)
+                elif pm and previous_plugin is not None and not was_running:
+                    # 文件全部切换后才释放停用的旧实例。切换失败时保留原插件的状态和元数据。
+                    await pm.unload(name)
         except InstallationRecoveryError:
             raise
         except BaseException:
@@ -374,12 +390,12 @@ async def _activate_stage(source, target, *, module=False, overlay=False):
             if mm:
                 mm.forget_stopped(name)
                 mm.discover_module(name)
-                if was_running and not await mm.enable(name, _persist=False, _skip_deps=True):
-                    raise RuntimeError(f'旧代码已恢复，模块 {name} 重新启用失败') from None
+                if was_running:
+                    restore = mm.enable(name, _persist=False, _skip_deps=True)
+                    if not await finish_before_cancel(asyncio.create_task(restore)):
+                        raise RuntimeError(f'旧代码已恢复，模块 {name} 重新启用失败') from None
             elif was_running and pm:
-                await pm.reload(name)
-                if not previous_plugin.enabled:
-                    pm.disable_plugin(name)
+                await finish_before_cancel(asyncio.create_task(pm.reload(name)))
             raise
 
 
@@ -412,6 +428,16 @@ def _migrate_legacy_groupguard_templates(dest_dir):
     shutil.copy2(legacy_path, data_path)
 
 
+def _prepare_repository(stack, content, subdir_path, dest_root, name, module):
+    source, total = stack.enter_context(_staged_subset(content, subdir_path, dest_root))
+    if module:
+        if name.startswith('_') or ModuleManager.inspect_directory(str(source)) is None:
+            raise ValueError('模块缺少有效的 main.py 入口')
+    elif not any(p.is_file() and not p.name.startswith('_') for p in source.glob('*.py')):
+        raise ValueError('插件缺少 Python 入口')
+    return source, total
+
+
 async def _install_repository_item(
     github_url,
     item_name,
@@ -430,18 +456,16 @@ async def _install_repository_item(
         return {'success': False, 'message': '下载内容不是有效的 zip 文件'}
     dest_root = dest_root or _plugins_dir()
     name = _safe_name(item_name) or 'unknown'
+    stack = ExitStack()
+    module = dest_label == 'modules'
     try:
-        with _staged_subset(content, subdir_path, dest_root) as (source, total):
-            module = dest_label == 'modules'
-            if module:
-                if name.startswith('_') or ModuleManager.inspect_directory(str(source)) is None:
-                    raise ValueError('模块缺少有效的 main.py 入口')
-            elif not any(p.is_file() and not p.name.startswith('_') for p in source.glob('*.py')):
-                raise ValueError('插件缺少 Python 入口')
-            await _activate_stage(source, Path(dest_root) / name, module=module)
+        source, total = await finish_in_thread(_prepare_repository, stack, content, subdir_path, dest_root, name, module)
+        await _activate_stage(source, Path(dest_root) / name, module=module)
         return _install_result(f'{dest_label}/{name}', total)
     except Exception as exc:
         return {'success': False, 'message': str(exc)}
+    finally:
+        await finish_in_thread(stack.close)
 
 
 async def _install_module(github_url, module_name, subdir_path='', branch='main', mirror=None):
@@ -518,15 +542,23 @@ async def _install_single(github_url, plugin_name, path='', branch='main', alone
     return await _install_complete(github_url, plugin_name, subdir_path=p, branch=branch, mirror=mirror), safe
 
 
-async def _install_single_files(target, payload):
+def _stage_single_files(stack, target, payload):
     target.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix='__update-', dir=target.parent) as stage:
-        source = Path(stage)
-        for filename, content in payload.items():
-            if filename.endswith('.py'):
-                compile(content, filename, 'exec', dont_inherit=True)
-            (source / filename).write_bytes(content)
+    source = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='__update-', dir=target.parent)))
+    for filename, content in payload.items():
+        if filename.endswith('.py'):
+            compile(content, filename, 'exec', dont_inherit=True)
+        (source / filename).write_bytes(content)
+    return source
+
+
+async def _install_single_files(target, payload):
+    stack = ExitStack()
+    try:
+        source = await finish_in_thread(_stage_single_files, stack, target, payload)
         await _activate_stage(source, target, overlay=True)
+    finally:
+        await finish_in_thread(stack.close)
 
 
 async def handle_market_install(request: web.Request):

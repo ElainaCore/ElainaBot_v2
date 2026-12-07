@@ -9,8 +9,9 @@ from core.base.tasks import spawn
 from core.bot.instance import BotInstance, check_stop_results
 from core.module.connection_status import ConnectionStatusManager
 from core.network.access import DEFAULT_API_VERSION
-from core.network.websocket import WSClient
+from core.network.websocket import WSClient, websocket_options
 from core.plugin.bot_scope import bot_is_visible, current_allowed_bots
+from core.server.webhook import WebhookHandler
 
 log = logging.getLogger('ElainaBot.registry')
 
@@ -18,7 +19,8 @@ log = logging.getLogger('ElainaBot.registry')
 class BotRegistry:
     """管理多个 BotInstance 的生命周期和配置热重载"""
 
-    def __init__(self, log_base: str, on_event=None, push_web_log=None, media_dir='', *, on_event_received=None, connection_status=None):
+    def __init__(self, log_base: str, on_event=None, push_web_log=None, media_dir='', *, on_event_received=None, connection_status=None,
+                 recover_tracking=None, finish_tracking=None, plugin_manager=None):
         self._bots: dict[str, BotInstance] = {}
         self._stopping: dict[str, BotInstance] = {}  # 尚未完成停止的实例，保留其刷盘队列以便重试。
         self._lifecycle_lock = asyncio.Lock()
@@ -26,6 +28,10 @@ class BotRegistry:
         self._log_base = log_base
         self._on_event = on_event
         self._on_event_received = on_event_received
+        self._recover_tracking = recover_tracking
+        self._finish_tracking = finish_tracking
+        self._plugin_manager = plugin_manager
+        self.webhook = WebhookHandler(self, on_event, on_event_received=on_event_received)
         self._connection_status = connection_status if connection_status is not None else ConnectionStatusManager()
         self._push_web_log = push_web_log or (lambda t, e: None)
         self._media_dir = media_dir
@@ -91,11 +97,16 @@ class BotRegistry:
                 self._loop = asyncio.get_running_loop()
             instance = BotInstance(bot_cfg, self._log_base, connection_status=self._connection_status)
             await instance.start(self._on_event, on_event_received=self._on_event_received)
+            if self._recover_tracking:
+                await self._recover_tracking(instance)
             if self._media_dir:
                 instance.sender.bind_instance(media_dir=self._media_dir)
             if self._sender_log_cb:
                 instance.sender._web_log_cb = self._sender_log_cb
             self._bots[appid] = instance
+            self.webhook.activate(appid)
+            if self._plugin_manager is not None:
+                self._plugin_manager.activate_dispatch(appid, instance.sender)
             if instance.ws_client:
                 spawn(instance.ws_client.connect())
             return instance
@@ -111,8 +122,7 @@ class BotRegistry:
                 raise
             return None
 
-    def _create_ws_client(self, appid, bot, ws_cfg):
-        identify_cfg = ws_cfg.get('identify', {}) or {}
+    def _create_ws_client(self, appid, bot, options):
         return WSClient(
             appid=appid,
             token_manager=bot.token_manager,
@@ -121,11 +131,7 @@ class BotRegistry:
             connection_status=self._connection_status,
             bot_generation=getattr(bot, 'bot_generation', None),
             ack_interaction=bot.sender.ack_interaction,
-            reconnect_interval=ws_cfg.get('reconnect_interval', 5),
-            max_reconnects=ws_cfg.get('max_reconnects', -1),
-            custom_url=ws_cfg.get('custom_url', ''),
-            client_name=str(identify_cfg.get('name', '') or ''),
-            subscribe_channel_events=ws_cfg.get('subscribe_channel_events', False),
+            **options,
         )
 
     # ---------- 热重载 ----------
@@ -144,6 +150,16 @@ class BotRegistry:
 
     async def _sync(self, *, report_appid=None):
         """同步 bot 配置与实际运行状态"""
+        task = asyncio.current_task()
+        if self.webhook.owns_task(task) or (self._plugin_manager is not None and self._plugin_manager.owns_dispatch_task(task)) or any(
+            client.owns_dispatch_task(task) for bot in self._bots.values()
+            if isinstance(client := getattr(bot, 'ws_client', None), WSClient)
+        ):
+            # 回调不能等待自身被排空。新的管理任务将按相同配置同步，并保留关停宽限期。
+            spawn(self._sync_background())
+            if report_appid is not None:
+                raise RuntimeError('机器人配置已排入后台同步，当前事件回调结束后可查看状态')
+            return
         async with self._lifecycle_lock:
             if self._closing:
                 if report_appid is not None:
@@ -158,6 +174,17 @@ class BotRegistry:
 
     async def _stop_one(self, appid):
         if appid not in self._stopping:
+            await self.webhook.drain(appid, retire=True)
+            bot = self._bots[appid]
+            if bot.ws_client:
+                await bot.ws_client.drain_and_close()
+                bot.ws_client = None
+            if self._plugin_manager is not None:
+                self._plugin_manager.retire_dispatch(appid, bot.sender)
+            if self._finish_tracking:
+                await self._finish_tracking(bot)
+            elif self._plugin_manager is not None:
+                await self._plugin_manager.wait_for_sync_handlers(appid)
             self._stopping[appid] = self._bots.pop(appid)
         await self._stopping[appid].stop()
         self._stopping.pop(appid)
@@ -232,25 +259,43 @@ class BotRegistry:
             self._push_web_log('framework', {'content': f'热重载: {inst.name} ({appid}) 凭据或接口已更新, 重新连接'})
             return
 
+        await bot.log_service.configure_subscriptions(new_cfg.get('subscribe'))
         bot.bot_cfg = new_cfg
         bot.owner_ids = new_cfg.get('owner_ids', [])
         bot.robot_qq = str(new_cfg.get('robot_qq', ''))
 
         ws_cfg = new_cfg.get('websocket', {})
-        subscribe_channel_events = bool(ws_cfg.get('subscribe_channel_events', False))
-        ws_setting_changed = bool(bot.ws_client) and bot.ws_client._subscribe_channel_events != subscribe_channel_events
-        if ws_cfg.get('enabled') and not bot.ws_client:
-            bot.ws_client = self._create_ws_client(appid, bot, ws_cfg)
-            spawn(bot.ws_client.connect())
-        elif ws_cfg.get('enabled') and ws_setting_changed:
-            await bot.ws_client.close()
-            bot.ws_client = self._create_ws_client(appid, bot, ws_cfg)
-            spawn(bot.ws_client.connect())
-        elif not ws_cfg.get('enabled') and bot.ws_client:
-            await bot.ws_client.close()
+        if ws_cfg.get('enabled'):
+            options = websocket_options(ws_cfg)
+            if not bot.ws_client or not bot.ws_client.uses_options(options):
+                if bot.ws_client:
+                    await bot.ws_client.drain_and_close()
+                    bot.ws_client = None
+                bot.ws_client = self._create_ws_client(appid, bot, options)
+                spawn(bot.ws_client.connect())
+        elif bot.ws_client:
+            await bot.ws_client.drain_and_close()
             bot.ws_client = None
+        # 停用可能在任一排空阶段失败，重新启用的仍是同一个机器人实例。
+        self.webhook.activate(appid)
+        if self._plugin_manager is not None:
+            self._plugin_manager.activate_dispatch(appid, bot.sender)
 
     # ---------- 关闭 ----------
+
+    async def stop_receiving(self):
+        """先关闭两种入口，保留各机器人发送器和数据库供追踪 worker 排空。"""
+        self._closing = True
+        async with self._lifecycle_lock:
+            async def stop_ws(bot):
+                if bot.ws_client:
+                    await bot.ws_client.drain_and_close()
+                    bot.ws_client = None
+
+            drains = {'Webhook': self.webhook.drain()}
+            drains.update((f'{appid} WebSocket', stop_ws(bot)) for appid, bot in self._bots.items() if bot.ws_client)
+            results = await asyncio.gather(*drains.values(), return_exceptions=True)
+            check_stop_results('事件入口', drains, results)
 
     async def shutdown(self):
         self._closing = True

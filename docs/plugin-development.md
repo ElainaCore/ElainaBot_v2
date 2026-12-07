@@ -826,6 +826,8 @@ await event.reply('日报订阅', buttons=buttons, msg_type=2)
 
 状态变化会产生 `SUBSCRIBE_MESSAGE_STATUS` 事件，结果位于 `event.subscribe_results`。框架会自动记录目标、模板和 `subscribe_id`。
 
+在 `bot.yaml` 的对应机器人下，将平台的单次授权模板 ID 填入 `subscribe.once_template_ids` 列表。例如 `once_template_ids: ["102134274_1749040268"]`，引号可避免 YAML 将数字间的下划线当作分隔符。框架会同步修正这些模板已有记录的类型，保留授权状态。其余模板沿用该目标已有的授权类型，首次入库时默认为永久。插件也可在处理同一通知时调用 `subscribe_record(..., once_template_ids=[...])` 补充单次类型。
+
 发送订阅消息时必须带上对应 `subscribe_id`，否则会按普通主动消息处理：
 
 ~~~python
@@ -842,7 +844,7 @@ if record:
         subscribe_id=record['subscribe_id'],
     )
     if ok and record['sub_type'] == 'once':
-        await bot.log_service.subscribe_consume(template_id, group_id)
+        await bot.log_service.subscribe_consume(template_id, group_id, record['subscribe_id'])
 ~~~
 
 ### 5.9 Sender 工具方法
@@ -1472,7 +1474,7 @@ except Exception as error:
     report_error(PLUGIN, '我的插件', error)
 ~~~
 
-处理器总执行时间上限为 300 秒。网络请求、渲染和外部命令应设置更短的业务超时。
+框架最多等待每个处理器 300 秒。同步处理器超时后，框架释放本次分发名额并停止该事件的后续处理链。已经启动的 Python 线程会继续运行，进程正常关闭时会等它返回再释放机器人的资源。因此，插件中的网络请求、渲染和外部命令应设置更短的业务超时。
 
 同步 handler 在线程池中运行。需要 `await` 时用 `async def` 定义 handler，并用 `asyncio.to_thread()` 或 executor 执行同步 I/O，避免阻塞事件循环。后台任务和客户端的清理见[生命周期钩子](#33-生命周期钩子)。
 

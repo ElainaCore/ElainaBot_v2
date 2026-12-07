@@ -9,7 +9,7 @@ from core.base.logger import FRAMEWORK, get_logger
 from core.message.sender import MessageSender
 from core.module.connection_status import ConnectionStatusManager
 from core.network.access import DEFAULT_API_VERSION, TokenManager
-from core.network.websocket import WSClient
+from core.network.websocket import WSClient, websocket_options
 from core.storage._base import PendingLogWritesError
 from core.storage.log import LogService
 
@@ -91,13 +91,13 @@ class BotInstance:
         await self.token_manager.ensure_token()
         await self.token_manager.start_auto_refresh()
 
+        await self.log_service.configure_subscriptions(self.bot_cfg.get('subscribe'))
         # 获取昵称 + 启动日志服务
         await asyncio.gather(self._fetch_bot_name(), self.log_service.start())
         self.sender.bind_instance(log_service=self.log_service, bot_name=self.name, bot_qq=self.robot_qq)
 
         ws_cfg = self.bot_cfg.get('websocket', {})
         if ws_cfg.get('enabled', False):
-            identify_cfg = ws_cfg.get('identify', {}) or {}
             self.ws_client = WSClient(
                 appid=self.appid,
                 token_manager=self.token_manager,
@@ -106,11 +106,7 @@ class BotInstance:
                 connection_status=self.connection_status,
                 bot_generation=self.bot_generation,
                 ack_interaction=self.sender.ack_interaction,
-                reconnect_interval=ws_cfg.get('reconnect_interval', 5),
-                max_reconnects=ws_cfg.get('max_reconnects', -1),
-                custom_url=ws_cfg.get('custom_url', ''),
-                client_name=str(identify_cfg.get('name', '') or ''),
-                subscribe_channel_events=ws_cfg.get('subscribe_channel_events', False),
+                **websocket_options(ws_cfg),
             )
 
         self._webhook_status.publish('unknown', reason='http_callback')
@@ -146,13 +142,14 @@ class BotInstance:
     async def stop(self, *, reason='local_stop'):
         """停止机器人"""
         self._webhook_status.publish('stopped', reason=reason)
+        if self.ws_client:
+            await self.ws_client.close(reason=reason)
+            self.ws_client = None
         tasks = {
             '日志服务': self.log_service.shutdown(),
             '消息发送': self.sender.close(),
             '令牌服务': self.token_manager.close(),
         }
-        if self.ws_client:
-            tasks['WebSocket'] = self.ws_client.close(reason=reason)
         results = await asyncio.gather(*tasks.values(), return_exceptions=True)
         check_stop_results(self.appid, tasks, results)
         get_logger(FRAMEWORK, self.name).info('已停止')

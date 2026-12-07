@@ -4,9 +4,11 @@ import logging
 import time
 from typing import Any
 
+from core.base.cache import ExpiringCache
+
 log = logging.getLogger('ElainaBot.web.message')
 
-_nickname_cache: dict[str, tuple[float, str]] = {}  # {user_id: (ts, name)}
+_nickname_cache = ExpiringCache(8192)
 _CACHE_TIMEOUT = 86400
 _base_dir: str = ''
 _bot_manager: Any = None
@@ -22,8 +24,8 @@ def _get_nickname(user_id):
     if not user_id:
         return '未知用户'
     cached = _nickname_cache.get(user_id)
-    if cached and time.time() - cached[0] < _CACHE_TIMEOUT:
-        return cached[1]
+    if cached is not None:
+        return cached
     # 从 data.db 查 users.name
     if _bot_manager:
         for inst in _bot_manager._bots.values():
@@ -31,7 +33,7 @@ def _get_nickname(user_id):
                 r = inst.log_service.query_data('SELECT name FROM users WHERE user_id=?', (user_id,))
                 if r and r[0].get('name'):
                     name = r[0]['name']
-                    _nickname_cache[user_id] = (time.time(), name)
+                    _nickname_cache.put(user_id, name, _CACHE_TIMEOUT)
                     return name
             except Exception as e:
                 log.debug(f'查询昵称失败 {user_id}: {e}')
@@ -42,7 +44,6 @@ def _batch_get_nicknames(user_ids):
     """批量查询昵称 — 每个 bot 最多一次 SQL, 避免 N+1"""
     if not user_ids:
         return {}
-    now = time.time()
     out = {}
     pending = []
     user_ids = list(dict.fromkeys(user_ids))
@@ -50,8 +51,8 @@ def _batch_get_nicknames(user_ids):
         if not uid:
             continue
         c = _nickname_cache.get(uid)
-        if c and now - c[0] < _CACHE_TIMEOUT:
-            out[uid] = c[1]
+        if c is not None:
+            out[uid] = c
         else:
             pending.append(uid)
     if pending and _bot_manager:
@@ -68,22 +69,23 @@ def _batch_get_nicknames(user_ids):
                         nm = r.get('name')
                         if uid and nm and uid not in out:
                             out[uid] = nm
-                            _nickname_cache[uid] = (now, nm)
+                            _nickname_cache.put(uid, nm, _CACHE_TIMEOUT)
                 except Exception as e:
                     log.debug(f'批量查询昵称失败: {e}')
     # fallback for missing
     for uid in user_ids:
         if uid and uid not in out:
             out[uid] = f'用户{uid[-6:]}'
-            _nickname_cache[uid] = (now - _CACHE_TIMEOUT + 60, out[uid])
+            _nickname_cache.put(uid, out[uid], 60)
     return out
+
+
 def _get_bot(appid=''):
-    """按 appid 获取单个 bot 实例, 找不到返回 None"""
-    if not _bot_manager or not _bot_manager._bots:
-        return None
-    if appid and appid in _bot_manager._bots:
-        return _bot_manager._bots[appid]
-    return next(iter(_bot_manager._bots.values()))
+    """仅未选择账号时使用默认机器人。"""
+    bots = _bot_manager._bots if _bot_manager else {}
+    if appid != '':
+        return bots.get(str(appid))
+    return next(iter(bots.values()), None)
 
 
 _fa_rows_cache: list | None = None

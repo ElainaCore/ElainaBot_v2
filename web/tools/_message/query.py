@@ -1,13 +1,18 @@
 """消息管理 — SQL 查询 (聊天列表聚合, 历史消息)"""
 
+import heapq
 import logging
 import os
+import sqlite3
+from contextlib import ExitStack, closing
 from datetime import date as _date
 from datetime import datetime, timedelta
+from itertools import islice
+from pathlib import Path
 
 import web.tools._message.shared as _shared
 from web.tools._bots import iter_bots
-from web.tools._message.chat_index import ChatList, read_chats
+from web.tools._message.chat_index import chat_snapshot
 from web.tools._message.history import _read
 
 log = logging.getLogger('ElainaBot.web.message')
@@ -132,24 +137,90 @@ _PRIVATE_CHATS_SQL = (
 )
 
 
-def _aggregate_chats_sync(chat_type, appid_filter):
-    """读取今日增量会话索引，旧日志由独立连接在后台分批补算。"""
-    if not _shared._bot_manager:
-        return []
-    chats = ChatList()
+def _chat_rows(cursor, appid, inst, today):
+    for cid, last_time, last_id, count in cursor:
+        yield {'chat_id': cid, 'last_time': last_time, 'last_id': last_id, 'msg_count': count,
+               'appid': appid, 'bot_name': getattr(inst, 'name', appid), 'last_date': today}
+
+
+def query_chats_page(chat_type, appid_filter, search, page, page_size, remarks):
     today = _recent_dates(1)[0]
     cache_root = os.path.join(_shared._base_dir, 'data', 'web', 'message_chats')
-    for appid, inst in iter_bots(_shared._bot_manager, appid_filter):
-        if appid_filter and appid != appid_filter:
-            continue
-        source = inst.log_service._resolve_db_path('message', today)
-        rows, pending = read_chats(source, cache_root, chat_type)
-        chats.indexing |= pending
-        for item in rows:
-            item.update(appid=appid, bot_name=getattr(inst, 'name', appid), last_date=today)
-        chats.extend(rows)
-    chats.sort(key=lambda c: (c.get('last_time', ''), c.get('last_id', 0)), reverse=True)
-    return chats
+    total = 0
+    pending = False
+    sources = []
+    with ExitStack() as stack:
+        for appid, inst in iter_bots(_shared._bot_manager, appid_filter):
+            store = inst.log_service
+            snap = stack.enter_context(chat_snapshot(
+                store._resolve_db_path('message', today), cache_root, chat_type, search,
+                _shared._batch_get_nicknames, store._resolve_db_path('data'), remarks.items(),
+            ))
+            if snap is None:
+                continue
+            conn, from_sql, params, indexing = snap
+            pending |= indexing
+            count = conn.execute('SELECT count(*)' + from_sql, params).fetchone()[0]
+            if count:
+                total += count
+                sources.append((appid, inst, conn, from_sql, params))
+        page = min(page, max((total + page_size - 1) // page_size, 1))
+        start = (page - 1) * page_size
+        streams = []
+        for appid, inst, conn, from_sql, params in sources:
+            # 单账号直接 OFFSET；多个有序游标按需归并，每个库只占一个候选项。
+            offset = start if len(sources) == 1 else 0
+            sql = ('SELECT c.chat_id,c.last_time,c.last_id,c.msg_count' + from_sql +
+                   ' ORDER BY c.last_time DESC,c.last_id DESC LIMIT ? OFFSET ?')
+            cursor = conn.execute(sql, (*params, start + page_size - offset, offset))
+            streams.append(_chat_rows(cursor, appid, inst, today))
+        merged = heapq.merge(*streams, key=lambda row: (row['last_time'], row['last_id']), reverse=True)
+        skip = 0 if len(sources) == 1 else start
+        return list(islice(merged, skip, skip + page_size)), total, page, pending
+
+
+def query_group_directory(chat_type, appid_filter, search, page, page_size, remarks):
+    """按原顺序跨账号去重；备注群也可在机器人离线时查看。"""
+    bots = dict(iter_bots(_shared._bot_manager, appid_filter))
+    with closing(sqlite3.connect('', uri=True)) as conn:
+        conn.create_function('text_lower', 1, lambda value: (value or '').lower(), deterministic=True)
+        conn.execute('CREATE TABLE directory(chat_id TEXT UNIQUE, appid TEXT, name TEXT)')
+        conn.execute('CREATE TABLE remarks(chat_id TEXT PRIMARY KEY, name TEXT) WITHOUT ROWID')
+        conn.executemany('INSERT INTO remarks VALUES (?,?)', remarks.items())
+        default_bot = appid_filter or next(iter(bots), '')
+        if chat_type == 'remark':
+            conn.executemany('INSERT INTO directory VALUES (?,?,?)', ((gid, default_bot, '') for gid in remarks))
+        conn.commit()
+        for appid, inst in bots.items():
+            if chat_type == 'remark' and appid != default_bot:
+                continue
+            profile = Path(inst.log_service._resolve_db_path('data'))
+            if not profile.is_file():
+                continue
+            conn.execute('ATTACH DATABASE ? AS profile', (profile.resolve().as_uri() + '?mode=ro',))
+            try:
+                if conn.execute("SELECT 1 FROM profile.sqlite_master WHERE name='groups_users'").fetchone():
+                    with conn:
+                        if chat_type == 'full_access':
+                            conn.execute("INSERT OR IGNORE INTO directory SELECT group_id,?,group_name FROM profile.groups_users "
+                                         "WHERE is_full_access=1 AND in_group=1 AND group_id!=''", (appid,))
+                        elif search:
+                            conn.execute('UPDATE directory SET name=(SELECT group_name FROM profile.groups_users WHERE group_id=chat_id)')
+            finally:
+                conn.execute('DETACH DATABASE profile')
+        query = ' FROM directory d'
+        params = ()
+        if search:
+            query += (" LEFT JOIN remarks r USING(chat_id) WHERE instr(text_lower(d.chat_id),?)"
+                      " OR instr(text_lower(COALESCE(NULLIF(r.name,''),NULLIF(d.name,''),d.chat_id)),?)")
+            params = (search, search)
+        total = conn.execute('SELECT count(*)' + query, params).fetchone()[0]
+        page = min(page, max((total + page_size - 1) // page_size, 1))
+        rows = conn.execute('SELECT d.chat_id,d.appid' + query + ' ORDER BY d.rowid LIMIT ? OFFSET ?',
+                            (*params, page_size, (page - 1) * page_size))
+        items = [{'chat_id': cid, 'appid': appid, 'bot_name': getattr(bots.get(appid), 'name', appid)}
+                 for cid, appid in rows]
+        return items, total, page, False
 
 
 def _fill_chat_previews_sync(chats):

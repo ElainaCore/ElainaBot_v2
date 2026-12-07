@@ -7,6 +7,7 @@
 import asyncio
 import contextlib
 
+from core.base.cache import expire_caches
 from core.base.logger import SERVICE, get_logger
 from core.base.metrics import gauge, snapshot
 
@@ -28,6 +29,7 @@ class HealthWatchService:
         self._task = None
         self._ticks = 0
         self._warned: set[str] = set()
+        self._last_rejected = 0
 
     async def __call__(self):
         while True:
@@ -38,12 +40,23 @@ class HealthWatchService:
     def sample(self):
         """采样一次并输出 (可被测试直接调用)。"""
         self._ticks += 1
+        expire_caches()
         rss_mb = self._rss_mb()
         backlog = self._track_backlog()
         if rss_mb is not None:
             gauge('process.rss_mb', round(rss_mb, 1))
         if backlog is not None:
             gauge('track.queue_backlog', backlog)
+            jobs = getattr(self._app, '_track_jobs', {})
+            gauge('track.in_progress', max(0, len(jobs) - backlog))
+            gauge('track.admission_waiters', getattr(self._app, '_track_waiting', 0))
+        gauge('track.disk_overflow', sum(getattr(self._app, '_track_disk_counts', {}).values()))
+
+        counters = snapshot()['counters']
+        rejected = counters.get('log_queue_rejected', 0)
+        if rejected > self._last_rejected:
+            log.warning(f'日志队列已满，本次巡检间隔内拒收 {int(rejected - self._last_rejected)} 条')
+        self._last_rejected = rejected
 
         if rss_mb is not None and rss_mb >= _RSS_CRIT_MB:
             self._warn_once('rss_crit', f'主进程 RSS {rss_mb:.0f} MB 超过高危阈值 {_RSS_CRIT_MB} MB')
@@ -53,8 +66,6 @@ class HealthWatchService:
             self._warn_once('backlog', f'用户追踪队列积压 {backlog} 项')
 
         if self._ticks % _SUMMARY_EVERY == 0:
-            data = snapshot()
-            counters = data['counters']
             parts = [f'RSS {rss_mb:.0f} MB' if rss_mb is not None else 'RSS n/a']
             if backlog is not None:
                 parts.append(f'追踪队列 {backlog}')

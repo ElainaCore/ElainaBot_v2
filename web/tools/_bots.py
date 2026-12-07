@@ -10,11 +10,11 @@ def connection_status_text(state):
 
 
 def iter_bots(bot_manager, appid_filter=''):
-    if not bot_manager:
-        return []
-    if appid_filter and appid_filter in bot_manager._bots:
-        return [(appid_filter, bot_manager._bots[appid_filter])]
-    return list(bot_manager._bots.items())
+    bots = bot_manager._bots if bot_manager else {}
+    if appid_filter != '':
+        appid = str(appid_filter)
+        return [(appid, bots[appid])] if appid in bots else []
+    return list(bots.items())
 
 
 def bot_avatar(robot_qq=''):

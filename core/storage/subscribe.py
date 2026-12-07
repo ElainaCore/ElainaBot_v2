@@ -1,5 +1,7 @@
 """订阅消息服务 (SubscribeMixin) — 模板ID ↔ 群/用户 映射 (subscribe.db)"""
 
+import os
+
 from core.base.logger import now_str
 
 SUB_TYPE_ONCE = 'once'
@@ -12,7 +14,8 @@ _UPSERT_SQL = (
     'INSERT INTO log (template_id, target_id, target_type, sub_type, subscribe_id, '
     'status, subscribe_ts, update_ts, updated_at) VALUES (?,?,?,?,?,?,?,?,?) '
     'ON CONFLICT(template_id, target_id) DO UPDATE SET '
-    'sub_type=excluded.sub_type, subscribe_id=excluded.subscribe_id, '
+    'sub_type=CASE WHEN ? THEN excluded.sub_type ELSE log.sub_type END, '
+    'subscribe_id=excluded.subscribe_id, '
     'status=excluded.status, subscribe_ts=excluded.subscribe_ts, '
     'update_ts=excluded.update_ts, updated_at=excluded.updated_at '
     # 缺失的更新时间按 0 排序；同一时刻保留退订，重复通知不再写入。
@@ -24,8 +27,29 @@ _UPSERT_SQL = (
 class SubscribeMixin:
     """订阅消息映射 (subscribe.db) 方法集"""
 
-    async def subscribe_record(self, results, group_id='', user_id='', once_template_ids=()):
-        """记录订阅事件 result 列表并返回写入条数: group_id 非空为群聊链路否则单聊, 模板 ID 在 once_template_ids 中为单次订阅否则永久, op 1=开启(status=1) 2=关闭(status=0)"""
+    _once_template_ids: frozenset[str] = frozenset()
+
+    async def configure_subscriptions(self, settings):
+        """应用本机器人的单次模板，并修正已按永久订阅入库的历史记录。"""
+        values = (settings or {}).get('once_template_ids') or ()
+        if isinstance(values, (str, int)):
+            values = (values,)
+        template_ids = frozenset(str(value) for value in values)
+        if template_ids != self._once_template_ids:
+            path = self._resolve_db_path('subscribe')
+            await self._run_write(path, self._configure_subscriptions_sync, path, template_ids)
+
+    def _configure_subscriptions_sync(self, path, template_ids):
+        if template_ids and os.path.isfile(path):
+            with self._transaction(path, 'subscribe') as conn:
+                conn.executemany(
+                    "UPDATE log SET sub_type='once' WHERE template_id=? AND sub_type='permanent'",
+                    ((tid,) for tid in template_ids),
+                )
+        self._once_template_ids = template_ids
+
+    async def subscribe_record(self, results, group_id='', user_id='', once_template_ids=None):
+        """记录订阅事件并返回写入条数。标准通知未声明模板类型时，沿用已有类型。"""
         return await self._run_write(
             self._resolve_db_path('subscribe'), self._subscribe_record_sync,
             results, group_id, user_id, once_template_ids)
@@ -35,9 +59,10 @@ class SubscribeMixin:
         if not target_id:
             return 0
         target_type = 'group' if group_id else 'user'
-        once = {str(t) for t in once_template_ids}
+        once = self._once_template_ids.union(str(t) for t in (once_template_ids or ()))
         now = now_str()
         rows = []
+        declared_once = set()
         for item in results or []:
             if not isinstance(item, dict):
                 continue
@@ -45,6 +70,8 @@ class SubscribeMixin:
             if not template_id:
                 continue
             sub_type = SUB_TYPE_ONCE if template_id in once else SUB_TYPE_PERMANENT
+            if sub_type == SUB_TYPE_ONCE:
+                declared_once.add(template_id)
             rows.append((
                 template_id,
                 target_id,
@@ -55,11 +82,18 @@ class SubscribeMixin:
                 int(item.get('subscribe_ts') or 0),
                 int(item.get('update_ts') or 0),
                 now,
+                sub_type == SUB_TYPE_ONCE or once_template_ids is not None,
             ))
         if not rows:
             return 0
         with self._transaction(self._resolve_db_path('subscribe'), 'subscribe') as conn:
-            return conn.executemany(_UPSERT_SQL, rows).rowcount
+            written = conn.executemany(_UPSERT_SQL, rows).rowcount
+            # 插件可在标准路径入库后为同一通知补充模板类型。票据、状态与时间仍按上述事件顺序更新。
+            corrected = conn.executemany(
+                "UPDATE log SET sub_type='once' WHERE template_id=? AND target_id=? AND sub_type='permanent'",
+                ((tid, target_id) for tid in declared_once),
+            ).rowcount
+            return written + corrected
 
     def subscribe_get_map(self, sub_type=None, target_type='group'):
         """{template_id: [target_id, ...]} — 仅返回允许订阅 (status=1) 的映射"""
@@ -97,13 +131,15 @@ class SubscribeMixin:
             params.append(target_type)
         return self.query('subscribe', sql, tuple(params))
 
-    async def subscribe_consume(self, template_id, target_id):
-        """单次订阅发送后作废 (status=0)"""
-        return await self._run_write(self._resolve_db_path('subscribe'), self._subscribe_consume_sync, template_id, target_id)
+    async def subscribe_consume(self, template_id, target_id, subscribe_id=None):
+        """成功发送后消费单次授权。传入实际使用的票据，保留发送期间新授予的订阅。"""
+        return await self._run_write(self._resolve_db_path('subscribe'), self._subscribe_consume_sync, template_id, target_id, subscribe_id)
 
-    def _subscribe_consume_sync(self, template_id, target_id):
+    def _subscribe_consume_sync(self, template_id, target_id, subscribe_id):
+        sql = "UPDATE log SET status=0, updated_at=? WHERE template_id=? AND target_id=? AND sub_type='once' AND status=1"
+        params = [now_str(), str(template_id), str(target_id)]
+        if subscribe_id is not None:
+            sql += ' AND subscribe_id=?'
+            params.append(str(subscribe_id))
         with self._transaction(self._resolve_db_path('subscribe'), 'subscribe') as conn:
-            conn.execute(
-                'UPDATE log SET status=0, updated_at=? WHERE template_id=? AND target_id=?',
-                (now_str(), str(template_id), str(target_id)),
-            )
+            conn.execute(sql, params)

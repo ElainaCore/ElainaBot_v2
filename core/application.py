@@ -35,13 +35,12 @@ log = get_logger(SYSTEM, '启动器')
 
 
 def _tune_gc():
-    """冻结启动对象并限制单次循环 GC 的扫描规模。"""
+    """调整回收频率，让启动时加载的插件在热重载后也能被回收。"""
     gc.collect()
-    gc.freeze()  # 启动期对象 (模块/类/插件) 移出 GC 扫描集, 大幅缩短每次回收耗时
     # 高峰期会快速产生 Future/Event 等循环引用。取中间阈值，降低长暂停，
     # 同时避免过低阈值造成 GC 过于频繁、推高常态 CPU。
     gc.set_threshold(10000, 15, 15)
-    log.info(f'GC 已调优: freeze {gc.get_freeze_count()} 个启动期对象, 阈值 {gc.get_threshold()}')
+    log.info(f'GC 已调优: 阈值 {gc.get_threshold()}')
 
 
 def _tune_rlimit():
@@ -139,6 +138,7 @@ class Application(EventHandlerMixin):
         self._media_dir = ''
         self._stop_event: asyncio.Event | None = None
         self._restart_requested = False
+        self._wait_for_plugin_threads = False
 
         # 日志回调 (替代模块级全局列表)
         self._error_callbacks: list[Callable[[dict], None]] = []
@@ -255,6 +255,7 @@ class Application(EventHandlerMixin):
         log_cfg = cfg.get('settings', 'logging') or {}
         self._shared_log = SharedLogService(
             base_dir=log_base,
+            chat_index_dir=self._path('data', 'web', 'message_chats'),
             wal_mode=log_cfg.get('wal_mode', True),
             insert_interval=log_cfg.get('insert_interval', 2),
             retention_days=log_cfg.get('retention_days', 5),
@@ -270,6 +271,9 @@ class Application(EventHandlerMixin):
             log_base=log_base,
             on_event=self._on_event,
             on_event_received=self._prepare_event,
+            recover_tracking=self._recover_bot_tracking,
+            finish_tracking=self._finish_bot_work,
+            plugin_manager=self._plugin_manager,
             connection_status=self._hook_manager.connection_status,
             push_web_log=self._push_web_log,
             media_dir=self._media_dir,
@@ -347,6 +351,7 @@ class Application(EventHandlerMixin):
 
     async def shutdown(self, *, retry_storage=False):
         log.info('正在关闭...')
+        self._wait_for_plugin_threads = retry_storage
 
         if self._plugin_manager:
             self._plugin_manager.stop_watcher()
@@ -358,19 +363,25 @@ class Application(EventHandlerMixin):
                 svc.stop()
 
         # 先关 HTTP 服务器尽早释放监听端口, 避免重启后新进程绑定失败
+        failures = []
         if self._http_server:
-            await self._http_server.stop(timeout=5)
-
-        # 按依赖顺序关闭; 用户追踪队列 (含群成员写入) 必须在日志服务关闭前排空
+            try:
+                await self._http_server.stop(timeout=5)
+            except Exception as exc:
+                failures.append(exc)
+        if isinstance(self._bot_registry, BotRegistry):
+            try:
+                await self._bot_registry.stop_receiving()
+            except Exception as exc:
+                # registry.shutdown 会逐个重试入口排空，并报告仍未关闭的机器人。
+                log.warning('部分事件入口未退出，将在关闭各机器人时重试: %s', exc)
         cleanup = (
-            (self._drain_track_queue, False),
             (self._dau_service and self._dau_service.stop, False),
             (self._statistics_service and self._statistics_service.stop, False),
-            (self._bot_registry.shutdown if self._bot_registry is not None else None, True),
+            (self._shutdown_bots, True),
             (self._module_manager and self._module_manager.shutdown, False),
             (self._shared_log and self._shared_log.shutdown, True),
         )
-        failures = []
         storage_tasks = []
         for close, persistent in cleanup:
             if close is None:
@@ -417,51 +428,33 @@ class Application(EventHandlerMixin):
             delay = min(delay * 2, 60)
             attempt = close()
 
+    async def _finish_bot_work(self, bot):
+        if self._plugin_manager:
+            await self._plugin_manager.wait_for_sync_handlers(bot.appid, timeout=None if self._wait_for_plugin_threads else 5)
+        await self._finish_bot_tracking(bot)
+
+    async def _shutdown_bots(self):
+        if self._bot_registry is not None:
+            await self._bot_registry.shutdown()
+        # 各机器人已排空事件和追踪。第一次关闭入口失败时，重试期间仍能接纳已收到的事件。
+        await self._drain_track_queue()
+
     async def _drain_track_queue(self):
-        """退出前把用户追踪队列处理完 (最多 2 秒), 避免丢掉未落库的成员事件。"""
+        """所有入口排空后停止公共追踪 worker。"""
         queue = self._track_queue
         if queue is None:
+            self._track_stopped = True
             return
-        workers = list(getattr(self, '_track_workers', ()))
-        drainer = getattr(self, '_track_drainer', None)
-        deadline = asyncio.get_running_loop().time() + 2
-        try:
-            while True:
-                remaining = deadline - asyncio.get_running_loop().time()
-                if remaining <= 0:
-                    raise TimeoutError
-                if drainer is not None and not drainer.done():
-                    await asyncio.wait_for(asyncio.shield(drainer), timeout=remaining)
-                remaining = deadline - asyncio.get_running_loop().time()
-                if remaining <= 0:
-                    raise TimeoutError
-                await asyncio.wait_for(queue.join(), timeout=remaining)
-                if not getattr(self, '_track_pending', None) and queue.empty():
-                    break
-        except TimeoutError:
-            log.warning(f'用户追踪队列未排空 (剩余 {queue.qsize()} 项), 退出时丢弃')
-        for worker in workers:
+        self._track_stopped = True
+        await queue.join()
+        for worker in self._track_workers:
             worker.cancel()
-        if drainer is not None:
-            drainer.cancel()
-        pending = [*workers]
-        if drainer is not None:
-            pending.append(drainer)
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
+        await asyncio.gather(*self._track_workers, return_exceptions=True)
 
     # ===== Webhook / Health (桥接到 manager 兼容) =====
 
     async def _handle_webhook(self, request):
-        """桥接: 委托给 WebhookHandler"""
-        from core.server.webhook import WebhookHandler
-
-        handler = WebhookHandler(
-            bot_registry=self._bot_registry,
-            on_event=self._on_event,
-            on_event_received=self._prepare_event,
-        )
-        return await handler.handle(request)
+        return await self._bot_registry.webhook.handle(request)
 
     async def _handle_health(self, request):
         from aiohttp import web

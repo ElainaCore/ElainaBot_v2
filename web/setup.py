@@ -97,8 +97,8 @@ async def _noindex_middleware(request: web.Request, handler):
 _ROBOTS_TXT = 'User-agent: *\nDisallow: /\n'
 
 
-def setup_web(app: web.Application, bot_manager, base_dir: str):
-    """将 Web 面板挂载到 aiohttp 应用"""
+def setup_web(app: web.Application, bot_manager, base_dir: str) -> str | None:
+    """将 Web 面板挂载到 aiohttp 应用，返回已挂载的静态资源目录。"""
     _disable_sendfile_on_windows()
     app.middlewares.append(_api_no_cache_middleware)
     app.middlewares.append(_noindex_middleware)
@@ -162,10 +162,11 @@ def setup_web(app: web.Application, bot_manager, base_dir: str):
 
     if os.path.isdir(dist_dir):
         app.router.add_get('/web/{path:.*}', _make_spa_handler(dist_dir))
-        log.info(f'Web 面板已挂载 (dist: {dist_dir})')
-    else:
-        app.router.add_get('/web/{path:.*}', _dev_placeholder)
-        log.warning(f'Web 面板未找到编译产物 (期望路径: {dist_dir})')
+        return dist_dir
+
+    app.router.add_get('/web/{path:.*}', _dev_placeholder)
+    log.warning(f'Web 面板未找到编译产物 (期望路径: {dist_dir})')
+    return None
 
 
 _MIME = {

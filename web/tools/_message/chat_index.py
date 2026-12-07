@@ -6,7 +6,7 @@ import sqlite3
 import threading
 import time
 from collections import Counter
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 log = logging.getLogger('ElainaBot.web.message')
@@ -14,10 +14,6 @@ _BATCH = 2000
 _TAIL = 2000
 _jobs: set[str] = set()
 _jobs_lock = threading.Lock()
-
-
-class ChatList(list):
-    indexing = False
 
 
 def _reader(path):
@@ -28,7 +24,7 @@ def _reader(path):
 
 def _open_index(path, source):
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path, timeout=2)
+    conn = sqlite3.connect(path, timeout=2, uri=True)
     try:
         # SQLite 切换日志模式时可能直接返回 BUSY，不会等待连接的 busy_timeout。
         # 两个进程首次创建同一索引时，短暂退避后重试；已有 WAL 索引无需再次切换。
@@ -50,7 +46,7 @@ def _open_index(path, source):
                 last_time TEXT NOT NULL, msg_count INTEGER NOT NULL,
                 PRIMARY KEY (kind, chat_id)
             ) WITHOUT ROWID;
-            CREATE INDEX IF NOT EXISTS idx_chats_recent ON chats(kind, last_id DESC);
+            CREATE INDEX IF NOT EXISTS idx_chats_page ON chats(kind, last_time DESC, last_id DESC);
         ''')
         stat = source.stat()
         identity = f'{source.resolve()}:{stat.st_dev}:{stat.st_ino}'
@@ -143,34 +139,72 @@ def _schedule(source, index):
     threading.Thread(target=run, name='message-chat-index', daemon=True).start()
 
 
-def read_chats(source, cache_root, kind):
-    """首次立即返回最近会话；历史补算在后台完成，之后只处理新增主键。"""
+@contextmanager
+def chat_snapshot(source, cache_root, kind, search='', lookup_nicknames=None, group_path=None, remarks=()):
+    """索引快照与尚未补算的最后一批合并。计数、搜索、排序均在 SQLite 中执行。"""
     source = Path(source)
     if not source.is_file():
-        return [], False
+        yield None
+        return
     key = hashlib.sha256(str(source.resolve()).encode()).hexdigest()[:24]
     index = Path(cache_root) / (key + '.db')
     with closing(_open_index(index, source)) as conn, closing(_reader(source)) as reader:
-        # 固定读快照，不能把后台刚提交的计数与旧游标混在一起。
+        conn.create_function('text_lower', 1, lambda value: (value or '').lower(), deterministic=True)
+        group_profiles = False
+        if search and kind == 'group':
+            conn.execute('CREATE TEMP TABLE labels(chat_id TEXT PRIMARY KEY, name TEXT) WITHOUT ROWID')
+            conn.executemany('INSERT INTO labels VALUES (?,?)', ((gid, name) for gid, name in remarks if name))
+            if group_path and Path(group_path).is_file():
+                conn.execute('ATTACH DATABASE ? AS profile', (Path(group_path).resolve().as_uri() + '?mode=ro',))
+                group_profiles = bool(conn.execute("SELECT 1 FROM profile.sqlite_master WHERE name='groups_users'").fetchone())
+            conn.commit()
         conn.execute('BEGIN')
         cursor = conn.execute('SELECT cursor FROM progress WHERE id=1').fetchone()[0]
-        summaries = conn.execute('SELECT kind, chat_id, last_id, last_time, msg_count FROM chats WHERE kind=?', (kind,)).fetchall()
-        conn.rollback()
+        reader.execute('BEGIN')
         end = reader.execute('SELECT COALESCE(MAX(id), 0) FROM log').fetchone()[0]
-        if cursor > end:
-            summaries, cursor = [], 0
+        reset = cursor > end
+        if reset:
+            cursor = 0
         tail = reader.execute(
             'SELECT id, timestamp, group_id, user_id FROM log WHERE id>? ORDER BY id DESC LIMIT ?', (cursor, _TAIL)
         ).fetchall() if cursor < end else []
-        merged = {r[1]: {'chat_id': r[1], 'last_id': r[2], 'last_time': r[3], 'msg_count': r[4]} for r in summaries}
-        for row_kind, cid, last_id, timestamp, count in _summarize(tail):
-            if row_kind != kind:
-                continue
-            item = merged.setdefault(cid, {'chat_id': cid, 'last_id': 0, 'last_time': '', 'msg_count': 0})
-            item['msg_count'] += count
-            if last_id > item['last_id']:
-                item.update(last_id=last_id, last_time=timestamp)
         pending = bool(tail and reader.execute('SELECT 1 FROM log WHERE id>? AND id<? LIMIT 1', (cursor, tail[-1][0])).fetchone())
-    if cursor != end:
-        _schedule(source, index)
-    return list(merged.values()), pending
+        reader.rollback()
+        if cursor != end or reset:
+            _schedule(source, index)
+        if reset:
+            source_sql = 'SELECT chat_id,last_time,last_id,msg_count FROM chats WHERE 0 AND kind=?'
+        else:
+            source_sql = 'SELECT chat_id,last_time,last_id,msg_count FROM chats WHERE kind=?'
+        params = (kind,)
+        if tail:
+            conn.execute('CREATE TEMP TABLE tail(chat_id TEXT PRIMARY KEY,last_id INTEGER,last_time TEXT,msg_count INTEGER) WITHOUT ROWID')
+            conn.executemany('INSERT INTO tail VALUES (?,?,?,?)', (row[1:] for row in _summarize(tail) if row[0] == kind))
+            source_sql += ' AND NOT EXISTS (SELECT 1 FROM tail WHERE tail.chat_id=chats.chat_id)'
+            source_sql += (' UNION ALL SELECT t.chat_id,t.last_time,t.last_id,t.msg_count+COALESCE(c.msg_count,0)'
+                           ' FROM tail t LEFT JOIN chats c ON c.kind=? AND c.chat_id=t.chat_id AND ?')
+            params += (kind, not reset)
+        from_sql = f' FROM ({source_sql}) AS c'
+        if search:
+            if kind == 'user' and lookup_nicknames:
+                # 仅查询当前快照中的会话；昵称与展示共用跨账号查找顺序和缓存。
+                conn.execute('CREATE TEMP TABLE matched_names(chat_id TEXT PRIMARY KEY) WITHOUT ROWID')
+                candidates = conn.execute('SELECT c.chat_id' + from_sql, params)
+                while batch := candidates.fetchmany(500):
+                    names = lookup_nicknames([row[0] for row in batch])
+                    conn.executemany('INSERT INTO matched_names VALUES (?)',
+                                     ((cid,) for cid, name in names.items() if search in name.lower()))
+                from_sql += ' WHERE instr(text_lower(c.chat_id),?) OR c.chat_id IN (SELECT chat_id FROM matched_names)'
+                params += (search,)
+            elif kind == 'group':
+                from_sql += ' LEFT JOIN labels AS label ON label.chat_id=c.chat_id'
+                display = "COALESCE(label.name,c.chat_id)"
+                if group_profiles:
+                    from_sql += ' LEFT JOIN profile.groups_users AS g ON g.group_id=c.chat_id'
+                    display = "COALESCE(label.name,NULLIF(g.group_name,''),c.chat_id)"
+                from_sql += f' WHERE instr(text_lower(c.chat_id),?) OR instr(text_lower({display}),?)'
+                params += (search, search)
+            else:
+                from_sql += " WHERE instr(text_lower(c.chat_id),?) OR instr('用户'||text_lower(substr(c.chat_id,-6)),?)"
+                params += (search, search)
+        yield conn, from_sql, params, pending

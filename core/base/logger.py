@@ -13,6 +13,7 @@ import traceback
 from datetime import datetime
 
 from core.base import console as _console
+from core.base.metrics import counter
 
 # ==================== 常量 ====================
 
@@ -144,6 +145,25 @@ _initialized = False
 _queue_listener = None
 
 
+class _ConsoleQueueHandler(logging.handlers.QueueHandler):
+    def enqueue(self, record):
+        try:
+            self.queue.put_nowait(record)
+        except queue.Full:
+            counter('console_log_dropped')
+
+
+class _ConsoleListener(logging.handlers.QueueListener):
+    def enqueue_sentinel(self):
+        # 退出时等待消费者腾出位置，已接收的日志先于结束标记输出。
+        while self._thread is not None and self._thread.is_alive():
+            try:
+                self.queue.put(self._sentinel, timeout=0.1)
+                return
+            except queue.Full:
+                continue
+
+
 def setup(framework_name=None, level=logging.INFO, log_file=None):
     """初始化日志系统 (框架启动时调用一次)"""
     global _FRAMEWORK_NAME, _initialized
@@ -177,9 +197,9 @@ def setup(framework_name=None, level=logging.INFO, log_file=None):
     # 写日志经队列交给后台线程: stdout/文件写入是同步磁盘 IO,
     # 磁盘慢时直接在事件循环上 emit 会卡住循环
     global _queue_listener
-    log_queue = queue.SimpleQueue()
-    root_logger.addHandler(logging.handlers.QueueHandler(log_queue))
-    _queue_listener = logging.handlers.QueueListener(log_queue, *handlers, respect_handler_level=True)
+    log_queue = queue.Queue(maxsize=2048)
+    root_logger.addHandler(_ConsoleQueueHandler(log_queue))
+    _queue_listener = _ConsoleListener(log_queue, *handlers, respect_handler_level=True)
     _queue_listener.start()
     atexit.register(_queue_listener.stop)
 

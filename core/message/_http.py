@@ -2,10 +2,11 @@
 
 import asyncio
 import random
+import re
 
 from core.base.logger import FRAMEWORK, get_logger
 from core.message.response import loads_raw_response
-from core.network.http_compat import HAS_HTTPX
+from core.network.http_compat import HAS_HTTPX, failed_before_connect
 
 log = get_logger(FRAMEWORK, '消息发送')
 
@@ -33,6 +34,7 @@ _TOKEN_EXPIRED_CODE = 11244
 _MAX_MEDIA_DOWNLOAD = 100 * 1024 * 1024  # 100MB 下载上限, 防止 OOM
 _NET_MAX_RETRIES = 2
 _NET_RETRY_DELAY = 0.5  # 秒, 按次数线性递增
+_MESSAGE_ENDPOINT = re.compile(r'/v2/(?:groups|users)/[^/?#]+/messages')
 _RATE_LIMIT_CODES = frozenset({'40023001', '40034100'})
 _VIOLATION_CODE = 40034006  # 消息内容违规
 
@@ -55,11 +57,24 @@ def _is_violation(data):
 
 
 def _is_retryable(e):
-    """超时/连接类异常可安全重试 (payload 含 msg_seq, 平台会去重)"""
+    """识别暂时性的超时/连接异常。"""
     lowered = f'{type(e).__name__} {e}'.lower()
     if 'pooltimeout' in lowered:
         return False
     return 'timeout' in lowered or 'connect' in lowered or 'connection' in lowered
+
+
+def _can_repeat(method, endpoint, payload):
+    if method in {'GET', 'HEAD', 'PUT', 'DELETE', 'OPTIONS'}:
+        return True
+    # 群聊/单聊被动回复通过原消息 ID 和固定的消息序号去重。
+    return (
+        method == 'POST'
+        and _MESSAGE_ENDPOINT.fullmatch(endpoint) is not None
+        and isinstance(payload, dict)
+        and bool(payload.get('msg_id'))
+        and type(payload.get('msg_seq')) is int
+    )
 
 
 def _describe_exception(e, method, endpoint):
@@ -135,7 +150,9 @@ class _HttpMixin:
                     return True, result
                 return True, {}
             except Exception as e:
-                if net_retries < _NET_MAX_RETRIES and _is_retryable(e):
+                if net_retries < _NET_MAX_RETRIES and (
+                    failed_before_connect(e) or (_is_retryable(e) and _can_repeat(method, endpoint, kwargs.get('json')))
+                ):
                     net_retries += 1
                     log.warning(
                         f'[{self._appid}] 网络异常自动重试 {net_retries}/{_NET_MAX_RETRIES}: '

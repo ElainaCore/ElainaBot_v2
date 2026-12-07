@@ -43,14 +43,23 @@ def _decode(value, scope):
         raise ValueError('无效的历史消息游标') from exc
 
 
-def _read(inst, kind, day, sql, params):
+def _read(inst, kind, day, sql, params, *, include_raw=True):
     path = Path(inst.log_service._resolve_db_path(kind, day))
     if not path.is_file():
         return []
     with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=2)) as conn:
         conn.row_factory = sqlite3.Row
         conn.execute('PRAGMA query_only=ON')
-        return [dict(row) for row in conn.execute(sql, params)]
+        rows = []
+        for entry in conn.execute(sql, params):
+            row = dict(entry)
+            if not include_raw:
+                raw = row.pop('raw_message', '')
+                row['recalled'] = raw == '[recalled]'
+                row['raw_available'] = bool(raw) and not row['recalled']
+                row['reference'] = compact_reference(raw) if row['raw_available'] else None
+            rows.append(row)
+        return rows
 
 
 def _chat_where(chat_type, chat_id):
@@ -59,7 +68,7 @@ def _chat_where(chat_type, chat_id):
     return "user_id=? AND group_id IN ('', 'c2c')", (chat_id,)
 
 
-def query_page(chat_type, chat_id, appid='', *, cursor='', before_date='', limit=60, max_days=30):
+def query_page(chat_type, chat_id, appid='', *, cursor='', before_date='', limit=60, max_days=30, include_raw=True):
     scope = _scope(chat_type, chat_id, appid)
     boundary = _decode(cursor, scope) if cursor else None
     today = date.today()
@@ -86,7 +95,7 @@ def query_page(chat_type, chat_id, appid='', *, cursor='', before_date='', limit
                     else:
                         where += ' AND timestamp ' + ('<=' if bot_id < last_appid else '<') + ' ?'
                         params += (timestamp,)
-                columns = _COLS if kind == 'message' else 'id,timestamp,user_id,group_id,type'
+                columns = 'id,timestamp' if kind == 'message' else 'id,timestamp,user_id,group_id,type'
                 sql = f'SELECT {columns} FROM log WHERE {where} ORDER BY timestamp DESC,id DESC LIMIT ?'
                 for row in _read(inst, kind, day_str, sql, params + (limit + 1,)):
                     row.update(appid=bot_id, bot_name=getattr(inst, 'name', bot_id), bot_qq=getattr(inst, 'robot_qq', '') or '', _date=day_str, _kind=kind)
@@ -99,7 +108,21 @@ def query_page(chat_type, chat_id, appid='', *, cursor='', before_date='', limit
     rows = results[:limit]
     next_cursor = _encode(rows[-1], scope) if rows and has_more else ''
     oldest = rows[-1]['_date'] if rows else (day + timedelta(days=1)).isoformat()
-    return list(reversed(rows)), next_cursor, oldest, has_more
+    # 归并完主键后才取正文；紧凑视图逐行提取引用，避免整页原文同时驻留。
+    by_source = {}
+    for row in rows:
+        if row['_kind'] == 'message':
+            by_source.setdefault((row['appid'], row['_date']), {})[row['id']] = row
+    bots = dict(instances)
+    for (bot_id, day_str), selected in by_source.items():
+        where, params = _chat_where(chat_type, chat_id)
+        placeholders = ','.join('?' for _ in selected)
+        sql = f'SELECT {_COLS} FROM log WHERE {where} AND id IN ({placeholders})'
+        for detail in _read(bots[bot_id], 'message', day_str, sql, (*params, *selected), include_raw=include_raw):
+            selected[detail['id']].update(detail)
+    # 日期库可能恰在两次查询之间被保留策略回收。
+    page = [row for row in reversed(rows) if row['_kind'] != 'message' or 'content' in row]
+    return page, next_cursor, oldest, has_more
 
 
 def query_raw(chat_type, chat_id, appid, day, ident):

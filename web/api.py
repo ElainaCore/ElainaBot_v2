@@ -331,7 +331,11 @@ async def handle_toggle_bot(request: web.Request):
     if not appid or enabled is None:
         return error('缺少 appid 或 enabled 参数', status=400)
 
-    if not cfg.set_bot_setting(appid, 'enabled', bool(enabled)):
+    try:
+        found = cfg.set_bot_setting(appid, 'enabled', bool(enabled))
+    except OSError:
+        return error('机器人配置写入失败，请检查配置目录的可写权限和磁盘空间', status=500)
+    if not found:
         return error('未找到该机器人', status=404)
 
     # 同步等待机器人启停完成, 保证前端 fetchBots 能拿到最新状态
@@ -355,11 +359,11 @@ _LOG_SQL = 'SELECT * FROM log ORDER BY id DESC LIMIT 50'
 
 
 def _query_bot_logs(log_type, appid_filter, post_fn=None):
-    """从各机器人 SQLite 查询日志, 返回按 id 排序的最近 50 条 (同步, 由 executor 调用)"""
+    """合并各机器人的最近日志，按时间从早到晚返回最近 50 条。"""
     results = []
     for appid, inst in iter_bots(_bot_manager, appid_filter):
         try:
-            rows = inst.log_service.query(log_type, _LOG_SQL)
+            rows = inst.log_service.query(log_type, 'SELECT * FROM log ORDER BY timestamp DESC, id DESC LIMIT 50')
             for r in rows:
                 r['appid'] = appid
                 r['bot_name'] = getattr(inst, 'name', appid)
@@ -368,8 +372,7 @@ def _query_bot_logs(log_type, appid_filter, post_fn=None):
             results.extend(rows)
         except Exception as e:
             log.debug(f'查询机器人 {appid} 日志失败: {e}')
-    # id 是 AUTOINCREMENT, 按 (appid, id) 视为时间顺序, 取最新 50 条
-    results.sort(key=lambda r: r.get('id', 0))
+    results.sort(key=lambda r: (r['timestamp'], str(r['appid']), r['id']))
     return results[-50:]
 
 

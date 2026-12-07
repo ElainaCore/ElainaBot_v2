@@ -112,7 +112,7 @@ def staged_zip(zf: zipfile.ZipFile, parent_dir: str) -> Iterator[str]:
 
 
 @contextmanager
-def installed_path(source: str, target_dir: str) -> Iterator[None]:
+def installed_path(source: str, target_dir: str, *, retired: list[str] | None = None) -> Iterator[None]:
     """暂存目录切换成功后保留旧安装，直到调用方完成启用。"""
     backup_dir = backup_target = None
     if os.path.lexists(target_dir):
@@ -141,7 +141,10 @@ def installed_path(source: str, target_dir: str) -> Iterator[None]:
         remove_path(backup_dir, ignore_errors=True)
         raise
 
-    remove_path(backup_dir, ignore_errors=True)
+    if backup_dir and retired is not None:
+        retired.append(backup_dir)
+    else:
+        remove_path(backup_dir, ignore_errors=True)
 
 
 def replace_staged_dir(source: str, target_dir: str) -> None:

@@ -246,6 +246,7 @@ class Event:
         '_sender',
         '_reply_log_cb',
         '_reply_plugin_name',
+        '_record_command',
         'callback_code',
         'error',
         '_ack_future',
@@ -315,6 +316,7 @@ class Event:
         self._sender = None
         self._reply_log_cb = None
         self._reply_plugin_name = ''
+        self._record_command = None
         # 交互回调 (op12) 状态码: 插件可通过 set_callback_code() 自定义
         self.callback_code = None
         # 最近一次媒体上传失败的响应 (供插件排查错误)
@@ -475,24 +477,42 @@ class Event:
         loop = asyncio.get_running_loop()
         if self._ack_future is None:
             self._ack_future = loop.create_future()
-        self._reschedule_ack_timer()
+        self._reschedule_ack_timer(self._ack_timeout)
 
-    def _reschedule_ack_timer(self):
-        loop = asyncio.get_running_loop()
+    def _on_ack_loop(self, callback, value):
+        future = self._ack_future
+        if future is None or future.done():
+            return
+        loop = future.get_loop()
+        try:
+            current = asyncio.get_running_loop()
+        except RuntimeError:  # 同步处理器位于工作线程
+            current = None
+        if current is loop:
+            callback(value)
+        else:
+            loop.call_soon_threadsafe(callback, value)
+
+    def _reschedule_ack_timer(self, seconds):
+        if self._ack_future.done():
+            return
+        self._ack_timeout = seconds
         if self._ack_timer is not None:
             self._ack_timer.cancel()
-        self._ack_timer = loop.call_later(self._ack_timeout, self._fire_default_ack)
+        self._ack_timer = self._ack_future.get_loop().call_later(seconds, self._fire_default_ack)
 
     def set_ack_timeout(self, seconds):
         """插件自定义等待时长 (秒), 用于需要持续处理后再返回 code 的插件。"""
-        self._ack_timeout = float(seconds)
-        if self._ack_timer is not None and self._ack_future is not None and not self._ack_future.done():
-            self._reschedule_ack_timer()
+        seconds = float(seconds)
+        if self._ack_future is None:
+            self._ack_timeout = seconds
+        else:
+            self._on_ack_loop(self._reschedule_ack_timer, seconds)
 
     def set_callback_code(self, code):
         """插件设置交互回调状态码 (随 op12 ACK 立即返回, 插件可继续运行)。"""
         self.callback_code = int(code)
-        self._resolve_ack(self.callback_code)
+        self._on_ack_loop(self._resolve_ack, self.callback_code)
 
     def _resolve_ack(self, code):
         if self._ack_timer is not None:
@@ -510,7 +530,11 @@ class Event:
     def finish_dispatch(self):
         """插件分发结束: 若插件未自定义 code, 立即用默认 code 返回 (不等满超时)。"""
         if self._ack_future is not None and not self._ack_future.done():
-            self._resolve_ack(_DEFAULT_CALLBACK_CODE)
+            if self.callback_code is None:
+                self._resolve_ack(_DEFAULT_CALLBACK_CODE)
+            else:
+                # 同步插件的线程可能已经退出，但它提交的状态码仍在事件循环队列里。
+                self._ack_future.get_loop().call_soon(self._resolve_ack, _DEFAULT_CALLBACK_CODE)
 
     async def wait_ack_code(self):
         """等待交互 code: 插件设置 / 分发结束 / 超时 三者任一触发后返回。"""

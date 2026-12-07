@@ -31,6 +31,7 @@ Thumbs.db
 
 # --- Project: Runtime Data ---
 /data
+/.elaina-version.json
 /web/data
 /web/open
 /web/new_open

@@ -3,19 +3,21 @@
 import asyncio
 import hashlib
 import os
+import tempfile
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import Any
 
 from core.base.logger import FRAMEWORK, get_logger
-from core.base.tasks import spawn
+from core.base.tasks import finish_in_thread, spawn
 from core.message._http import (
     _MAX_MEDIA_DOWNLOAD,
     MessageType,
     _msg_seq,
 )
-from core.message.media import _resolve_upload_ep, upload_media_bytes, upload_media_via_url
+from core.message.media import CHUNK_THRESHOLD, _resolve_upload_ep, upload_local_file, upload_media_bytes, upload_media_via_url
 from core.message.response import extract_message_id
-from core.message.silk import convert_to_silk
+from core.message.silk import convert_to_silk, local_silk_file, voice_input
 from core.message.voice import split_voice
 from core.network.http_compat import ResponseTooLargeError
 
@@ -65,27 +67,6 @@ class _MediaSendMixin:
             for key in ('code', 'err_code')
         )
 
-    async def _send_voice_parts(
-        self, event, parts, content, *, file_name, auto_delete_time,
-        target_user_id, target_group_id, msg_id, max_try,
-    ):
-        if not parts or len(parts) <= 1:
-            return None
-        result = None
-        for index, part in enumerate(parts):
-            sent = await self._send_media(
-                event, part, 3, content if index == 0 else '',
-                file_name=file_name,
-                auto_delete_time=auto_delete_time,
-                target_user_id=target_user_id,
-                target_group_id=target_group_id,
-                msg_id=msg_id,
-                max_try=max_try,
-            )
-            if sent is not None:
-                result = sent
-        return result
-
     async def _send_media(
         self,
         event,
@@ -111,11 +92,11 @@ class _MediaSendMixin:
         original_url = data if is_url else None
         type_name = self._MEDIA_TYPE_NAMES.get(file_type, '媒体')
         file_info = None
+        send_options = dict(auto_delete_time=auto_delete_time, target_user_id=target_user_id, target_group_id=target_group_id, msg_id=msg_id)
 
         # URL 默认交给 QQ 处理；只有语音明确返回“时长超限”时才下载并分段。
-        downloaded_voice = None
+        response = None
         if is_url and file_type == 3:
-            response = None
             for _ in range(max_try):
                 file_info, response = await upload_media_via_url(
                     self,
@@ -131,24 +112,6 @@ class _MediaSendMixin:
                     break
                 if self._is_voice_too_long(response):
                     break
-            if not file_info and self._is_voice_too_long(response):
-                downloaded_voice = await self.download_media(data, silent=True)
-                parts = split_voice(downloaded_voice) if isinstance(downloaded_voice, bytes) else None
-                result = await self._send_voice_parts(
-                    event, parts, content,
-                    file_name=file_name,
-                    auto_delete_time=auto_delete_time,
-                    target_user_id=target_user_id,
-                    target_group_id=target_group_id,
-                    msg_id=msg_id,
-                    max_try=max_try,
-                )
-                if result is not None:
-                    return result
-                data = downloaded_voice
-            elif not file_info:
-                # 其它 URL 上传失败保留原有下载兜底，但不触发长语音分段。
-                data = await self.download_media(data, silent=True)
         elif is_url:
             for _ in range(max_try):
                 file_info = await upload_media_via_url(
@@ -163,17 +126,92 @@ class _MediaSendMixin:
                 if file_info:
                     break
             if not file_info:
-                data = await self.download_media(data, silent=file_type == 3)
+                data = await self.download_media(data, silent=False)
 
-        # 仅在 URL 直传未成功、已经拿到音频字节时转换为 Tencent SILK；
-        # 转换失败不上传原始 MP3，避免生成无声语音条。
-        if file_type == 3 and not file_info and isinstance(data, bytes):
-            converted = await convert_to_silk(data)
-            if not isinstance(converted, bytes):
-                self._report_voice_failure('语音转换失败', event=event, url=original_url)
-                return None
-            data = converted
+        if file_type == 3 and not file_info:
+            uploads = await self._prepare_voice_input(
+                event, data, upload_ep, file_name, original_url, self._is_voice_too_long(response),
+            )
+            result = None
+            for index, (info, label) in uploads:
+                sent = await self._send_media_payload(event, info, content if index == 0 else '', media_label=label, **send_options)
+                if sent is not None:
+                    result = sent
+            return result
+        upload = await self._prepare_media(event, data, file_type, upload_ep, file_name, file_info, original_url, type_name)
+        if upload:
+            info, label = upload
+            return await self._send_media_payload(event, info, content, media_label=label, **send_options)
+        return None
 
+    async def _prepare_voice_input(self, event, data, upload_ep, file_name, url, split):
+        buffered = isinstance(data, bytes)
+        if url:
+            size = _MAX_MEDIA_DOWNLOAD
+        elif buffered:
+            size = len(data)
+        elif isinstance(data, str):
+            try:
+                size = await asyncio.to_thread(os.path.getsize, data)
+            except (ValueError, OSError):
+                self._report_voice_failure('无法读取本地语音文件', event=event)
+                return []
+        else:
+            self._report_voice_failure('语音数据无效', event=event)
+            return []
+        async with voice_input(size, buffered=buffered) as admitted:
+            if not admitted:
+                self._report_voice_failure('等待转换的语音数据已达上限', event=event)
+                return []
+            if url:
+                data = await self.download_media(url, silent=True)
+                if not isinstance(data, bytes):
+                    self._report_voice_failure('URL直传与本地下载均失败', event=event, url=url)
+                    return []
+                if split:
+                    parts = await finish_in_thread(split_voice, data)
+                    if parts and len(parts) > 1:
+                        uploads = []
+                        for index, part in enumerate(parts):
+                            upload = await self._prepare_voice_bytes(event, part, upload_ep, file_name, None)
+                            if upload:
+                                uploads.append((index, upload))
+                        if uploads:
+                            return uploads
+            elif not buffered:
+                try:
+                    with tempfile.TemporaryDirectory(prefix='elaina-silk-') as directory:
+                        path = await finish_in_thread(local_silk_file, data, Path(directory) / 'output.silk')
+                        size = await asyncio.to_thread(os.path.getsize, path)
+                        if size > CHUNK_THRESHOLD:
+                            info, label = await upload_local_file(self, path, size, upload_ep, file_type=3, file_name=file_name or 'voice.silk', event=event)
+                            if not info:
+                                self._report_voice_failure('本地上传失败', event=event)
+                                return []
+                            return [(0, (info, label))]
+                        data = await finish_in_thread(self._read_voice_file, path, size)
+                except (ValueError, OSError, RuntimeError) as error:
+                    self._report_voice_failure(str(error), event=event)
+                    return []
+            upload = await self._prepare_voice_bytes(event, data, upload_ep, file_name, url)
+            return [(0, upload)] if upload else []
+
+    async def _prepare_voice_bytes(self, event, data, upload_ep, file_name, url):
+        converted = await convert_to_silk(data)
+        if not isinstance(converted, bytes):
+            self._report_voice_failure('语音转换失败', event=event, url=url)
+            return None
+        return await self._prepare_media(event, converted, 3, upload_ep, file_name, None, url, '语音')
+
+    @staticmethod
+    def _read_voice_file(path, size):
+        with open(path, 'rb') as source:
+            data = source.read(size + 1)
+        if len(data) != size:
+            raise OSError('语音文件在读取期间发生变化')
+        return data
+
+    async def _prepare_media(self, event, data, file_type, upload_ep, file_name, file_info, original_url, type_name):
         if not file_info and not isinstance(data, bytes):
             if original_url or file_type == 3:
                 reason = 'URL直传与本地下载均失败' if original_url else '语音数据无效'
@@ -198,16 +236,7 @@ class _MediaSendMixin:
                 else:
                     log.warning(f'[{self._appid}] {type_name}发送失败: URL直传与本地上传均失败 (url={original_url}, resp={event.error if event else None})')
             return None
-        return await self._send_media_payload(
-            event,
-            file_info,
-            content,
-            auto_delete_time,
-            target_user_id=target_user_id,
-            target_group_id=target_group_id,
-            msg_id=msg_id,
-            media_label=media_label,
-        )
+        return file_info, media_label
 
     async def _save_media(self, data, file_type):
         """保存到 data/media/, MD5 去重"""

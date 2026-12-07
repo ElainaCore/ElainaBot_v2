@@ -4,13 +4,13 @@
 import asyncio
 import json
 import time
-from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
+from functools import partial
 from itertools import islice
 
 from core.base.config import cfg
-from core.base.logger import FRAMEWORK, get_logger, report_error
+from core.base.logger import FRAMEWORK, get_logger, now_str, report_error
 from core.base.tasks import spawn
 from core.message.event import (
     C2C_MESSAGE_CREATE,
@@ -28,6 +28,7 @@ from core.message.event import (
     MESSAGE_TYPES,
     SILENT_TYPES,
     SUBSCRIBE_MESSAGE_STATUS,
+    Event,
 )
 from core.message.parsers import IdentityHelper
 from core.message.parsers.base import MessageUtils
@@ -39,7 +40,7 @@ _DEDUP_TTL = 300
 _FULL_ACCESS_CACHE_TTL = 1800
 _FULL_ACCESS_CACHE_MAX = 10000
 _TRACK_WORKERS = 8  # 用户追踪后台 worker 数
-_TRACK_QUEUE_MAX = 5000  # 用户追踪队列上限, 满则转入合并缓冲 (不丢弃)
+_TRACK_QUEUE_MAX = 5000  # 排队和处理中的不同追踪键共用容量
 _TRACK_DEDUP_TTL = 60  # 同键群消息追踪去重窗口(秒): 追踪任务对同键幂等, 短时重复直接跳过
 _CACHE_PRUNE_INTERVAL = 1.0
 _CACHE_PRUNE_BATCH = 2048
@@ -81,23 +82,29 @@ class _TrackItem:
     member_role: str
     is_bot: bool
     is_direct: bool
-    reply_event: object | None
-    queued: bool = False
+    reply_event: dict | None
     version: int = 0
+    active_date: str = field(default_factory=_today_str)
 
     def merge(self, newer):
         """合并积压更新，保留最新状态以及仍需执行的副作用。"""
         self.bot = newer.bot
         self.username = newer.username or self.username
-        self.member_role = newer.member_role or self.member_role
+        if newer.active_date >= self.active_date:
+            self.member_role = newer.member_role or self.member_role
         self.is_bot = self.is_bot or newer.is_bot
         self.is_direct = self.is_direct or newer.is_direct
         self.reply_event = newer.reply_event or self.reply_event
+        self.active_date = max(self.active_date, newer.active_date)
         self.version += 1
 
     @property
     def key(self):
         return self.appid, self.uid, self.gid
+
+
+_WELCOME_FIELDS = ('appid', 'event_type', 'message_id', 'event_id', 'user_id', 'raw_user_id',
+                   'group_id', 'channel_id', 'guild_id', 'is_group', 'is_direct', 'is_channel')
 
 
 class _EventDedup:
@@ -143,12 +150,16 @@ class EventHandlerMixin:
         # 用户追踪后台队列 (有界, 背压): 替代每条消息 create_task 无界堆积
         self._track_queue = None
         self._track_workers = []
-        self._track_pending = deque()
+        self._track_waiting = 0
+        self._track_stopped = False
+        self._track_idle = {}
+        self._track_disk_counts = {}
+        self._track_disk_writes = {}
+        self._track_disk_workers = {}
+        self._track_disk_dirty = set()
         self._track_recent = {}  # {去重键: 过期时间} 同键短时跳过
         self._track_recent_purge = 0.0
         self._track_jobs = {}  # {(appid, uid, gid): 轻量合并任务}
-        self._track_drainer = None
-        self._track_overflow_count = 0
 
     # ==================== 用户追踪后台队列 ====================
 
@@ -160,24 +171,36 @@ class EventHandlerMixin:
         self._track_workers = [asyncio.create_task(self._track_worker()) for _ in range(_TRACK_WORKERS)]
 
     def _enqueue_track(self, bot, event, appid):
-        """投递用户追踪任务: 群消息同键短时去重削峰; 队列满时转入合并缓冲, 不丢弃"""
+        """快速准入；只有落盘才返回须由当前事件等待的协程。"""
+        if self._track_stopped:
+            return
         self._ensure_track_workers()
         uid = str(event.user_id or '')
         gid = event.group_id or ''
+        active_date = _today_str()
+        timestamp = getattr(event, 'timestamp', None)
+        if isinstance(timestamp, str) and timestamp:
+            try:
+                stamp = datetime.fromisoformat(timestamp)
+                active_date = stamp.astimezone().date().isoformat() if stamp.tzinfo else stamp.date().isoformat()
+            except (ValueError, OverflowError, OSError):
+                pass
+        recent_key = None
         if event.is_group and gid:
             # 追踪对同(用户/群/角色/当天)幂等, 同键短时重复无新信息, 跳过以削减洪峰任务量
-            key = (appid, event.user_id, gid, event.member_role or '',
-                   bool(getattr(event, 'username', '')), bool(getattr(event, 'is_bot', False)))
+            recent_key = (appid, event.user_id, gid, active_date, event.member_role or '',
+                          bool(getattr(event, 'username', '')), bool(getattr(event, 'is_bot', False)))
             now = time.time()
             if now > self._track_recent_purge:
                 self._track_recent_purge = now + _CACHE_PRUNE_INTERVAL
                 _prune_expired_entries(
                     self._track_recent, now, _CACHE_PRUNE_BATCH, lambda value: value
                 )
-            if self._track_recent.get(key, 0) > now:
+            if self._track_recent.get(recent_key, 0) > now:
                 return
-            self._track_recent[key] = now + _TRACK_DEDUP_TTL
 
+        needs_welcome = (event.event_type != GROUP_MESSAGE_CREATE and self._known_users.get((appid, uid), 0) <= time.time()
+                         and cfg.get_bot_setting(appid, 'welcome.new_user_welcome', False))
         item = _TrackItem(
             bot=bot,
             appid=str(appid),
@@ -187,49 +210,51 @@ class EventHandlerMixin:
             member_role=event.member_role or '',
             is_bot=bool(getattr(event, 'is_bot', False)),
             is_direct=bool(event.is_direct),
-            # 全量群消息不会触发新用户欢迎，不必为回复保留完整事件树。
-            reply_event=None if event.event_type == GROUP_MESSAGE_CREATE else event,
+            reply_event={field: getattr(event, field, None) for field in _WELCOME_FIELDS} if needs_welcome else None,
+            active_date=active_date,
         )
-        job = self._track_jobs.get(item.key)
+        key = item.key
+        job = self._track_jobs.get(key)
         if job is not None:
             job.merge(item)
-            return
-        self._track_jobs[item.key] = item
-        try:
+        elif (len(self._track_jobs) < _TRACK_QUEUE_MAX and not self._track_disk_counts.get(item.appid)
+              and item.appid not in self._track_disk_writes):
+            self._track_jobs[key] = item
+            count, idle = self._track_idle.get(item.appid) or (0, asyncio.Event())
+            self._track_idle[item.appid] = count + 1, idle
             self._track_queue.put_nowait(item)
-            item.queued = True
-        except asyncio.QueueFull:
-            self._track_overflow_count += 1
-            if self._track_overflow_count % 1000 == 1:
-                waiting = len(self._track_pending)
-                log.warning(
-                    f'[用户追踪] 队列已满({_TRACK_QUEUE_MAX}), 转入合并缓冲 '
-                    f'(累计 {self._track_overflow_count} 键, 待回灌 {waiting} 键, 不丢弃)'
-                )
-            self._track_pending.append(item)
-            self._ensure_track_drainer()
+        else:
+            return self._admit_track_on_disk(item, recent_key)
+        if recent_key is not None:
+            self._track_recent[recent_key] = time.time() + _TRACK_DEDUP_TTL
 
-    def _ensure_track_drainer(self):
-        if self._track_drainer is None or self._track_drainer.done():
-            self._track_drainer = asyncio.create_task(self._drain_track_pending())
-
-    async def _drain_track_pending(self):
-        """队列有空位时把合并缓冲回灌 (阻塞式 put, 保证最终全部处理)"""
-        while self._track_pending:
-            job = self._track_pending[0]
-            job.queued = True
-            try:
-                await self._track_queue.put(job)
-            except BaseException:
-                job.queued = False
-                raise
-            self._track_pending.popleft()
+    async def _admit_track_on_disk(self, item, recent_key):
+        self._track_waiting += 1
+        self._track_disk_writes[item.appid] = self._track_disk_writes.get(item.appid, 0) + 1
+        delay = 1
+        try:
+            while True:
+                try:
+                    await self._persist_track(item)
+                    break
+                except Exception as exc:
+                    log.warning('[%s] 用户追踪暂存失败，%d 秒后重试: %s', item.appid, delay, exc)
+                    await asyncio.sleep(delay)
+                    delay = min(delay * 2, 60)
+            if recent_key is not None:
+                self._track_recent[recent_key] = time.time() + _TRACK_DEDUP_TTL
+        finally:
+            self._track_disk_writes[item.appid] -= 1
+            if not self._track_disk_writes[item.appid]:
+                self._track_disk_writes.pop(item.appid)
+            self._track_waiting -= 1
 
     async def _track_worker(self):
         q = self._track_queue
         while True:
             job = await q.get()
             try:
+                delay = 1
                 while True:
                     version = job.version
                     try:
@@ -239,11 +264,90 @@ class EventHandlerMixin:
                             FRAMEWORK, '用户追踪', e,
                             context={'appid': job.appid},
                         )
+                        try:
+                            await self._persist_track(job)
+                        except Exception:
+                            log.exception('[%s] 无法暂存失败的用户追踪，%d 秒后重试', job.appid, delay)
+                            await asyncio.sleep(delay)
+                            delay = min(delay * 2, 60)
+                            continue
                     if version == job.version:
                         break
             finally:
                 self._track_jobs.pop(job.key, None)
+                count, idle = self._track_idle[job.appid]
+                if count == 1:
+                    self._track_idle.pop(job.appid)
+                    idle.set()
+                else:
+                    self._track_idle[job.appid] = count - 1, idle
                 q.task_done()
+                del job
+
+    async def _persist_track(self, item):
+        # 同键保留最近非空字段；旧版本的消费者只可确认自己读取的修订。
+        inserted = await item.bot.log_service.db_execute_ops((
+            ('INSERT OR IGNORE INTO track_overflow(uid,gid) VALUES (?,?)', (item.uid, item.gid)),
+            ("""UPDATE track_overflow SET username=COALESCE(NULLIF(?,''),username),
+                role=CASE WHEN ?>=active_date THEN COALESCE(NULLIF(?,''),role) ELSE role END,
+                is_bot=MAX(is_bot,?), is_direct=MAX(is_direct,?),
+                welcome=COALESCE(NULLIF(?,''),welcome), active_date=MAX(active_date,?),
+                revision=revision+1 WHERE uid=? AND gid=?""",
+             (item.username, item.active_date, item.member_role, int(item.is_bot), int(item.is_direct),
+              json.dumps(item.reply_event) if item.reply_event else '', item.active_date, item.uid, item.gid)),
+        ))
+        self._track_disk_counts[item.appid] = self._track_disk_counts.get(item.appid, 0) + inserted
+        self._wake_track_disk(item.bot)
+
+    async def _recover_bot_tracking(self, bot):
+        count = await bot.log_service.read_track_overflow(count=True)
+        if count:
+            self._track_disk_counts[bot.appid] = count
+            self._wake_track_disk(bot)
+
+    def _wake_track_disk(self, bot):
+        self._track_disk_dirty.add(bot.appid)
+        task = self._track_disk_workers.get(bot.appid)
+        if task is None or task.done():
+            self._track_disk_workers[bot.appid] = asyncio.create_task(self._run_track_disk(bot))
+
+    async def _run_track_disk(self, bot):
+        await asyncio.sleep(0)
+        delay = 1
+        while True:
+            self._track_disk_dirty.discard(bot.appid)
+            try:
+                rows = await bot.log_service.read_track_overflow()
+                if not rows and bot.appid not in self._track_disk_dirty:
+                    self._track_disk_counts.pop(bot.appid, None)
+                    return
+                for row in rows:
+                    item = _TrackItem(bot, bot.appid, row['uid'], row['gid'], row['username'], row['role'],
+                                      bool(row['is_bot']), bool(row['is_direct']),
+                                      json.loads(row['welcome']) if row['welcome'] else None,
+                                      active_date=row['active_date'])
+                    await self._track_user(item, durable=True)
+                    removed = await bot.log_service.db_execute_ops((
+                        ('DELETE FROM track_overflow WHERE uid=? AND gid=? AND revision=?',
+                         (item.uid, item.gid, row['revision'])),
+                    ))
+                    self._track_disk_counts[bot.appid] = max(0, self._track_disk_counts.get(bot.appid, 0) - removed)
+                delay = 1
+            except Exception as exc:
+                log.warning('[%s] 无法回灌持久化用户追踪，%s 秒后重试: %s', bot.appid, delay, exc)
+                await asyncio.sleep(delay)
+                delay = min(60, delay * 2)
+
+    async def _finish_bot_tracking(self, bot):
+        pending = self._track_idle.get(bot.appid)
+        if pending:
+            await pending[1].wait()
+        task = self._track_disk_workers.pop(bot.appid, None)
+        if task:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        self._track_disk_dirty.discard(bot.appid)
+        self._track_disk_counts.pop(bot.appid, None)
 
     def _message_content(self, event):
         content = MessageUtils.sanitize_content(event.raw_content, keep_at=True) or event.content or ''
@@ -270,7 +374,11 @@ class EventHandlerMixin:
     def _record_message_event(self, bot, event, appid):
         content = self._message_content(event)
         log_data = self._message_log_data(event, content)
-        bot.log_service.add_sync('message', log_data)
+        stamp = now_str()
+        record = getattr(bot.log_service, 'record_command', None)
+        accepted = bot.log_service.add_sync('message', dict(log_data, timestamp=stamp, command_tracked=record is not None))
+        if accepted and record is not None and log_data['at_bot'] and event.event_type in MESSAGE_TYPES:
+            event._record_command = partial(record, stamp, log_data['user_id'], log_data['group_id'])
         self._push_web_log(
             'message',
             {
@@ -291,6 +399,7 @@ class EventHandlerMixin:
             self._hook_manager.group_lifecycle.prepare(event, transport=transport, session_id=session_id)
 
     async def _on_event(self, event):
+        interaction = event if event.event_type == INTERACTION_CREATE else None
         appid = event.appid
         bot = self.get_bot(appid)
         if not bot:
@@ -336,7 +445,7 @@ class EventHandlerMixin:
             await lc(self, bot, event)
             if self._plugin_manager:
                 try:
-                    await self._plugin_manager.dispatch(event, bot.sender)
+                    await self._plugin_manager.dispatch(event, bot.sender, wait_handlers=True)
                 except Exception as e:
                     report_error(
                         FRAMEWORK,
@@ -385,9 +494,22 @@ class EventHandlerMixin:
         if et in MESSAGE_TYPES or et == INTERACTION_CREATE:
             self._record_message_event(bot, event, appid)
             if event.user_id:
-                self._enqueue_track(bot, event, appid)
+                pending = self._enqueue_track(bot, event, appid)
+                if pending is not None:
+                    # 当前入口承担暂存重试的背压；插件可以独立执行并决定按钮应答。
+                    async with asyncio.TaskGroup() as tasks:
+                        tasks.create_task(pending)
+                        try:
+                            await self._dispatch_message_event(bot, event, appid)
+                        finally:
+                            if interaction is not None:
+                                interaction.finish_dispatch()
+                    return
 
+        await self._dispatch_message_event(bot, event, appid)
 
+    async def _dispatch_message_event(self, bot, event, appid):
+        et = event.event_type
         if et == GROUP_MESSAGE_CREATE and event.group_id:
             self._record_full_access_group(bot, event.group_id)
             if event.is_at_self and event.bot_member_role in ('admin', 'owner'):
@@ -405,7 +527,7 @@ class EventHandlerMixin:
         if not self._plugin_manager:
             return
         try:
-            await self._plugin_manager.dispatch(event, bot.sender)
+            await self._plugin_manager.dispatch(event, bot.sender, wait_handlers=True)
         except Exception as e:
             ctx = {'appid': appid, 'event_type': et, 'user_id': event.user_id}
             report_error(FRAMEWORK, '事件分发', e, context=ctx)
@@ -568,15 +690,20 @@ class EventHandlerMixin:
         sharer_id = event.sharer_id or ''
         scene = event.scene or 0
         if uid:
-            tasks = [bot.log_service.db_execute('INSERT OR IGNORE INTO members (user_id) VALUES (?)', (uid,))]
+            await bot.log_service.db_execute('INSERT OR IGNORE INTO members (user_id) VALUES (?)', (uid,))
             if sharer_id:
-                tasks.append(bot.log_service.share_record(sharer_id, uid, scene))
-            await asyncio.gather(*tasks, return_exceptions=True)
+                try:
+                    await bot.log_service.share_record(sharer_id, uid, scene)
+                except Exception as e:
+                    report_error(FRAMEWORK, '好友邀请记录', e, context={'appid': event.appid})
         self._log_lifecycle(bot, 'friend_add', {'user_id': uid}, raw_event=event.raw)
         await self._lifecycle_reply(bot, event, 'welcome.friend_add_message', 'friend_add', {'user_id': uid})
 
     async def _handle_friend_del(self, bot, event):
-        self._log_lifecycle(bot, 'friend_del', {'user_id': event.user_id or ''}, raw_event=event.raw)
+        uid = event.user_id or ''
+        if uid:
+            await bot.log_service.db_execute('DELETE FROM members WHERE user_id=?', (uid,))
+        self._log_lifecycle(bot, 'friend_del', {'user_id': uid}, raw_event=event.raw)
 
     async def _handle_group_msg_reject(self, bot, event):
         gid = event.group_id or ''
@@ -634,16 +761,21 @@ class EventHandlerMixin:
     async def _run_side_tasks(self, item):
         """wakeup + 群组记录 (复用)"""
         tasks = []
-        if item.is_direct:
-            tasks.append(item.bot.log_service.wakeup_update(item.uid))
+        if item.is_direct and item.active_date:
+            logs = item.bot.log_service
+            update_at = getattr(logs, 'wakeup_update_at', None)
+            tasks.append(update_at(item.uid, item.active_date) if update_at else logs.wakeup_update(item.uid))
         if item.gid and item.gid != 'c2c':
             tasks.append(
-                self._add_user_to_group(
-                    item.bot, item.gid, item.uid, item.member_role, item.is_bot
+                item.bot.log_service.group_member_touch(
+                    item.gid, item.uid, item.active_date, item.member_role, is_bot=item.is_bot,
                 )
             )
         if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
 
     def _prune_event_caches(self, now):
         if now < self._cache_clean_ts:
@@ -668,7 +800,7 @@ class EventHandlerMixin:
             ):
                 self._group_locks.pop(group_id, None)
 
-    async def _track_user(self, item):
+    async def _track_user(self, item, *, durable=False):
         uid = item.uid
         bot = item.bot
         now = time.time()
@@ -676,56 +808,41 @@ class EventHandlerMixin:
         self._prune_event_caches(now)
 
         user_key = (item.appid, uid)
-        if item.username:
-            accepted = bot.log_service.db_queue(
-                'INSERT INTO users (user_id, name) VALUES (?, ?) '
-                'ON CONFLICT(user_id) DO UPDATE SET name=excluded.name '
-                "WHERE users.name = '' OR users.name IS NULL",
-                (uid, item.username),
-            )
-
-        # 已知用户: 跳过 DB 查询
-        if user_key in self._known_users:
-            await self._run_side_tasks(item)
-            return
-
-        # 只有开启欢迎且保留了原始事件时才需要查询 existing。
-        welcome_enabled = bool(
-            item.reply_event is not None
+        known = user_key in self._known_users
+        welcome_enabled = (
+            not known
+            and item.reply_event is not None
             and cfg.get_bot_setting(item.appid, 'welcome.new_user_welcome', False)
         )
-        existing = True
-        if welcome_enabled:
-            existing = await bot.log_service.db_fetch_one(
-                'SELECT user_id FROM users WHERE user_id=?',
-                (uid,),
-            )
-
-        # 没有昵称时直接幂等建档，避免额外 SELECT。
-        if not item.username:
-            accepted = bot.log_service.db_queue(
-                'INSERT OR IGNORE INTO users (user_id) VALUES (?)',
-                (uid,),
-            )
-
-        if accepted:
-            self._known_users[user_key] = now + _USER_CACHE_TTL
-
         if not welcome_enabled:
+            if durable or item.username or not known:
+                sql = ('INSERT INTO users (user_id, name) VALUES (?, ?) '
+                       'ON CONFLICT(user_id) DO UPDATE SET name=excluded.name '
+                       "WHERE excluded.name <> '' AND (users.name = '' OR users.name IS NULL)")
+                if durable or not bot.log_service.db_queue(sql, (uid, item.username)):
+                    await bot.log_service.db_execute(sql, (uid, item.username))
+                if not known:
+                    self._known_users[user_key] = now + _USER_CACHE_TTL
             await self._run_side_tasks(item)
             return
 
         # 群成员写回在后台并行进行，不阻塞新用户欢迎。
         side_task = asyncio.create_task(self._run_side_tasks(item))
         try:
-            if not existing:
-                total = await bot.log_service.db_fetch_value('SELECT COUNT(*) FROM users', default=1)
+            total = await bot.log_service.register_user_for_welcome(uid, item.username)
+            self._known_users[user_key] = now + _USER_CACHE_TTL
+            if total is not None:
+                reply_event = Event()
+                for name, value in item.reply_event.items():
+                    setattr(reply_event, name, value)
                 await bot.sender.reply(
-                    item.reply_event,
+                    reply_event,
                     template_name='user_welcome',
                     template_vars={'user_id': uid, 'user_count': str(total)},
                 )
         except Exception as e:
+            if durable:
+                raise
             report_error(FRAMEWORK, '新用户欢迎', e, context={'appid': item.appid})
         finally:
             await side_task

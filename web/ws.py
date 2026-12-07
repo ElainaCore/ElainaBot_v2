@@ -4,12 +4,14 @@ import asyncio
 import contextlib
 import json
 import logging
+import threading
 from collections import deque
 from datetime import datetime
 
 from aiohttp import WSMsgType, web
 
 import web.auth as auth
+from core.base.metrics import counter
 from core.base.tasks import spawn
 
 log = logging.getLogger('ElainaBot.web.ws')
@@ -28,7 +30,9 @@ class WSBroadcast:
         self._clients: set = set()
         self._sse_queues: set = set()
         self._loop: asyncio.AbstractEventLoop | None = None
-        self._pending = deque()
+        self._pending = deque(maxlen=_BROADCAST_QUEUE_MAX)
+        self._lock = threading.Lock()
+        self._active = False
         self._drain_task = None
 
     @property
@@ -67,42 +71,56 @@ class WSBroadcast:
             with contextlib.suppress(Exception):
                 q.put_nowait(payload)
 
-    def _enqueue(self, msg_type: str, data: dict):
-        if not self.has_clients():
-            return
-        if len(self._pending) >= _BROADCAST_QUEUE_MAX:
-            self._pending.popleft()
-        self._pending.append((msg_type, data))
-        if self._drain_task is None or self._drain_task.done():
+    def _start_drain(self):
+        if self._loop is asyncio.get_running_loop() and self._drain_task is None:
             self._drain_task = asyncio.create_task(self._drain())
+            self._drain_task.add_done_callback(self._drain_finished)
 
     async def _drain(self):
-        try:
-            while self._pending and self.has_clients():
+        while self.has_clients():
+            with self._lock:
+                if not self._pending:
+                    return
                 msg_type, data = self._pending.popleft()
-                await self.broadcast(msg_type, data)
-        finally:
+            await self.broadcast(msg_type, data)
+
+    def _drain_finished(self, task):
+        if not task.cancelled() and (exc := task.exception()) is not None:
+            log.error('面板广播失败: %r', exc)
+        if task is not self._drain_task:
+            return
+        self._drain_task = None
+        with self._lock:
             if not self.has_clients():
                 self._pending.clear()
-            self._drain_task = None
+            self._active = bool(self._pending)
+            if self._active:
+                self._loop.call_soon(self._start_drain)
 
     def schedule_broadcast(self, msg_type: str, data: dict):
         """把广播放入单一有界发送队列，避免每条日志创建一个 Task。"""
         if not self.has_clients():
             return
-        current_loop = None
-        with contextlib.suppress(RuntimeError):
-            current_loop = asyncio.get_running_loop()
-        loop = self._loop or current_loop
-        if loop is None or loop.is_closed():
-            return
-        if self._loop is None:
-            self._loop = loop
-        if current_loop is loop:
-            self._enqueue(msg_type, data)
-        else:
-            with contextlib.suppress(RuntimeError):
-                loop.call_soon_threadsafe(self._enqueue, msg_type, data)
+        with self._lock:
+            if not self.has_clients():
+                return
+            if self._loop is None:
+                try:
+                    self._loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    return
+            if self._loop.is_closed():
+                return
+            if len(self._pending) == self._pending.maxlen:
+                counter('panel_broadcast_dropped')
+            self._pending.append((msg_type, data))
+            if not self._active:
+                self._active = True
+                try:
+                    self._loop.call_soon_threadsafe(self._start_drain)
+                except RuntimeError:
+                    self._pending.clear()
+                    self._active = False
 
     def push_log(self, log_type: str, entry: dict):
         """实时推送日志到面板 (进入有界发送队列)"""
@@ -122,20 +140,20 @@ class WSBroadcast:
         """清理所有连接 (用于测试隔离)"""
         if self._drain_task and not self._drain_task.done():
             self._drain_task.cancel()
-        self._clients.clear()
-        self._sse_queues.clear()
-        self._pending.clear()
+        self._drain_task = None
+        with self._lock:
+            self._clients.clear()
+            self._sse_queues.clear()
+            self._pending.clear()
+            self._active = False
+            self._loop = None
 
     def shutdown(self):
         """服务器关闭时主动断开所有面板连接, 避免阻塞 runner.shutdown()"""
         for ws in list(self._clients):
             with contextlib.suppress(Exception, RuntimeError):
                 spawn(ws.close(code=1001, message=b'Server shutdown'))
-        self._clients.clear()
-        self._sse_queues.clear()
-        self._pending.clear()
-        if self._drain_task and not self._drain_task.done():
-            self._drain_task.cancel()
+        self.clear()
 
 
 # 模块级单例

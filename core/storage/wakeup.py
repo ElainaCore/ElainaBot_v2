@@ -36,21 +36,20 @@ class WakeupMixin:
 
     async def wakeup_update(self, openid):
         """用户发消息时更新活跃日期, stage 重置为 0"""
-        return await self._run_write(self._resolve_db_path('wakeup'), self._wakeup_update_sync, openid)
+        return await self.wakeup_update_at(openid, datetime.now().date().isoformat())
 
-    def _wakeup_update_sync(self, openid):
-        now = datetime.now()
-        today = now.strftime('%Y-%m-%d')
-        now_str = now.strftime('%Y-%m-%d %H:%M:%S')
+    async def wakeup_update_at(self, openid, active_date):
+        return await self._run_write(self._resolve_db_path('wakeup'), self._wakeup_update_sync, openid, active_date)
+
+    def _wakeup_update_sync(self, openid, active_date):
+        now_str = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
         with self._transaction(self._resolve_db_path('wakeup'), 'wakeup') as conn:
-            row = conn.execute('SELECT last_msg_date FROM log WHERE openid=?', (openid,)).fetchone()
-            if row and row[0] == today:
-                conn.execute('UPDATE log SET updated_at=? WHERE openid=?', (now_str, openid))
-                return
             conn.execute(
                 'INSERT INTO log (openid, last_msg_date, wakeup_stage, updated_at) VALUES (?,?,0,?) '
-                'ON CONFLICT(openid) DO UPDATE SET last_msg_date=?, wakeup_stage=0, updated_at=?',
-                (openid, today, now_str, today, now_str),
+                'ON CONFLICT(openid) DO UPDATE SET last_msg_date=excluded.last_msg_date, '
+                'wakeup_stage=CASE WHEN excluded.last_msg_date>last_msg_date THEN 0 ELSE wakeup_stage END, '
+                'updated_at=excluded.updated_at WHERE excluded.last_msg_date>=last_msg_date',
+                (openid, active_date, now_str),
             )
 
     async def wakeup_can_send(self, openid):

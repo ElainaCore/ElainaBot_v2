@@ -5,6 +5,7 @@ import json
 import re
 import sqlite3
 import time
+from typing import NamedTuple
 
 from core.base.logger import SERVICE, get_logger, now_str
 from core.base.metrics import counter
@@ -14,6 +15,18 @@ from core.storage.members import member_extra_json, parse_member_entries
 log = get_logger(SERVICE, '日志')
 
 _QUEUE_MAXSIZE = 50000
+
+
+class CommandUse(NamedTuple):
+    user_id: str
+    group_id: str
+    command: str
+
+
+_COMMAND_USES_SQL = '''CREATE TABLE IF NOT EXISTS received_commands (
+    user_id TEXT NOT NULL, group_id TEXT NOT NULL, command TEXT NOT NULL,
+    uses INTEGER NOT NULL, PRIMARY KEY (user_id, group_id, command)
+) WITHOUT ROWID'''
 
 
 def _json_field(data, key, default=''):
@@ -119,6 +132,7 @@ _SCHEMAS = {
             plugin_name TEXT DEFAULT '',
             direction TEXT DEFAULT '',
             at_bot INTEGER DEFAULT 1,
+            command_tracked INTEGER DEFAULT 0,
             context TEXT DEFAULT ''
         )
     """,
@@ -194,6 +208,13 @@ _SCHEMAS = {
         CREATE TABLE IF NOT EXISTS members (
             user_id TEXT PRIMARY KEY
         );
+        CREATE TABLE IF NOT EXISTS track_overflow (
+            uid TEXT NOT NULL, gid TEXT NOT NULL, username TEXT NOT NULL DEFAULT '',
+            role TEXT NOT NULL DEFAULT '', is_bot INTEGER NOT NULL DEFAULT 0,
+            is_direct INTEGER NOT NULL DEFAULT 0, welcome TEXT NOT NULL DEFAULT '',
+            active_date TEXT NOT NULL DEFAULT '',
+            revision INTEGER NOT NULL DEFAULT 0, UNIQUE (uid, gid)
+        );
         CREATE TABLE IF NOT EXISTS groups_users {_GROUPS_USERS_DEFINITION};
         {_GROUP_MEMBERS_SQL}
         {_BOTS_SQL}
@@ -202,7 +223,7 @@ _SCHEMAS = {
 
 # INSERT SQL
 _INSERTS = {
-    'message': 'INSERT INTO log (timestamp, message_id, reference_id, user_id, group_id, content, raw_message, plugin_name, direction, at_bot, context) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+    'message': 'INSERT INTO log (timestamp, message_id, reference_id, user_id, group_id, content, raw_message, plugin_name, direction, at_bot, context, command_tracked) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
     'framework': 'INSERT INTO log (timestamp, content, level) VALUES (?,?,?)',
     'error': 'INSERT INTO log (timestamp, appid, module_type, module_name, content, traceback, context) VALUES (?,?,?,?,?,?,?)',
     'lifecycle': 'INSERT INTO log (timestamp, type, user_id, group_id, extra) VALUES (?,?,?,?,?)',
@@ -236,11 +257,9 @@ _INDEXES = {
         'CREATE INDEX IF NOT EXISTS idx_msg_message_id ON log(message_id)',
         'CREATE INDEX IF NOT EXISTS idx_msg_timestamp ON log(timestamp)',
         'CREATE INDEX IF NOT EXISTS idx_msg_reference_id ON log(reference_id)',
-        # 覆盖索引
-        'CREATE INDEX IF NOT EXISTS idx_msg_group_cover ON log(group_id, timestamp, id, content)',
-        'CREATE INDEX IF NOT EXISTS idx_msg_user_cover ON log(user_id, group_id, timestamp, id, content)',
-
-        'CREATE INDEX IF NOT EXISTS idx_msg_direction ON log(direction, user_id, group_id, content)',
+        'CREATE INDEX IF NOT EXISTS idx_msg_group_time ON log(group_id, timestamp, id)',
+        "CREATE INDEX IF NOT EXISTS idx_msg_private_time ON log(user_id, timestamp, id) WHERE group_id IN ('', 'c2c')",
+        'CREATE INDEX IF NOT EXISTS idx_msg_direction_user ON log(direction, user_id, group_id)',
         'CREATE INDEX IF NOT EXISTS idx_msg_plugin_name ON log(plugin_name)',
         # 统计覆盖索引: 计数/峰值/排行只扫索引, 避免读取 raw_message 大字段
         'CREATE INDEX IF NOT EXISTS idx_msg_stats_cover ON log(direction, at_bot, group_id, user_id, timestamp)',
@@ -248,6 +267,7 @@ _INDEXES = {
         'CREATE INDEX IF NOT EXISTS idx_msg_stats_group ON log(group_id, direction, at_bot)',
     ],
     'lifecycle': [
+        'CREATE INDEX IF NOT EXISTS idx_lc_timestamp ON log(timestamp)',
         'CREATE INDEX IF NOT EXISTS idx_lc_user_id ON log(user_id)',
         'CREATE INDEX IF NOT EXISTS idx_lc_group_id ON log(group_id)',
         'CREATE INDEX IF NOT EXISTS idx_lc_type ON log(type)',
@@ -540,6 +560,12 @@ def migrate_data_db(conn, *, thorough_verify=False):
 
 def _migrate_data_tables(conn):
     """为 data 库的旧表补齐缺失列 (按 user_version 版本号跳过已迁移库)"""
+    tracking_columns = {r[1] for r in conn.execute('PRAGMA table_info(track_overflow)')}
+    if tracking_columns and 'active_date' not in tracking_columns:
+        with conn:
+            conn.execute('BEGIN IMMEDIATE')
+            if 'active_date' not in {r[1] for r in conn.execute('PRAGMA table_info(track_overflow)')}:
+                conn.execute("ALTER TABLE track_overflow ADD COLUMN active_date TEXT NOT NULL DEFAULT ''")
     try:
         if conn.execute('PRAGMA user_version').fetchone()[0] >= _DATA_SCHEMA_USER_VERSION:
             current = tuple(row[1] for row in conn.execute('PRAGMA table_info(groups_users)'))
@@ -606,4 +632,9 @@ def _missing_index_sqls(conn, log_type):
         m = _INDEX_NAME_RE.search(sql)
         if m and m.group(1) not in existing:
             missing.append(sql)
+    if log_type == 'message':
+        # 先补轻量索引，再移除旧索引；空闲页可供后续写入复用。
+        for name in ('idx_msg_group_cover', 'idx_msg_user_cover', 'idx_msg_direction'):
+            if name in existing:
+                missing.append(f'DROP INDEX IF EXISTS {name}')
     return missing

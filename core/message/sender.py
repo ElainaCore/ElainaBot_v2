@@ -5,9 +5,10 @@ import asyncio
 import json
 import os
 import re
-import time
 from urllib.parse import quote
+from weakref import WeakValueDictionary
 
+from core.base.cache import ExpiringCache
 from core.base.config import cfg
 from core.base.logger import FRAMEWORK, report_error_raw
 from core.base.metrics import counter
@@ -34,11 +35,11 @@ from core.message.keyboard import (
     build_prompt_keyboard,
     convert_simple_ark_data,
 )
+from core.message.media import CHUNK_THRESHOLD, _resolve_upload_ep, upload_local_file, upload_media_bytes, upload_media_via_url
 from core.message.media import get_image_size as _get_image_size
-from core.message.media import upload_media_bytes, upload_media_via_url
 from core.message.template import tpl
 from core.storage.group_profile import group_profile_fields
-from core.storage.members import build_member_entry, member_extra_json
+from core.storage.members import merge_member_page_rows
 
 _ESCAPE_MAP = {'n': '\n', 't': '\t', 'r': '\r', '\\': '\\', '0': '\0', 'a': '\a', 'b': '\b', 'f': '\f', 'v': '\v'}
 _STREAM_CONTENT_TYPES = frozenset({'text', 'markdown'})
@@ -115,10 +116,10 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
         self._bot_name = ''
         self._bot_qq = ''
         self._log_service = None
-        self._group_member_sync_locks = {}
+        self._group_member_sync_locks = WeakValueDictionary()
         # 群记录读缓存: 插件可能在每条消息上调用 get_group_record, 用短 TTL
         # 有界缓存吸收重复读, 不持有长期状态
-        self._group_record_cache = {}
+        self._group_record_cache = ExpiringCache(4096, max_entries=512)
         self._reply_log_cb = None
         self._reply_plugin_name = ''
         self._media_dir = ''
@@ -360,12 +361,6 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
         return await self._send_media(event, image_data, 1, content, **kw)
 
     async def reply_voice(self, event, voice_data, content='', **kw):
-        if (
-            isinstance(voice_data, str)
-            and not voice_data.startswith(('http://', 'https://'))
-            and await asyncio.get_running_loop().run_in_executor(None, os.path.isfile, voice_data)
-        ):
-            voice_data = await asyncio.get_running_loop().run_in_executor(None, self._read_file_sync, voice_data)
         return await self._send_media(event, voice_data, 3, content, **kw)
 
     async def reply_video(self, event, video_data, content='', **kw):
@@ -389,13 +384,23 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
         )
         # URL → 直接上传
         if isinstance(file_data, str) and file_data.startswith(('http://', 'https://')):
-            file_info = await upload_media_via_url(self, event, file_data, 4, file_name=file_name, **kw)
+            file_info = await upload_media_via_url(
+                self, event, file_data, 4, file_name=file_name, target_user_id=target_user_id, target_group_id=target_group_id,
+            )
             return await self._send_media_payload(event, file_info, content, **kw) if file_info else None
-        # 本地路径 → 异步读取
-        if isinstance(file_data, str) and await asyncio.get_running_loop().run_in_executor(None, os.path.exists, file_data):
+        if isinstance(file_data, str):
+            try:
+                size = await asyncio.to_thread(os.path.getsize, file_data)
+            except (OSError, ValueError):
+                return None
             file_name = file_name or os.path.basename(file_data)
-            _path = file_data
-            file_data = await asyncio.get_running_loop().run_in_executor(None, self._read_file_sync, _path)
+            if size > CHUNK_THRESHOLD:
+                endpoint = _resolve_upload_ep(target_group_id, target_user_id, event)
+                if not endpoint:
+                    return None
+                file_info, label = await upload_local_file(self, file_data, size, endpoint, file_name=file_name, event=event)
+                return await self._send_media_payload(event, file_info, content, media_label=label, **kw) if file_info else None
+            file_data = await asyncio.to_thread(self._read_file_sync, file_data)
         return await self._send_media(event, file_data, 4, content, file_name=file_name, **kw)
 
     async def reply_ark(self, event, template_id, kv_data, content='', *, auto_delete_time=None):
@@ -840,62 +845,40 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
         if not group_id or not isinstance(members, list) or self._log_service is None:
             return
 
-        lock = self._group_member_sync_locks.setdefault(group_id, asyncio.Lock())
-        async with lock:
-            try:
-                if not hasattr(self._log_service, 'group_member_rows'):
+        try:
+            merge_page = getattr(self._log_service, 'group_members_merge_page', None)
+            if merge_page is None and not hasattr(self._log_service, 'group_member_rows'):
+                async with self._group_member_sync_locks.setdefault(group_id, asyncio.Lock()):
                     await self._sync_legacy_group_members(group_id, members)
-                    return
+                return
 
-                rows = await self._log_service.group_member_rows(group_id)
-                user_map = {}
-                for row in rows:
-                    user_map[row['user_id']] = build_member_entry(
-                        row['user_id'], row['last_active'],
-                        row['member_role'], row['extra'],
-                    )
+            updates, bot_ids = {}, set()
+            for member in members:
+                if not isinstance(member, dict):
+                    continue
+                uid = str(member.get('member_openid') or '').strip()
+                if not uid:
+                    continue
+                updates.setdefault(uid, {}).update({
+                    key: value for key in ('username', 'member_role', 'joined_at', 'union_openid')
+                    if (value := member.get(key)) not in (None, '')
+                })
+                if member.get('bot'):
+                    bot_ids.add(uid)
 
-                for member in members:
-                    if not isinstance(member, dict):
-                        continue
-                    member_openid = str(member.get('member_openid') or '').strip()
-                    if not member_openid:
-                        continue
-                    entry = user_map.setdefault(
-                        member_openid,
-                        {'userid': member_openid, 'last_active': ''},
-                    )
-                    entry['userid'] = member_openid
-                    entry.update({
-                        key: value
-                        for key in ('username', 'member_role', 'joined_at', 'union_openid')
-                        if (value := member.get(key)) not in (None, '')
-                    })
-
-                payload = [
-                    (
-                        group_id,
-                        uid,
-                        str(entry.get('last_active') or ''),
-                        str(entry.get('member_role') or ''),
-                        member_extra_json(entry),
-                    )
-                    for uid, entry in user_map.items()
-                ]
-                await self._log_service.group_members_write(payload)
-                self._forget_group_record(group_id)
-
-                bots = [
-                    str(member.get('member_openid'))
-                    for member in members
-                    if isinstance(member, dict)
-                    and member.get('bot')
-                    and member.get('member_openid')
-                ]
-                for uid in bots:
-                    await self._log_service.group_bot_mark(uid)
-            except Exception as error:
-                log.warning(f'[{self._appid}] 群成员列表写入数据库失败 group={group_id}: {error}')
+            if merge_page is not None:
+                await merge_page(group_id, updates, bot_ids)
+            else:
+                # 兼容仅提供整群读取接口的行表适配器，仅提交本页变化。
+                async with self._group_member_sync_locks.setdefault(group_id, asyncio.Lock()):
+                    rows = await self._log_service.group_member_rows(group_id)
+                    existing = ((r['user_id'], r['last_active'], r['member_role'], r['extra']) for r in rows)
+                    await self._log_service.group_members_write(merge_member_page_rows(group_id, updates, existing))
+                    for uid in bot_ids:
+                        await self._log_service.group_bot_mark(uid)
+            self._forget_group_record(group_id)
+        except Exception as error:
+            log.warning(f'[{self._appid}] 群成员列表写入数据库失败 group={group_id}: {error}')
 
     async def _sync_legacy_group_members(self, group_id, members):
         """兼容仍以 groups_users.users JSON 列存储成员的旧日志服务。"""
@@ -1054,18 +1037,16 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
         return normalized, None
 
     _GROUP_RECORD_TTL = 30
-    _GROUP_RECORD_MAX = 512
 
     async def get_group_record(self, group_id):
         """从 data.db 读取完整群记录 (成员来自 group_members)，不调用平台接口。"""
         if not group_id or self._log_service is None:
             return None
         group_id = str(group_id)
-        now = time.time()
         cached = self._group_record_cache.get(group_id)
-        if cached is not None and now < cached[0]:
+        if cached is not None:
             counter('group_record_cache_hit')
-            return cached[1]
+            return cached
         counter('group_record_cache_miss')
         row = await self._log_service.db_fetch_one(
             'SELECT group_id, group_name, group_member_num, is_admin, '
@@ -1087,19 +1068,11 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
             'in_group': bool(row.get('in_group')),
             **group_profile_fields(row),
         }
-        self._remember_group_record(group_id, now, record)
+        self._group_record_cache.put(group_id, record, self._GROUP_RECORD_TTL, 1 + len(record['users']))
         return record
 
-    def _remember_group_record(self, group_id, now, record):
-        cache = self._group_record_cache
-        cache[group_id] = (now + self._GROUP_RECORD_TTL, record)
-        excess = len(cache) - self._GROUP_RECORD_MAX
-        if excess > 0:
-            for key in list(cache)[:excess]:
-                cache.pop(key, None)
-
     def _forget_group_record(self, group_id):
-        self._group_record_cache.pop(str(group_id), None)
+        self._group_record_cache.discard(str(group_id))
 
     async def _handle_group_error(self, group_id, error):
         state = _group_error_state(error)

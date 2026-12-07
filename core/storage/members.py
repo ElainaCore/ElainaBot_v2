@@ -95,3 +95,22 @@ def build_member_entry(user_id, last_active='', member_role='', extra='', is_bot
         if isinstance(value, dict):
             entry.update(value)
     return entry
+
+
+def merge_member_page_rows(group_id, updates, existing_rows):
+    """合并本页非空字段，保留已有活跃时间、角色和自定义 extra。"""
+    existing = {
+        uid: build_member_entry(uid, active, role, extra)
+        for uid, active, role, extra in existing_rows if uid in updates
+    }
+    rows = []
+    for uid, fields in updates.items():
+        entry = existing.get(uid)
+        if entry is None:
+            entry = {}
+        elif all(entry.get(key) == value for key, value in fields.items()):
+            continue
+        entry.update(fields)
+        rows.append((group_id, uid, str(entry.get('last_active') or ''),
+                     str(entry.get('member_role') or ''), member_extra_json(entry)))
+    return rows

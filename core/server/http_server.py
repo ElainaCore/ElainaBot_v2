@@ -4,6 +4,8 @@ import asyncio
 import errno
 import logging
 import os
+import socket
+from ipaddress import ip_address
 from typing import cast
 
 import psutil
@@ -14,6 +16,24 @@ from core.base.config import cfg
 from core.base.restart import RESTART_RECOVERY_ENV
 
 log = logging.getLogger('ElainaBot.http_server')
+
+
+def _panel_hosts(host: str) -> list[str]:
+    if host not in ('0.0.0.0', '::'):
+        return [host]
+
+    family = socket.AF_INET if host == '0.0.0.0' else socket.AF_INET6
+    hosts = []
+    try:
+        for addresses in psutil.net_if_addrs().values():
+            for address in addresses:
+                if address.family == family:
+                    ip = ip_address(address.address)
+                    if not (ip.is_loopback or ip.is_link_local or ip.is_unspecified):
+                        hosts.append(address.address)
+    except (OSError, psutil.Error):
+        pass
+    return hosts or ['127.0.0.1' if family == socket.AF_INET else '::1']
 
 
 def _is_address_in_use(error: OSError) -> bool:
@@ -53,6 +73,7 @@ class HttpServer:
     def __init__(self, bot_manager, base_dir: str):
         self._bot_manager = bot_manager
         self._base_dir = base_dir
+        self._panel_dist: str | None = None
         self._app: web.Application | None = None
         self._runner: AppRunner | None = None
         self._site: TCPSite | None = None
@@ -74,7 +95,7 @@ class HttpServer:
         """挂载 Web 面板 (路由 + 静态资源 + 鉴权), 需在 bot_registry 创建后调用以正确绑定 sender 回调"""
         try:
             from web.setup import setup_web
-            setup_web(self._app, self._bot_manager, self._base_dir)
+            self._panel_dist = setup_web(self._app, self._bot_manager, self._base_dir)
         except Exception as e:
             log.warning(f'Web 面板加载失败: {e}')
 
@@ -127,6 +148,19 @@ class HttpServer:
 
         # 兼容旧属性
         self._site = self._sites[0]
+
+        if self._panel_dist:
+            urls = []
+            for address in self._runner.addresses:
+                host, bound_port = address[:2]
+                if len(address) == 4 and address[3] and '%' not in host:
+                    host = f'{host}%{address[3]}'
+                for panel_host in _panel_hosts(host):
+                    authority = f'[{panel_host.replace("%", "%25")}]' if ':' in panel_host else panel_host
+                    urls.append(f'http://{authority}:{bound_port}/web')
+            logging.getLogger('ElainaBot.web').info(
+                'Web 面板已挂载 (dist: %s) 访问地址: %s', self._panel_dist, ' '.join(dict.fromkeys(urls))
+            )
 
     async def stop(self, timeout: float = 5):
         """关闭 HTTP 服务器: 先断开面板长连接, 再限时 cleanup"""

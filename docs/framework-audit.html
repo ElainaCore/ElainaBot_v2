@@ -1,0 +1,1447 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="description" content="ElainaBot v2 框架审查，包含 27 项发现、源码位置、修复建议和验证范围。">
+  <title>框架审查报告 · ElainaBot v2</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --paper: #f7f8f5;
+      --card: #fff;
+      --ink: #152d29;
+      --muted: #50615d;
+      --line: #d9e1db;
+      --green: #176853;
+      --forest: #123e34;
+      --mono: ui-monospace,"Cascadia Mono",Consolas,monospace;
+      --sans: "Microsoft YaHei UI","PingFang SC","Noto Sans CJK SC",system-ui,sans-serif;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html {
+      scroll-padding-top: 18px;
+    }
+
+    body {
+      margin: 0;
+      background: var(--paper);
+      color: var(--ink);
+      font: 15px/1.65 var(--sans);
+    }
+
+    a {
+      color: var(--green);
+      text-underline-offset: 3px;
+    }
+
+    button,input {
+      font: inherit;
+    }
+
+    button {
+      cursor: pointer;
+    }
+
+    button:focus-visible,a:focus-visible,summary:focus-visible,input:focus-visible {
+      outline: 3px solid #287963;
+      outline-offset: 3px;
+    }
+
+    h1,h2,h3,p,dl,dd {
+      margin: 0;
+    }
+
+    code {
+      font-family: var(--mono);
+      overflow-wrap: anywhere;
+    }
+
+    [hidden] {
+      display: none!important;
+    }
+
+    .wrap {
+      width: min(1250px,calc(100% - 88px));
+      margin-inline: auto;
+    }
+
+    .skip {
+      position: absolute;
+      z-index: 5;
+      inset: 8px auto auto 8px;
+      padding: 8px 16px;
+      background: #fff;
+      transform: translateY(-160%);
+    }
+
+    .skip:focus {
+      transform: none;
+    }
+
+    .mast {
+      background: #fff;
+      border-bottom: 1px solid var(--line);
+    }
+
+    .mast-inner {
+      min-height: 64px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+    }
+
+    .identity {
+      display: flex;
+      align-items: center;
+      gap: 13px;
+    }
+
+    .mark {
+      width: 32px;
+      height: 32px;
+      display: grid;
+      place-items: center;
+      background: var(--forest);
+      color: #fff;
+      border-radius: 8px;
+      font: italic 700 24px Georgia,serif;
+    }
+
+    .product {
+      font: 700 19px/1.2 var(--sans);
+      letter-spacing: -.6px;
+    }
+
+    .crumb {
+      border-left: 1px solid var(--line);
+      padding-left: 14px;
+      color: var(--muted);
+      font-size: 13px;
+    }
+
+    .print {
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      background: #fff;
+      color: var(--ink);
+      padding: 6px 14px;
+      border: 1px solid #bdccc3;
+      border-radius: 7px;
+      font-size: 13px;
+      font-weight: 600;
+    }
+
+    .print:hover {
+      background: #eff5ef;
+    }
+
+    .print-icon {
+      display: inline-block;
+      width: 14px;
+      height: 10px;
+      border: 1.5px solid currentColor;
+      border-radius: 2px;
+      position: relative;
+    }
+
+    .print-icon:before,.print-icon:after {
+      content: "";
+      position: absolute;
+      left: 2px;
+      width: 7px;
+      background: #fff;
+      border: 1px solid currentColor;
+    }
+
+    .print-icon:before {
+      height: 4px;
+      top: -5px;
+    }
+
+    .print-icon:after {
+      height: 4px;
+      bottom: -4px;
+    }
+
+    .hero {
+      background: var(--forest);
+      color: #fff;
+    }
+
+    .hero-inner {
+      min-height: 265px;
+      padding-block: 42px;
+      display: grid;
+      grid-template-columns: minmax(0,1.7fr) minmax(245px,.75fr);
+      align-items: center;
+      gap: clamp(34px,6vw,95px);
+    }
+
+    .hero-meta {
+      color: #c3d9cf;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font: 13px/1.5 var(--mono);
+      flex-wrap: wrap;
+    }
+
+    .hero-meta i {
+      width: 4px;
+      height: 4px;
+      border-radius: 50%;
+      background: #80a596;
+    }
+
+    .hero h1 {
+      font-size: clamp(34px,4.2vw,56px);
+      line-height: 1.21;
+      letter-spacing: -.055em;
+      margin: 13px 0;
+    }
+
+    .hero-lead {
+      max-width: 640px;
+      color: #e0ede6;
+      line-height: 1.85;
+      font-size: 15px;
+    }
+
+    .distribution {
+      border-left: 1px solid #4e7064;
+      padding-left: clamp(22px,3vw,46px);
+    }
+
+    .dist-title {
+      display: flex;
+      align-items: baseline;
+      gap: 9px;
+      color: #dfede6;
+      font-size: 14px;
+    }
+
+    .dist-title strong {
+      font: 600 52px/1 var(--sans);
+      color: #fff;
+      letter-spacing: -3px;
+    }
+
+    .segments {
+      display: flex;
+      gap: 3px;
+      height: 18px;
+      margin: 16px 0 12px;
+    }
+
+    .segments i {
+      flex: 1;
+      border-radius: 2px;
+    }
+
+    .p1-seg {
+      background: #ffa698;
+    }
+
+    .p2-seg {
+      background: #e8c36d;
+    }
+
+    .p3-seg {
+      background: #a3cdcd;
+    }
+
+    .legend {
+      display: flex;
+      gap: 14px;
+      flex-wrap: wrap;
+      color: #ecf4ee;
+      font: 12px/1.5 var(--mono);
+    }
+
+    .legend span {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    .dot {
+      width: 7px;
+      height: 7px;
+      display: inline-block;
+      border-radius: 50%;
+    }
+
+    .layout {
+      display: grid;
+      grid-template-columns: 204px minmax(0,1fr);
+      gap: clamp(28px,4vw,66px);
+      padding-block: 37px 62px;
+    }
+
+    .side-inner {
+      position: sticky;
+      top: 24px;
+    }
+
+    .side-label {
+      font-size: 12px;
+      letter-spacing: .1em;
+      font-weight: 700;
+      color: var(--muted);
+      margin: 3px 0 12px;
+    }
+
+    .side-nav {
+      display: grid;
+      gap: 3px;
+    }
+
+    .side-nav a {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 8px 11px;
+      border-radius: 6px;
+      text-decoration: none;
+      color: #45544f;
+      font-size: 14px;
+    }
+
+    .side-nav a:hover,.side-nav a[aria-current="location"] {
+      background: #e4eee7;
+      color: #13563f;
+    }
+
+    .side-nav a[aria-current="location"] {
+      font-weight: 700;
+    }
+
+    .nav-count {
+      font: 12px var(--mono);
+      color: #5d7469;
+    }
+
+    .side-foot {
+      margin-top: 22px;
+      padding-top: 13px;
+      border-top: 1px solid var(--line);
+    }
+
+    .side-foot a {
+      font-size: 13px;
+      color: var(--muted);
+      text-decoration: none;
+    }
+
+    .main {
+      min-width: 0;
+    }
+
+    .toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+
+    .filters {
+      display: flex;
+      gap: 4px;
+      border: 1px solid var(--line);
+      background: #eef2ed;
+      border-radius: 9px;
+      padding: 3px;
+    }
+
+    .filter {
+      border: 0;
+      background: transparent;
+      color: #486053;
+      border-radius: 6px;
+      padding: 5px 13px;
+      font-size: 13px;
+      line-height: 1.55;
+      white-space: nowrap;
+    }
+
+    .filter[aria-pressed=true] {
+      background: #fff;
+      color: #143f31;
+      font-weight: 700;
+      box-shadow: 0 1px 3px #243e2f30;
+    }
+
+    .filter:hover {
+      color: #102c22;
+    }
+
+    .search {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex: 1 1 185px;
+      max-width: 320px;
+      background: #fff;
+      border: 1px solid #bfcfc4;
+      border-radius: 7px;
+      padding: 6px 10px;
+    }
+
+    .search-icon {
+      width: 12px;
+      height: 12px;
+      border: 1.5px solid #64766d;
+      border-radius: 50%;
+      position: relative;
+      margin: 0 2px;
+      flex: none;
+    }
+
+    .search-icon:after {
+      content: "";
+      position: absolute;
+      right: -4px;
+      bottom: -2px;
+      width: 5px;
+      height: 1.5px;
+      transform: rotate(45deg);
+      background: #64766d;
+    }
+
+    .search input {
+      background: transparent;
+      border: 0;
+      min-width: 0;
+      width: 100%;
+      color: var(--ink);
+      font-size: 14px;
+    }
+
+    .search:focus-within {
+      border-color: #287963;
+      box-shadow: 0 0 0 2px #28796324;
+    }
+
+    .search input:focus-visible {
+      outline: none;
+    }
+
+    .search input::placeholder {
+      color: #65766e;
+    }
+
+    .status-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin: 12px 0 5px;
+    }
+
+    .status {
+      color: var(--muted);
+      font-size: 12px;
+    }
+
+    .text-btn {
+      padding: 2px 0;
+      color: var(--green);
+      font-size: 13px;
+      border: 0;
+      background: transparent;
+    }
+
+    .text-btn:hover {
+      text-decoration: underline;
+    }
+
+    .section {
+      margin: 30px 0 38px;
+      scroll-margin-top: 18px;
+    }
+
+    .section-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 3px;
+    }
+
+    .section h2,.verification h2 {
+      font-size: clamp(21px,2.1vw,28px);
+      line-height: 1.4;
+      letter-spacing: -.035em;
+    }
+
+    .section-intro {
+      font-size: 13px;
+      color: var(--muted);
+      margin: 3px 0 14px;
+    }
+
+    .number {
+      font: 12px var(--mono);
+      color: #58695e;
+      background: #e9eee8;
+      border-radius: 5px;
+      padding: 4px 8px;
+      white-space: nowrap;
+    }
+
+    .items {
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      background: var(--card);
+      overflow: clip;
+    }
+
+    .finding+.finding {
+      border-top: 1px solid var(--line);
+    }
+
+    .finding {
+      scroll-margin-top: 18px;
+    }
+
+    .finding-summary {
+      display: grid;
+      grid-template-columns: auto minmax(0,1fr) 16px;
+      align-items: start;
+      gap: 13px;
+      list-style: none;
+      cursor: pointer;
+      padding: 17px 19px;
+    }
+
+    .finding-summary::-webkit-details-marker {
+      display: none;
+    }
+
+    .finding-summary:hover {
+      background: #f3f7f2;
+    }
+
+    .finding-summary:focus-visible {
+      outline-offset: -3px;
+    }
+
+    .issue-title {
+      font-size: 16px;
+      line-height: 1.65;
+      font-weight: 700;
+      color: #1b322b;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 35px;
+      line-height: 1.5;
+      font-family: var(--mono);
+      font-size: 12px;
+      font-weight: 700;
+      border-radius: 4px;
+      letter-spacing: .04em;
+      padding: 2px 5px;
+      margin-top: 2px;
+    }
+
+    .badge.p1 {
+      background: #fbe6e2;
+      color: #8d372b;
+    }
+
+    .badge.p2 {
+      background: #f5edda;
+      color: #765920;
+    }
+
+    .badge.p3 {
+      background: #e0eff0;
+      color: #326268;
+    }
+
+    .chevron {
+      width: 8px;
+      height: 8px;
+      border: solid #697f70;
+      border-width: 0 1.6px 1.6px 0;
+      transform: rotate(45deg);
+      justify-self: center;
+      margin-top: 8px;
+    }
+
+    .finding[open] .chevron {
+      transform: rotate(225deg);
+      margin-top: 12px;
+    }
+
+    .finding-body {
+      margin: -4px 19px 18px 67px;
+      min-width: 0;
+    }
+
+    .impact {
+      color: #33483f;
+      line-height: 1.8;
+    }
+
+    .fix {
+      margin: 9px 0;
+      padding: 9px 12px;
+      border-left: 3px solid #92b8a3;
+      background: #f1f6f1;
+      color: #274638;
+    }
+
+    .fix strong {
+      margin-right: 8px;
+      font-size: 13px;
+    }
+
+    .evidence {
+      display: flex;
+      gap: 8px;
+      align-items: baseline;
+      color: var(--muted);
+      font-size: 13px;
+    }
+
+    .method {
+      white-space: nowrap;
+      font-size: 12px;
+      font-weight: 700;
+    }
+
+    .source {
+      display: inline-block;
+      max-width: 100%;
+      margin-top: 7px;
+      font: 12px/1.65 var(--mono);
+      overflow-wrap: anywhere;
+    }
+
+    .empty {
+      border: 1px dashed #afc3b6;
+      border-radius: 9px;
+      padding: 27px;
+      margin: 22px 0;
+      color: var(--muted);
+    }
+
+    .empty button {
+      margin-inline-start: 12px;
+    }
+
+    .verification {
+      border-top: 2px solid #6f8c7b;
+      padding-top: 23px;
+      margin-top: 45px;
+      scroll-margin-top: 18px;
+    }
+
+    .checks {
+      margin-top: 14px;
+      border-top: 1px solid var(--line);
+    }
+
+    .checks>div {
+      display: grid;
+      grid-template-columns: 132px minmax(0,1fr);
+      gap: 16px;
+      padding: 12px 4px;
+      border-bottom: 1px solid var(--line);
+    }
+
+    .checks dt {
+      font-weight: 700;
+    }
+
+    .checks dd {
+      color: #41574c;
+    }
+
+    .scope-note {
+      font-size: 13px;
+      color: var(--muted);
+      margin: 13px 0 0;
+    }
+
+    .footer {
+      border-top: 1px solid var(--line);
+      background: #eef2eb;
+      color: var(--muted);
+      font-size: 12px;
+    }
+
+    .footer .wrap {
+      min-height: 55px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .footer a {
+      text-decoration: none;
+    }
+
+    .js-only {
+      display: none;
+    }
+
+    html.js .js-only {
+      display: revert;
+    }
+
+    html.js .toolbar.js-only {
+      display: flex;
+    }
+
+    html.js .status-row.js-only {
+      display: flex;
+    }
+
+    html.js .print.js-only {
+      display: inline-flex;
+    }
+
+    @media(max-width:960px) {
+      .wrap {
+        width: calc(100% - 48px);
+      }
+      .layout {
+        grid-template-columns: 160px minmax(0,1fr);
+        gap: 25px;
+      }
+      .side-nav a {
+        font-size: 13px;
+        padding: 7px;
+      }
+      .filter {
+        padding-inline: 9px;
+      }
+      .hero-inner {
+        gap: 25px;
+      }
+    }
+
+    @media(max-width:760px) {
+      .wrap {
+        width: calc(100% - 32px);
+      }
+      .mast-inner {
+        min-height: 54px;
+      }
+      .hero-inner {
+        display: block;
+        padding: 28px 0;
+      }
+      .hero h1 {
+        font-size: 35px;
+      }
+      .hero-lead {
+        font-size: 14px;
+      }
+      .distribution {
+        padding: 15px 0 0;
+        margin: 17px 0 0;
+        border-left: 0;
+        border-top: 1px solid #4e7064;
+        display: grid;
+        grid-template-columns: 95px 1fr;
+        gap: 2px 14px;
+        align-items: center;
+      }
+      .dist-title {
+        grid-row: span 2;
+        font-size: 12px;
+        gap: 5px;
+      }
+      .dist-title strong {
+        font-size: 34px;
+      }
+      .segments {
+        height: 11px;
+        margin: 3px 0 6px;
+        gap: 2px;
+      }
+      .legend {
+        font-size: 11px;
+        gap: 11px;
+      }
+      .layout {
+        display: block;
+        padding-top: 22px;
+      }
+      .sidebar {
+        display: none;
+      }
+      .toolbar {
+        gap: 8px;
+      }
+      .search {
+        max-width: none;
+      }
+      .section {
+        margin: 22px 0 28px;
+      }
+      .finding-summary {
+        padding: 14px 12px;
+        gap: 9px;
+      }
+      .issue-title {
+        font-size: 15px;
+      }
+      .finding-body {
+        margin: 0 14px 15px;
+      }
+      .evidence {
+        display: block;
+      }
+      .method {
+        margin-right: 8px;
+      }
+      .checks>div {
+        grid-template-columns: 95px minmax(0,1fr);
+        gap: 8px;
+      }
+      .verification {
+        margin-top: 32px;
+      }
+      .crumb {
+        display: none;
+      }
+    }
+
+    @media(max-width:490px) {
+      .search {
+        flex-basis: 100%;
+      }
+      .status-row {
+        margin-top: 8px;
+      }
+      .hero-meta {
+        font-size: 12px;
+      }
+      .checks>div {
+        display: block;
+      }
+      .checks dt {
+        margin-bottom: 3px;
+      }
+      .footer .wrap {
+        min-height: 48px;
+      }
+      .finding-summary {
+        grid-template-columns: auto minmax(0,1fr) 12px;
+      }
+      .section-header {
+        gap: 6px;
+      }
+    }
+
+    @media print {
+      @page {
+        size: A4;
+        margin: 15mm 15mm 16mm;
+      }
+      html,body {
+        background: #fff;
+        color: #111;
+        font-size: 10pt;
+      }
+      .wrap {
+        width: 100%;
+        max-width: none;
+      }
+      .screen-only,.js-only,.sidebar,.footer,.skip,.chevron,.number,.distribution,.crumb {
+        display: none!important;
+      }
+      .mast {
+        border: 0;
+      }
+      .mast-inner {
+        min-height: 0;
+        padding: 0 0 5mm;
+      }
+      .mark {
+        display: none;
+      }
+      .product {
+        font-size: 12pt;
+      }
+      .hero {
+        color: #111;
+        background: #fff;
+        border-bottom: 2px solid #36574c;
+      }
+      .hero-inner {
+        display: block;
+        min-height: 0;
+        padding: 0 0 5mm;
+      }
+      .hero h1 {
+        font-size: 25pt;
+        margin: 2mm 0;
+      }
+      .hero-meta,.hero-lead {
+        color: #263c32;
+      }
+      .hero-lead {
+        font-size: 10pt;
+        max-width: none;
+      }
+      .layout {
+        display: block;
+        padding: 0;
+      }
+      .section,.verification {
+        display: block!important;
+        margin: 6mm 0 0;
+        padding: 0;
+      }
+      .section-header,.section-intro,.verification h2 {
+        break-after: avoid;
+      }
+      .section h2,.verification h2 {
+        font-size: 15pt;
+      }
+      .section-intro {
+        margin: 1mm 0 2mm;
+      }
+      .items {
+        overflow: visible;
+        border: 0;
+        border-radius: 0;
+      }
+      .finding,.finding[hidden] {
+        display: block!important;
+        break-inside: avoid;
+        border: 0;
+        border-top: 1px solid #bcc8be;
+      }
+      .finding-summary {
+        display: flex;
+        padding: 2.5mm 0 1mm;
+        gap: 2mm;
+      }
+      .badge {
+        border: 1px solid #a0afa6;
+        color: #202c23!important;
+        background: #fff!important;
+        min-width: 0;
+        padding: 0 1mm;
+        font-size: 8pt;
+      }
+      .issue-title {
+        font-size: 11pt;
+      }
+      .finding-body {
+        margin: 0 0 2mm;
+      }
+      .impact,.fix,.evidence,.source,.scope-note,.checks {
+        font-size: 9pt;
+      }
+      .fix {
+        margin: 1mm 0;
+        padding: 0;
+        border: 0;
+        background: #fff;
+      }
+      .fix strong,.method {
+        font-size: 9pt;
+      }
+      .source {
+        margin-top: 0;
+        color: #14382b;
+      }
+      .checks>div {
+        display: grid;
+        grid-template-columns: 28mm 1fr;
+        padding: 2mm 0;
+        break-inside: avoid;
+      }
+      .verification {
+        border-top: 1px solid #36574c;
+        padding-top: 3mm;
+      }
+      .empty,.empty[hidden] {
+        display: none!important;
+      }
+      details::details-content {
+        content-visibility: visible;
+        display: block;
+      }
+    }
+  </style>
+</head>
+<body id="top">
+  <a class="skip" href="#findings">跳至审查发现</a>
+  <header class="mast">
+    <div class="wrap mast-inner">
+      <div class="identity"><span class="mark" aria-hidden="true">E</span><span class="product">ElainaBot v2</span><span class="crumb">项目文档</span></div>
+      <button class="print js-only screen-only" id="print" type="button" title="打印全部 27 项发现"><span class="print-icon" aria-hidden="true"></span>打印完整报告</button>
+    </div>
+  </header>
+  <div class="hero">
+    <div class="wrap hero-inner">
+      <div>
+        <div class="hero-meta"><time datetime="2026-12-07">2026.12.07</time><i aria-hidden="true"></i><span>main @ 43fd58f</span></div>
+        <h1>框架审查报告</h1>
+        <p class="hero-lead">优先轮换 Nature 图床随源码分发的云密钥，恢复 QQ 网关的 TLS 证书校验，并取消管理面板的固定初始密码。</p>
+      </div>
+      <div class="distribution" aria-label="问题分布">
+        <p class="dist-title"><strong>27</strong><span>项发现</span></p>
+        <div class="segments" aria-hidden="true"><i class="p1-seg"></i><i class="p1-seg"></i><i class="p1-seg"></i><i class="p1-seg"></i><i class="p1-seg"></i><i class="p1-seg"></i><i class="p2-seg"></i><i class="p2-seg"></i><i class="p2-seg"></i><i class="p2-seg"></i><i class="p2-seg"></i><i class="p2-seg"></i><i class="p2-seg"></i><i class="p2-seg"></i><i class="p2-seg"></i><i class="p2-seg"></i><i class="p2-seg"></i><i class="p2-seg"></i><i class="p2-seg"></i><i class="p2-seg"></i><i class="p2-seg"></i><i class="p2-seg"></i><i class="p2-seg"></i><i class="p2-seg"></i><i class="p2-seg"></i><i class="p3-seg"></i><i class="p3-seg"></i></div>
+        <div class="legend"><span title="高优先级"><i class="dot p1-seg" aria-hidden="true"></i>P1 · 6</span><span title="常规修复"><i class="dot p2-seg" aria-hidden="true"></i>P2 · 19</span><span title="较低优先级"><i class="dot p3-seg" aria-hidden="true"></i>P3 · 2</span></div>
+      </div>
+    </div>
+  </div>
+  <div class="wrap layout">
+    <aside class="sidebar screen-only">
+      <div class="side-inner">
+        <p class="side-label">报告目录</p>
+        <nav class="side-nav" aria-label="问题分类">
+          <a href="#priority">优先处理<span class="nav-count">6</span></a>
+          <a href="#configuration">配置与隐私<span class="nav-count">4</span></a>
+          <a href="#runtime">消息与插件生命周期<span class="nav-count">6</span></a>
+          <a href="#storage">存储、统计与默认模块<span class="nav-count">8</span></a>
+          <a href="#deployment">启动、更新与部署<span class="nav-count">3</span></a>
+        </nav>
+        <div class="side-foot"><a href="#verification">验证结果与范围 ↓</a></div>
+      </div>
+    </aside>
+    <main class="main" id="findings">
+      <div class="toolbar js-only screen-only">
+        <div class="filters" role="group" aria-label="按优先级筛选">
+          <button type="button" class="filter" data-value="all" aria-pressed="true">全部</button>
+          <button type="button" class="filter" data-value="P1" aria-pressed="false">P1 高</button>
+          <button type="button" class="filter" data-value="P2" aria-pressed="false">P2 中</button>
+          <button type="button" class="filter" data-value="P3" aria-pressed="false">P3 低</button>
+        </div>
+        <label class="search"><span class="search-icon" aria-hidden="true"></span><input id="query" type="search" aria-label="搜索问题、文件或关键词" placeholder="搜索问题、文件或关键词"></label>
+      </div>
+      <div class="status-row js-only screen-only"><p class="status" id="result-status" role="status" aria-live="polite">显示 27 / 27 项</p><button class="text-btn" type="button" id="expand">展开当前结果</button></div>
+      <div class="empty screen-only" id="empty" hidden>没有找到匹配的问题。<button type="button" class="text-btn" id="reset">清除筛选</button></div>
+
+        <section class="section" id="priority" aria-labelledby="title-priority">
+          <div class="section-header"><h2 id="title-priority">优先处理</h2><span class="number">6 项</span></div>
+          <p class="section-intro">涉及云凭据、管理员权限、可执行代码、服务进程和机器人身份。</p>
+          <div class="items">
+            <details class="finding" id="modules-image-hosting-beds-nature-py-54" data-priority="P1" open>
+              <summary class="finding-summary"><span class="badge p1">P1</span><span class="issue-title">Nature 图床随源码分发共享云密钥</span><span class="chevron" aria-hidden="true"></span></summary>
+              <div class="finding-body">
+                <p class="impact">所有取得该版本源码的安装方都能获得同一组云存储签名凭据。停用本机模块后，已分发的副本仍然存在。</p>
+                <p class="fix"><strong>建议修复</strong>由凭据持有人撤销并轮换旧密钥，核对云端使用记录。改用每个部署独立的受限凭据或短期授权。</p>
+                <p class="evidence"><span class="method">调用链核对</span><span>定位链接指向上传签名逻辑。密钥当前有效性、权限范围和使用记录未经云端核实。</span></p>
+                <a class="source" href="../modules/image_hosting/beds/nature.py" target="_blank" rel="noopener" title="打开源码文件，行号见链接文字">modules/image_hosting/beds/nature.py:54–56</a>
+              </div>
+            </details>
+            <details class="finding" id="main-py-24" data-priority="P1">
+              <summary class="finding-summary"><span class="badge p1">P1</span><span class="issue-title">启动入口全局关闭 TLS 证书和主机名校验</span><span class="chevron" aria-hidden="true"></span></summary>
+              <div class="finding-body">
+                <p class="impact">QQ WebSocket 使用被替换的默认 TLS 上下文建立连接，随后发送机器人令牌。客户端无法可靠验证网关身份。</p>
+                <p class="fix"><strong>建议修复</strong>移除全局 TLS 替换，同时修复机器人信息接口中独立关闭校验的上下文。</p>
+                <p class="evidence"><span class="method">调用链核对</span><span>框架更新器查询官方文件摘要时单独创建 TLS 上下文。另一个显式关闭校验的位置在 web/tools/_bot/info.py。</span></p>
+                <a class="source" href="../main.py" target="_blank" rel="noopener" title="打开源码文件，行号见链接文字">main.py:24–30</a>
+              </div>
+            </details>
+            <details class="finding" id="config-settings-example-yaml-17" data-priority="P1">
+              <summary class="finding-summary"><span class="badge p1">P1</span><span class="issue-title">管理面板以固定初始密码监听所有 IPv4 接口</span><span class="chevron" aria-hidden="true"></span></summary>
+              <div class="finding-body">
+                <p class="impact">新安装会复制示例密码，使用该密码即可获得完整管理会话，弱密码提示发生在授权之后。仅修改示例 .env 的 ADMIN_PASSWORD 也不会覆盖 YAML 中的字面值。</p>
+                <p class="fix"><strong>建议修复</strong>首次启动时生成每个实例独有的凭据，或要求在本机完成初始化后再开放远程管理。</p>
+                <p class="evidence"><span class="method">调用链核对</span><span>外部可达范围还取决于端口映射、防火墙和反向代理。</span></p>
+                <a class="source" href="../config/settings.example.yaml" target="_blank" rel="noopener" title="打开源码文件，行号见链接文字">config/settings.example.yaml:17</a>
+              </div>
+            </details>
+            <details class="finding" id="web-tools-market-fetch-py-114" data-priority="P1">
+              <summary class="finding-summary"><span class="badge p1">P1</span><span class="issue-title">插件市场未验证镜像提供的可执行代码</span><span class="chevron" aria-hidden="true"></span></summary>
+              <div class="finding-body">
+                <p class="impact">市场清单和插件本体都可以通过第三方镜像下载。文件通过格式检查后即可安装并热加载，镜像替换的内容也可能被执行。</p>
+                <p class="fix"><strong>建议修复</strong>从独立可信来源取得固定提交及文件摘要或签名，验证通过后再启用插件。</p>
+                <p class="evidence"><span class="method">调用链核对</span><span>下载逻辑检查 ZIP 文件头，或排除返回 HTML 错误页的情况。</span></p>
+                <a class="source" href="../web/tools/_market/fetch.py" target="_blank" rel="noopener" title="打开源码文件，行号见链接文字">web/tools/_market/fetch.py:114–116</a>
+              </div>
+            </details>
+            <details class="finding" id="core-server-http-server-py-59" data-priority="P1">
+              <summary class="finding-summary"><span class="badge p1">P1</span><span class="issue-title">重启遇到端口冲突会强制终止无关进程</span><span class="chevron" aria-hidden="true"></span></summary>
+              <div class="finding-body">
+                <p class="impact">重启恢复按端口号扫描全机监听进程，随后直接终止命中的进程。其他服务使用同一端口时也会被选中。</p>
+                <p class="fix"><strong>建议修复</strong>仅停止可核实身份的旧实例。无法确认归属时报告占用地址和进程，交由部署方处理。</p>
+                <p class="evidence"><span class="method">调用链核对</span><span>该路径由重启恢复标记和地址占用共同触发。</span></p>
+                <a class="source" href="../core/server/http_server.py" target="_blank" rel="noopener" title="打开源码文件，行号见链接文字">core/server/http_server.py:59–62</a>
+              </div>
+            </details>
+            <details class="finding" id="web-tools-message-shared-py-84" data-priority="P1">
+              <summary class="finding-summary"><span class="badge p1">P1</span><span class="issue-title">选中的机器人离线后，面板会换账号执行操作</span><span class="chevron" aria-hidden="true"></span></summary>
+              <div class="finding-body">
+                <p class="impact">明确指定的 appid 不在线时，查找逻辑返回首个在线机器人。发消息、撤回和禁言都可能以错误账号向平台提交。</p>
+                <p class="fix"><strong>建议修复</strong>显式指定账号时必须精确匹配。账号不可用就返回错误，只有省略账号的调用才使用默认机器人。</p>
+                <p class="evidence"><span class="method">调用链核对</span><span>平台是否接受请求，还取决于替代账号对目标的权限。</span></p>
+                <a class="source" href="../web/tools/_message/shared.py" target="_blank" rel="noopener" title="打开源码文件，行号见链接文字">web/tools/_message/shared.py:84–86</a>
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <section class="section" id="configuration" aria-labelledby="title-configuration">
+          <div class="section-header"><h2 id="title-configuration">配置与隐私</h2><span class="number">4 项</span></div>
+          <p class="section-intro">配置保存、环境变量和消息日志。</p>
+          <div class="items">
+            <details class="finding" id="core-base-config-py-184" data-priority="P2">
+              <summary class="finding-summary"><span class="badge p2">P2</span><span class="issue-title">修改配置会把环境密钥写回 YAML 明文</span><span class="chevron" aria-hidden="true"></span></summary>
+              <div class="finding-body">
+                <p class="impact">配置缓存已经展开环境变量。切换一个机器人的启用状态会重写整份配置，面板编辑器也会把展开后的值交给前端保存。</p>
+                <p class="fix"><strong>建议修复</strong>保留未插值的配置树，只更新目标字段，仅在运行时生成解析视图。</p>
+                <p class="evidence"><span class="method">离线验证</span><span>临时 YAML 中的虚构环境变量占位符在保存后消失，后续环境变量轮换无法更新该值。</span></p>
+                <a class="source" href="../core/base/config.py" target="_blank" rel="noopener" title="打开源码文件，行号见链接文字">core/base/config.py:184–188</a>
+              </div>
+            </details>
+            <details class="finding" id="core-base-config-py-358" data-priority="P2">
+              <summary class="finding-summary"><span class="badge p2">P2</span><span class="issue-title">配置写盘失败仍向面板返回成功</span><span class="chevron" aria-hidden="true"></span></summary>
+              <div class="finding-body">
+                <p class="impact">文件替换失败后，内存中的启停状态已经改变，接口仍可返回成功。下一次重启会恢复磁盘中的旧值。</p>
+                <p class="fix"><strong>建议修复</strong>成功写入并替换文件后再切换缓存。将写入失败传给调用方。</p>
+                <p class="evidence"><span class="method">离线验证</span><span>模拟拒绝文件替换，返回值为成功，内存显示停用，磁盘仍显示启用。</span></p>
+                <a class="source" href="../core/base/config.py" target="_blank" rel="noopener" title="打开源码文件，行号见链接文字">core/base/config.py:358–363</a>
+              </div>
+            </details>
+            <details class="finding" id="core-message-sender-log-py-159" data-priority="P2">
+              <summary class="finding-summary"><span class="badge p2">P2</span><span class="issue-title">关闭原始消息记录后，发送失败仍保存完整事件</span><span class="chevron" aria-hidden="true"></span></summary>
+              <div class="finding-body">
+                <p class="impact">回复出错时，原始入站事件和完整发送载荷会写入错误记录，并推送到 Web 面板，绕过 logging.record_raw_message 开关。</p>
+                <p class="fix"><strong>建议修复</strong>在构造错误记录前检查日志开关。关闭时保留错误码和排障所需的最少字段。</p>
+                <p class="evidence"><span class="method">调用链核对</span><span>已跟踪错误上报到 SQLite 和 Web 回调的路径。</span></p>
+                <a class="source" href="../core/message/_sender_log.py" target="_blank" rel="noopener" title="打开源码文件，行号见链接文字">core/message/_sender_log.py:159–164</a>
+              </div>
+            </details>
+            <details class="finding" id="web-tools-plugin-mgr-config-py-181" data-priority="P2">
+              <summary class="finding-summary"><span class="badge p2">P2</span><span class="issue-title">保存带注释的插件 YAML 会改变字段类型</span><span class="chevron" aria-hidden="true"></span></summary>
+              <div class="finding-body">
+                <p class="impact">自制序列化器在恢复注释时重新构造 YAML。文本、布尔值和空映射可能变成与输入不同的类型，随后插件会热重载。</p>
+                <p class="fix"><strong>建议修复</strong>使用保留类型的序列化方式。替换文件前重新解析最终文本，并与提交的结构和值比较。</p>
+                <p class="evidence"><span class="method">离线验证</span><span>实际转换结果包括字符串 “001” 变为整数 1、字符串 “false” 变为布尔值、空映射变为 null。</span></p>
+                <a class="source" href="../web/tools/_plugin_mgr/config.py" target="_blank" rel="noopener" title="打开源码文件，行号见链接文字">web/tools/_plugin_mgr/config.py:181–184</a>
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <section class="section" id="runtime" aria-labelledby="title-runtime">
+          <div class="section-header"><h2 id="title-runtime">消息与插件生命周期</h2><span class="number">6 项</span></div>
+          <p class="section-intro">事件处理并发、网络重试、热重载和交互应答。</p>
+          <div class="items">
+            <details class="finding" id="core-plugin-dispatch-py-307" data-priority="P2">
+              <summary class="finding-summary"><span class="badge p2">P2</span><span class="issue-title">慢插件可以让在途任务持续积压</span><span class="chevron" aria-hidden="true"></span></summary>
+              <div class="finding-body">
+                <p class="impact">普通消息的处理链进入后台后，dispatch 就会返回。WebSocket 工作线程数没有限制仍在运行的插件任务，接收队列也没有容量上限。</p>
+                <p class="fix"><strong>建议修复</strong>分别限制队列容量和实际在途的处理链数量，并定义满载时的等待或拒绝策略。</p>
+                <p class="evidence"><span class="method">离线验证</span><span>顺序等待四次分发返回后，四个模拟插件任务仍同时等待。生产负载下的内存峰值未经测量。</span></p>
+                <a class="source" href="../core/plugin/_dispatch.py" target="_blank" rel="noopener" title="打开源码文件，行号见链接文字">core/plugin/_dispatch.py:307–313</a>
+              </div>
+            </details>
+            <details class="finding" id="core-message-http-py-137" data-priority="P2">
+              <summary class="finding-summary"><span class="badge p2">P2</span><span class="issue-title">响应超时会重发缺少幂等保护的创建请求</span><span class="chevron" aria-hidden="true"></span></summary>
+              <div class="finding-body">
+                <p class="impact">HTTP 层对不同方法共用重试策略。若平台已创建面板但响应丢失，重发相同 POST 可能产生第二个面板。</p>
+                <p class="fix"><strong>建议修复</strong>按操作区分重试策略，仅自动重试可安全重复的操作，或为创建请求加幂等保护。</p>
+                <p class="evidence"><span class="method">离线验证</span><span>模拟一次读取响应超时，观察到两次完全相同的创建面板请求。</span></p>
+                <a class="source" href="../core/message/_http.py" target="_blank" rel="noopener" title="打开源码文件，行号见链接文字">core/message/_http.py:137–145</a>
+              </div>
+            </details>
+            <details class="finding" id="core-bot-registry-py-239" data-priority="P2">
+              <summary class="finding-summary"><span class="badge p2">P2</span><span class="issue-title">在线修改 WebSocket 网关和重连策略不生效</span><span class="chevron" aria-hidden="true"></span></summary>
+              <div class="finding-body">
+                <p class="impact">热更新只比较频道事件订阅开关。自定义网关、重连间隔、最大重连次数和客户端标识被更新后，运行中的连接仍保留旧值。</p>
+                <p class="fix"><strong>建议修复</strong>比较构建连接所用的完整配置，关键字段变化时重新创建客户端。</p>
+                <p class="evidence"><span class="method">离线验证</span><span>仅保存新网关后，机器人配置已有新值，实际客户端仍使用旧地址。</span></p>
+                <a class="source" href="../core/bot/registry.py" target="_blank" rel="noopener" title="打开源码文件，行号见链接文字">core/bot/registry.py:239–248</a>
+              </div>
+            </details>
+            <details class="finding" id="core-plugin-loader-py-219" data-priority="P2">
+              <summary class="finding-summary"><span class="badge p2">P2</span><span class="issue-title">手动重载能重新激活已停用的包式插件</span><span class="chevron" aria-hidden="true"></span></summary>
+              <div class="finding-body">
+                <p class="impact">启动时会检查禁用标记，普通重载直接进入包式加载。界面仍显示停用，插件却可以重新处理消息。</p>
+                <p class="fix"><strong>建议修复</strong>让所有普通加载和重载入口遵守禁用标记，显式启用时才恢复处理器。</p>
+                <p class="evidence"><span class="method">离线验证</span><span>使用临时插件，重载后处理器从 0 个变为 1 个，持久化禁用状态仍为真。</span></p>
+                <a class="source" href="../core/plugin/_loader.py" target="_blank" rel="noopener" title="打开源码文件，行号见链接文字">core/plugin/_loader.py:219–222</a>
+              </div>
+            </details>
+            <details class="finding" id="core-plugin-loader-py-129" data-priority="P2">
+              <summary class="finding-summary"><span class="badge p2">P2</span><span class="issue-title">删除最后一个插件源文件后，旧命令仍可执行</span><span class="chevron" aria-hidden="true"></span></summary>
+              <div class="finding-body">
+                <p class="impact">文件监视器发现删除，但加载器发现目录或源码缺失时直接返回。重载可以报告成功并保留旧处理器。</p>
+                <p class="fix"><strong>建议修复</strong>区分更新过程中的短暂缺失与持续删除。确认删除时卸载处理器，并返回准确的重载结果。</p>
+                <p class="evidence"><span class="method">离线验证</span><span>删除临时插件最后一个源文件，监视器报告变更，重载后旧处理器仍然存在。</span></p>
+                <a class="source" href="../core/plugin/_loader.py" target="_blank" rel="noopener" title="打开源码文件，行号见链接文字">core/plugin/_loader.py:129–135</a>
+              </div>
+            </details>
+            <details class="finding" id="core-message-event-py-486" data-priority="P2">
+              <summary class="finding-summary"><span class="badge p2">P2</span><span class="issue-title">同步交互插件调整应答超时时会抛异常</span><span class="chevron" aria-hidden="true"></span></summary>
+              <div class="finding-body">
+                <p class="impact">同步处理器在线程池中运行，set_ack_timeout 却从当前线程获取 asyncio 事件循环，处理器可能提前退出并返回默认应答。</p>
+                <p class="fix"><strong>建议修复</strong>将计时器的创建和调整线程安全地投递到所属事件循环。</p>
+                <p class="evidence"><span class="method">离线验证</span><span>同步处理器调用 set_ack_timeout 时抛出 RuntimeError，提示当前线程没有运行中的事件循环。</span></p>
+                <a class="source" href="../core/message/event.py" target="_blank" rel="noopener" title="打开源码文件，行号见链接文字">core/message/event.py:486–490</a>
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <section class="section" id="storage" aria-labelledby="title-storage">
+          <div class="section-header"><h2 id="title-storage">存储、统计与默认模块</h2><span class="number">8 项</span></div>
+          <p class="section-intro">统计补算、多机器人日志、订阅授权、好友状态和图床结果。</p>
+          <div class="items">
+            <details class="finding" id="core-storage-statistics-py-103" data-priority="P2">
+              <summary class="finding-summary"><span class="badge p2">P2</span><span class="issue-title">跨过统计窗口停机后会漏算历史消息</span><span class="chevron" aria-hidden="true"></span></summary>
+              <div class="finding-body">
+                <p class="impact">启动补算只检查昨天。隔日恢复时，更早且尚未处理的日志即使仍在磁盘上，也不会自动计入累计统计。原始日志到期后缺口将无法补回。</p>
+                <p class="fix"><strong>建议修复</strong>扫描保留期内已结束且没有 processed 标记的日期，逐日补算。</p>
+                <p class="evidence"><span class="method">调用链核对</span><span>此项影响用户和群累计统计。</span></p>
+                <a class="source" href="../core/storage/statistics.py" target="_blank" rel="noopener" title="打开源码文件，行号见链接文字">core/storage/statistics.py:103–112</a>
+              </div>
+            </details>
+            <details class="finding" id="web-api-py-372" data-priority="P2">
+              <summary class="finding-summary"><span class="badge p2">P2</span><span class="issue-title">不同机器人的最近日志按各库自增 ID 混排</span><span class="chevron" aria-hidden="true"></span></summary>
+              <div class="finding-body">
+                <p class="impact">不同机器人使用独立数据库。高流量机器人的旧记录，可能将另一个机器人刚发生的消息或生命周期事件挤出最近 50 条。</p>
+                <p class="fix"><strong>建议修复</strong>合并时按时间戳排序，用 appid 和本地 ID 稳定处理同一时间的记录。</p>
+                <p class="evidence"><span class="method">调用链核对</span><span>各库内部的自增 ID 只表示该库的写入次序。</span></p>
+                <a class="source" href="../web/api.py" target="_blank" rel="noopener" title="打开源码文件，行号见链接文字">web/api.py:372–373</a>
+              </div>
+            </details>
+            <details class="finding" id="core-bot-event-py-590" data-priority="P2">
+              <summary class="finding-summary"><span class="badge p2">P2</span><span class="issue-title">单次订阅在标准事件路径中被记为永久订阅</span><span class="chevron" aria-hidden="true"></span></summary>
+              <div class="finding-body">
+                <p class="impact">框架记录订阅事件时没有传入单次模板集合。存储层将其作为永久订阅，示例插件成功发送后，本地仍会尝试再次使用同一授权。</p>
+                <p class="fix"><strong>建议修复</strong>在入库时明确模板类型，按单次授权的消费结果更新状态。</p>
+                <p class="evidence"><span class="method">调用链核对</span><span>已核对订阅事件、存储默认值与示例插件的消费逻辑。</span></p>
+                <a class="source" href="../core/bot/event.py" target="_blank" rel="noopener" title="打开源码文件，行号见链接文字">core/bot/event.py:590–593</a>
+              </div>
+            </details>
+            <details class="finding" id="core-bot-event-py-578" data-priority="P2">
+              <summary class="finding-summary"><span class="badge p2">P2</span><span class="issue-title">删除好友事件没有更新当前好友状态</span><span class="chevron" aria-hidden="true"></span></summary>
+              <div class="finding-body">
+                <p class="impact">添加好友会写入 members，删除好友只记录生命周期日志。面板好友数仍包含已删除用户，图床也可能选中这些用户作为发送目标。</p>
+                <p class="fix"><strong>建议修复</strong>持久化好友的有效状态，并在计数与选择目标时过滤已删除用户。</p>
+                <p class="evidence"><span class="method">调用链核对</span><span>面板的当前好友数直接统计 members 表的行数。</span></p>
+                <a class="source" href="../core/bot/event.py" target="_blank" rel="noopener" title="打开源码文件，行号见链接文字">core/bot/event.py:578–579</a>
+              </div>
+            </details>
+            <details class="finding" id="modules-image-hosting-beds-cos-py-145" data-priority="P2">
+              <summary class="finding-summary"><span class="badge p2">P2</span><span class="issue-title">COS 对象键碰撞可能覆盖其他图片</span><span class="chevron" aria-hidden="true"></span></summary>
+              <div class="finding-body">
+                <p class="impact">单段自定义目录被丢弃。默认路径只有秒级精度，同一用户同秒上传同名、同尺寸图片，也可能写到同一个对象。</p>
+                <p class="fix"><strong>建议修复</strong>按目录语义拼接自定义路径，为默认对象键加入唯一标识。</p>
+                <p class="evidence"><span class="method">离线验证</span><span>调用实际键生成函数，reports 和 avatars 两个不同目录得到了相同对象键。</span></p>
+                <a class="source" href="../modules/image_hosting/beds/cos.py" target="_blank" rel="noopener" title="打开源码文件，行号见链接文字">modules/image_hosting/beds/cos.py:145–152</a>
+              </div>
+            </details>
+            <details class="finding" id="modules-image-hosting-beds-qq-channel-py-65" data-priority="P2">
+              <summary class="finding-summary"><span class="badge p2">P2</span><span class="issue-title">QQ 频道图床把上传失败当作成功</span><span class="chevron" aria-hidden="true"></span></summary>
+              <div class="finding-body">
+                <p class="impact">上传请求的响应被丢弃，函数直接根据本地文件计算图片地址。统一上传流程因此停止尝试备用图床。</p>
+                <p class="fix"><strong>建议修复</strong>检查 HTTP 状态和平台错误码，通过后再返回图片地址。</p>
+                <p class="evidence"><span class="method">离线验证</span><span>模拟平台返回 HTTP 403，实际函数仍返回了图片 URL。</span></p>
+                <a class="source" href="../modules/image_hosting/beds/qq_channel.py" target="_blank" rel="noopener" title="打开源码文件，行号见链接文字">modules/image_hosting/beds/qq_channel.py:65–72</a>
+              </div>
+            </details>
+            <details class="finding" id="core-bot-event-py-721" data-priority="P3">
+              <summary class="finding-summary"><span class="badge p3">P3</span><span class="issue-title">新用户欢迎消息可能报错人数</span><span class="chevron" aria-hidden="true"></span></summary>
+              <div class="finding-body">
+                <p class="impact">用户档案先进入异步写入队列，欢迎消息随即查询总人数，结果可能遗漏刚加入的用户。</p>
+                <p class="fix"><strong>建议修复</strong>在确认完成新增的同一事务中取得人数，再生成欢迎消息。</p>
+                <p class="evidence"><span class="method">离线验证</span><span>临时 SQLite 已有一位用户时，第二位收到的欢迎消息仍称其为第 1 位。</span></p>
+                <a class="source" href="../core/bot/event.py" target="_blank" rel="noopener" title="打开源码文件，行号见链接文字">core/bot/event.py:721–726</a>
+              </div>
+            </details>
+            <details class="finding" id="plugins-system-app-stats-py-413" data-priority="P3">
+              <summary class="finding-summary"><span class="badge p3">P3</span><span class="issue-title">日活报告归档后丢失活跃用户排行</span><span class="chevron" aria-hidden="true"></span></summary>
+              <div class="finding-body">
+                <p class="impact">归档程序把 top_users 写入 user_stats_detail，历史报告却从 message_stats_detail 读取，当天可见的排行在归档后变为空。</p>
+                <p class="fix"><strong>建议修复</strong>从用户统计字段读取排行，并覆盖一次归档前后的同日数据对照。</p>
+                <p class="evidence"><span class="method">调用链核对</span><span>已核对归档写入字段和历史报告读取字段。</span></p>
+                <a class="source" href="../plugins/system/app/stats.py" target="_blank" rel="noopener" title="打开源码文件，行号见链接文字">plugins/system/app/stats.py:413</a>
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <section class="section" id="deployment" aria-labelledby="title-deployment">
+          <div class="section-header"><h2 id="title-deployment">启动、更新与部署</h2><span class="number">3 项</span></div>
+          <p class="section-intro">容器重建后的版本识别、启动器探测和升级通知。</p>
+          <div class="items">
+            <details class="finding" id="web-tools-updater-framework-py-243" data-priority="P2">
+              <summary class="finding-summary"><span class="badge p2">P2</span><span class="issue-title">Docker 重建后，显示版本可能领先于运行代码</span><span class="chevron" aria-hidden="true"></span></summary>
+              <div class="finding-body">
+                <p class="impact">默认部署中，面板自更新把核心代码写到容器可写层，版本号却进入持久化的 data/version.json。用原镜像重建后，旧代码可能配上新版本号。</p>
+                <p class="fix"><strong>建议修复</strong>从运行镜像读取构建版本，或让这种部署通过替换镜像完成升级。</p>
+                <p class="evidence"><span class="method">调用链核对</span><span>依据仓库默认挂载、更新写入和版本检查逻辑判断。未实际重建容器。</span></p>
+                <a class="source" href="../web/tools/_updater/framework.py" target="_blank" rel="noopener" title="打开源码文件，行号见链接文字">web/tools/_updater/framework.py:243–246</a>
+              </div>
+            </details>
+            <details class="finding" id="start-sh-470" data-priority="P2">
+              <summary class="finding-summary"><span class="badge p2">P2</span><span class="issue-title">启动器会将同端口的其他网站认作已运行的框架</span><span class="chevron" aria-hidden="true"></span></summary>
+              <div class="finding-body">
+                <p class="impact">Windows 和 Linux 启动器只检查 /web/ 是否返回成功状态。其他站点若也返回页面，启动器会成功退出，机器人实际没有启动。</p>
+                <p class="fix"><strong>建议修复</strong>校验框架健康响应中的产品或实例标识，并区分端口占用与框架已运行。</p>
+                <p class="evidence"><span class="method">调用链核对</span><span>Windows 对应逻辑在 start.bat 第 941 行。</span></p>
+                <a class="source" href="../start.sh" target="_blank" rel="noopener" title="打开源码文件，行号见链接文字">start.sh:470–472</a>
+              </div>
+            </details>
+            <details class="finding" id="core-services-auto-update-py-70" data-priority="P2">
+              <summary class="finding-summary"><span class="badge p2">P2</span><span class="issue-title">自动更新通知发送失败仍会删除待通知记录</span><span class="chevron" aria-hidden="true"></span></summary>
+              <div class="finding-body">
+                <p class="impact">send_to_user 通过返回值表示平台拒绝，通知逻辑只检查异常。重启后的完成通知可能被错误地确认已送达。</p>
+                <p class="fix"><strong>建议修复</strong>读取发送结果，仅在确认成功后删除待通知文件。</p>
+                <p class="evidence"><span class="method">离线验证</span><span>模拟平台拒绝发送后，待通知文件仍被删除。</span></p>
+                <a class="source" href="../core/services/auto_update.py" target="_blank" rel="noopener" title="打开源码文件，行号见链接文字">core/services/auto_update.py:70–73</a>
+              </div>
+            </details>
+          </div>
+        </section>
+
+      <section class="verification" id="verification" aria-labelledby="verification-title">
+        <h2 id="verification-title">验证结果与范围</h2>
+        <dl class="checks">
+          <div><dt>审查基线</dt><dd><code>main @ 43fd58f</code>，含审查时工作区中 <code>core/server/http_server.py</code> 和 <code>web/setup.py</code> 两处已有改动。</dd></div>
+          <div><dt>Python 源码</dt><dd>167 个文件通过语法编译，Ruff 通过。按项目配置运行 mypy，145 个文件通过。</dd></div>
+          <div><dt>功能回归</dt><dd>在隔离副本中选取 <code>ci-assets</code> 的 269 个测试，全部通过。覆盖配置、事件、消息发送、插件生命周期、日志、面板 API 和更新回滚等路径。</dd></div>
+          <div><dt>前端发布物</dt><dd>26 个 JavaScript 文件通过语法检查，面板入口引用的静态资源均存在。</dd></div>
+          <div><dt>依赖公告</dt><dd>按 <code>requirements.lock</code> 中的包名和精确版本查询 23 项，本次返回 0 条匹配公告。范围限于该锁文件。<a href="https://google.github.io/osv.dev/post-v1-querybatch/" target="_blank" rel="noopener noreferrer">OSV 批量查询说明 ↗</a></dd></div>
+          <div><dt>运行验证边界</dt><dd>离线验证使用临时文件、临时 SQLite 和模拟平台响应。真实 QQ 收发、云端权限、Docker 实际重建和生产负载未经端到端验证。</dd></div>
+        </dl>
+        <p class="scope-note">源码链接指向本地仓库文件，行号以本次审查的工作区为准。</p>
+      </section>
+    </main>
+  </div>
+  <footer class="footer screen-only"><div class="wrap"><span>ElainaBot v2 · 框架审查</span><a href="#top">返回顶部 ↑</a></div></footer>
+  <script>(() => {
+  'use strict';
+  const sections = [...document.querySelectorAll('.section')];
+  const findings = [...document.querySelectorAll('.finding')];
+  const buttons = [...document.querySelectorAll('.filter')];
+  const nav = [...document.querySelectorAll('.side-nav a')];
+  const search = document.querySelector('#query');
+  const status = document.querySelector('#result-status');
+  const expand = document.querySelector('#expand');
+  const empty = document.querySelector('#empty');
+  const normalize = value => value.normalize('NFKC').toLowerCase().trim();
+  const index = findings.map(el => ({
+    el,
+    text: normalize(el.textContent + ' ' + el.closest('section').querySelector('h2').textContent)
+  }));
+  let priority = 'all';
+  let printSnapshot = null;
+
+  function updateExpand() {
+    const visible = findings.filter(el => !el.hidden);
+    const allOpen = visible.length > 0 && visible.every(el => el.open);
+    expand.textContent = allOpen ? '收起当前结果' : '展开当前结果';
+    expand.hidden = !visible.length;
+  }
+
+  function markNav() {
+    const visible = nav.filter(link => !link.hidden);
+    const active = visible.filter(link =>
+      document.querySelector(link.hash).getBoundingClientRect().top <= 110
+    ).at(-1) || visible[0];
+    for (const link of nav) {
+      if (link === active) link.setAttribute('aria-current', 'location');
+      else link.removeAttribute('aria-current');
+    }
+  }
+
+  function filter() {
+    const tokens = normalize(search.value).split(/\s+/).filter(Boolean);
+    let count = 0;
+    for (const {el, text} of index) {
+      const match = (priority === 'all' || el.dataset.priority === priority) && tokens.every(t => text.includes(t));
+      el.hidden = !match;
+      if (match) count++;
+    }
+    for (const section of sections) {
+      const shown = section.querySelectorAll('.finding:not([hidden])').length;
+      section.hidden = shown === 0;
+      section.querySelector('.number').textContent = shown + ' 项';
+      const link = nav.find(a => a.hash === '#' + section.id);
+      link.hidden = section.hidden;
+      link.querySelector('.nav-count').textContent = String(shown);
+    }
+    for (const button of buttons) button.setAttribute('aria-pressed', String(button.dataset.value === priority));
+    status.textContent = '显示 ' + count + ' / ' + findings.length + ' 项';
+    empty.hidden = count > 0;
+    updateExpand();
+    markNav();
+  }
+
+  for (const button of buttons) button.addEventListener('click', () => {
+    priority = button.dataset.value;
+    filter();
+  });
+  search.addEventListener('input', filter);
+  document.querySelector('#reset').addEventListener('click', () => {
+    priority = 'all';
+    search.value = '';
+    filter();
+    search.focus();
+  });
+  expand.addEventListener('click', () => {
+    const visible = findings.filter(el => !el.hidden);
+    const next = !visible.every(el => el.open);
+    for (const el of visible) el.open = next;
+    updateExpand();
+  });
+  for (const el of findings) el.addEventListener('toggle', updateExpand);
+  document.querySelector('#print').addEventListener('click', () => window.print());
+  window.addEventListener('beforeprint', () => {
+    if (printSnapshot) return;
+    printSnapshot = findings.map(el => el.open);
+    for (const section of sections) section.hidden = false;
+    for (const el of findings) { el.hidden = false; el.open = true; }
+  });
+  window.addEventListener('afterprint', () => {
+    if (!printSnapshot) return;
+    findings.forEach((el, i) => { el.open = printSnapshot[i]; });
+    printSnapshot = null;
+    filter();
+  });
+  let scrollPending = false;
+  window.addEventListener('scroll', () => {
+    if (scrollPending || printSnapshot) return;
+    scrollPending = true;
+    requestAnimationFrame(() => { markNav(); scrollPending = false; });
+  }, {passive: true});
+  function openHash() {
+    const target = document.getElementById(location.hash.slice(1));
+    if (!target || !target.matches('details.finding')) return;
+    if (target.hidden) {
+      priority = 'all';
+      search.value = '';
+      filter();
+    }
+    target.open = true;
+    target.scrollIntoView();
+  }
+  window.addEventListener('hashchange', openHash);
+  document.documentElement.classList.add('js');
+  filter();
+  openHash();
+})();</script>
+</body>
+</html>

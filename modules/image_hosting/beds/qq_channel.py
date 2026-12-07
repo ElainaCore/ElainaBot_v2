@@ -1,9 +1,6 @@
 """QQ频道图床"""
 
-import contextlib
 import hashlib
-import os
-import tempfile
 
 from ._common import BaseBed, detect_mime, run_sync
 
@@ -49,30 +46,28 @@ class Bed(BaseBed):
         return await run_sync(self._upload_sync, image_data, channel_id, access_token, token_manager.api_base)
 
     def _upload_sync(self, image_data, channel_id, access_token, api_base):
-        md5hash = hashlib.md5(image_data).hexdigest().upper()
-        temp_path = None
         try:
+            import httpx
+
             mime_type = detect_mime(image_data)
             ext = mime_type.split('/')[-1] if '/' in mime_type else 'jpg'
-
-            with tempfile.NamedTemporaryFile(delete=False, suffix=f'.{ext}') as f:
-                f.write(image_data)
-                temp_path = f.name
-
-            import httpx
-            with open(temp_path, 'rb') as fp:
-                files = {'file_image': (f'image.{ext}', fp, mime_type)}
-                httpx.post(
-                    f'{api_base}/channels/{channel_id}/messages',
-                    files=files,
-                    data={'msg_id': '1'},
-                    headers={'Authorization': f'QQBot {access_token}'},
-                    timeout=30)
-
+            response = httpx.post(
+                f'{api_base}/channels/{channel_id}/messages',
+                files={'file_image': (f'image.{ext}', image_data, mime_type)},
+                data={'msg_id': '1'},
+                headers={'Authorization': f'QQBot {access_token}'},
+                timeout=30)
+            if not 200 <= response.status_code < 300:
+                return (False, f'QQ频道上传失败 (HTTP {response.status_code})')
+            result = response.json()
+            if not isinstance(result, dict):
+                return (False, 'QQ频道上传响应格式错误')
+            for key in ('code', 'err_code'):
+                if key in result and str(result[key]) != '0':
+                    return (False, f'QQ频道上传失败 ({result[key]}): {result.get("message", "")}')
+            if response.status_code == 202 or not result.get('id'):
+                return (False, 'QQ频道未确认图片上传')
+            md5hash = hashlib.md5(image_data).hexdigest().upper()
             return f'https://gchat.qpic.cn/qmeetpic/0/0-0-{md5hash}/0'
         except Exception as e:
             return (False, str(e))
-        finally:
-            if temp_path and os.path.exists(temp_path):
-                with contextlib.suppress(Exception):
-                    os.unlink(temp_path)

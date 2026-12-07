@@ -7,11 +7,14 @@ import logging
 
 from aiohttp import web
 
+from core.base.metrics import counter
 from core.base.sign import verify_and_respond, verify_event_signature
 from core.base.tasks import spawn
 from core.message.event import Event
 
 log = logging.getLogger('ElainaBot.webhook')
+_MAX_INFLIGHT = 256  # 每个机器人单独计算，普通消息与交互各用一组名额。
+_DRAIN_TIMEOUT = 5
 
 
 def _log_webhook_error(ctx):
@@ -42,6 +45,59 @@ class WebhookHandler:
         self._on_event = on_event
         self._on_event_received = on_event_received
         self._on_error = on_error or _log_webhook_error
+        self._pending = {}
+        self._retiring = set()
+        self._closing = False
+
+    def _finished(self, key, interaction, task):
+        pending = self._pending[key]
+        pending.discard(task)
+        if not pending:
+            del self._pending[key]
+        if interaction is not None:
+            _finish_interaction(interaction, task)
+        elif not task.cancelled() and (err := task.exception()) is not None:
+            self._on_error({'appid': key[0], 'source': 'Webhook', 'error': err})
+
+    def owns_task(self, task):
+        return any(task in tasks for tasks in self._pending.values())
+
+    async def _deliver(self, event, pending):
+        # eager 工厂在 create_task 返回之前执行插件；先登记才能安全地从插件触发热停机。
+        pending.add(asyncio.current_task())
+        await self._on_event(event)
+
+    def activate(self, appid):
+        self._retiring.discard(appid)
+
+    async def drain(self, appid=None, *, retire=False):
+        """停服或移除机器人前，先让已接收的回调使用其原有 sender 和存储完成。"""
+        pending = {
+            task for (aid, _), tasks in self._pending.items()
+            if appid is None or aid == appid
+            for task in tasks
+        }
+        if asyncio.current_task() in pending:
+            raise RuntimeError('当前 Webhook 回调完成后才能停止其机器人')
+        if appid is None:
+            self._closing = True
+        else:
+            self._retiring.add(appid)
+        try:
+            if not pending:
+                return
+            _, remaining = await asyncio.wait(pending, timeout=_DRAIN_TIMEOUT)
+            if remaining:
+                log.warning('停止 %s 时有 %d 个已接收的 Webhook 回调超过宽限期，将取消', appid or '全部机器人', len(remaining))
+                counter('webhook_shutdown_cancelled', len(remaining))
+                for task in remaining:
+                    task.cancel()
+                _, unfinished = await asyncio.wait(remaining, timeout=_DRAIN_TIMEOUT)
+                if unfinished:
+                    raise RuntimeError(f'{len(unfinished)} 个 Webhook 回调尚未退出，保留机器人资源')
+        finally:
+            if not retire:
+                self._retiring.discard(appid)
 
     async def handle(self, request: web.Request) -> web.Response:
         raw_body = await request.read()
@@ -78,6 +134,10 @@ class WebhookHandler:
 
         # 事件构造与分发
         is_interaction = body.get('t') == 'INTERACTION_CREATE'
+        key = appid, is_interaction
+        if self._closing or appid in self._retiring or len(self._pending.get(key, ())) >= _MAX_INFLIGHT:
+            counter('webhook_busy')
+            return web.json_response({'error': 'event handlers busy'}, status=503, headers={'Retry-After': '1'})
 
         try:
             event = Event.from_webhook({**request.headers, 'X-Bot-Appid': appid}, body)
@@ -89,15 +149,15 @@ class WebhookHandler:
             if is_interaction:
                 # 启动 ACK 倒计时, 分发结束后用插件设置的 code 兜底/返回
                 event.start_ack_countdown()
-                task = spawn(self._on_event(event))
-                task.add_done_callback(functools.partial(_finish_interaction, event))
-            else:
-                spawn(self._on_event(event))
+            pending = self._pending.setdefault(key, set())
+            task = spawn(self._deliver(event, pending))
+            pending.add(task)  # 普通工厂在 handle 返回以后才首次执行 _deliver。
+            task.add_done_callback(functools.partial(self._finished, key, event if is_interaction else None))
         except Exception as e:
             self._on_error({'appid': appid, 'source': 'Webhook', 'error': e})
             if is_interaction:
                 return web.json_response({'op': 12, 'code': 0})
-            return web.json_response({})
+            return web.json_response({'error': 'event dispatch failed'}, status=500)
 
         # 交互事件: 等待插件设置 code (或分发结束/超时), 随 op12 ACK 返回
         if is_interaction:

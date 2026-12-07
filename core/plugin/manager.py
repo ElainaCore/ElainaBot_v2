@@ -20,6 +20,7 @@ class PluginManager(_LoaderMixin, _WatcherMixin, _DispatchMixin, _BlacklistMixin
     """插件管理器 — 通过 Mixin 组合加载/分发/监视/黑名单/机器人绑定能力"""
 
     def __init__(self, plugins_dir='plugins', bot_appid=''):
+        super().__init__()
         self._dir = os.path.abspath(plugins_dir)
         self._appid = str(bot_appid)
         self._plugins = OrderedDict()
@@ -33,6 +34,7 @@ class PluginManager(_LoaderMixin, _WatcherMixin, _DispatchMixin, _BlacklistMixin
         self._lock = asyncio.Lock()
         self._base_dir = os.path.dirname(self._dir)
         self._file_mtimes = {}
+        self._missing_sources: set[str] = set()
         self._watcher_task = None
         self._watcher_running = False
         self._load_plugin_bots()
