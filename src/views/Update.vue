@@ -34,12 +34,13 @@ const stageLabel = computed(() => STAGE_MAP[progress.value.stage] || progress.va
 const statusText = computed(() => {
   if (checking.value) return '检查中'
   if (!check.value) return '未检查'
+  if (check.value.error) return '检查失败'
   return check.value.has_update ? '有新版本' : '已是最新'
 })
 const statCards = computed(() => [
   { label: '当前版本', value: ver.value.version || 'unknown', icon: 'cloud-download', color: 'c-blue' },
   { label: '最新版本', value: check.value?.latest_version || '—', icon: 'rocket', color: 'c-purple' },
-  { label: '更新状态', value: statusText.value, icon: 'alert-circle', color: check.value?.has_update ? 'c-orange' : 'c-green' },
+  { label: '更新状态', value: statusText.value, icon: 'alert-circle', color: check.value?.error || check.value?.has_update ? 'c-orange' : 'c-green' },
   { label: '更新时间', value: ver.value.update_time || '—', icon: 'time', color: 'c-teal' },
 ])
 
