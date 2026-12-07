@@ -12,15 +12,16 @@ from typing import cast
 from aiohttp import BodyPartReader, web
 
 from core.base.python_source import read_dict_assignment
+from core.module.manager import ModuleManager
 from web.tools._plugin_mgr.shared import (
     bot_manager,
     get_mm,
     list_config_files,
     modules_dir,
 )
-from web.tools._zipsafe import is_within, replace_staged_dir, staged_zip
+from web.tools._zipsafe import extension_install_lock, is_within, replace_staged_dir, staged_zip
 
-_SAFE_MODULE_NAME = re.compile(r'^[A-Za-z0-9_.-]+$')
+_SAFE_MODULE_NAME = re.compile(r'^[\w .-]+$')
 
 # ==================== 元数据读取 ====================
 
@@ -121,7 +122,7 @@ async def handle_module_toggle(request: web.Request):
 
 
 async def handle_module_upload(request: web.Request):
-    """上传含 JSON 文件、根目录或单层包装目录设有 main.py 的模块 ZIP。"""
+    """在暂存目录中按运行加载器的规则验证模块 ZIP。"""
     reader = await request.multipart()
     field = cast(BodyPartReader, await reader.next())
     if not field or field.name != 'file':
@@ -146,8 +147,6 @@ async def handle_module_upload(request: web.Request):
         mdir = modules_dir()
         os.makedirs(mdir, exist_ok=True)
         with zipfile.ZipFile(tmp.name) as zf, staged_zip(zf, mdir) as stage:
-            if not any(name.endswith('.json') for name in zf.namelist()):
-                return web.json_response({'success': False, 'message': 'zip 必须包含 .json 文件'}, status=400)
             source = stage
             if not os.path.isfile(os.path.join(stage, 'main.py')):
                 with os.scandir(stage) as entries:
@@ -156,6 +155,11 @@ async def handle_module_upload(request: web.Request):
                     return web.json_response({'success': False, 'message': '模块安装包缺少入口 main.py'}, status=400)
                 source = wrappers[0]
 
+            try:
+                if ModuleManager.inspect_directory(source) is None:
+                    raise ValueError('模块安装包缺少入口 main.py')
+            except (ValueError, SyntaxError) as exc:
+                return web.json_response({'success': False, 'message': f'无效的模块入口: {exc}'}, status=400)
             mod_name = os.path.splitext(filename)[0]
             # 兼容使用 module.json 指定安装目录名的旧包。
             with contextlib.suppress(FileNotFoundError, ValueError):
@@ -164,21 +168,21 @@ async def handle_module_upload(request: web.Request):
                 if isinstance(meta, dict) and meta.get('name'):
                     mod_name = meta['name']
             mod_name = str(mod_name).strip()
-            if not _SAFE_MODULE_NAME.fullmatch(mod_name) or mod_name in {'.', '..'}:
+            if not _SAFE_MODULE_NAME.fullmatch(mod_name) or mod_name.startswith('_') or mod_name in {'.', '..'}:
                 return web.json_response({'success': False, 'message': '无效模块名'}, status=400)
 
             target_dir = os.path.join(mdir, mod_name)
             if not is_within(mdir, target_dir):
                 return web.json_response({'success': False, 'message': '无效模块路径'}, status=400)
             mm = get_mm()
-            was_running = mm is not None and await mm.disable(mod_name, _persist=False)
-            try:
-                replace_staged_dir(source, target_dir)
-            except OSError:
-                # 两次切换均是原子重命名，此时旧目录仍在原位或已恢复。
-                if was_running and mm is not None:
-                    await mm.enable(mod_name, _skip_deps=True, _persist=False)
-                raise
+            async with extension_install_lock(target_dir):
+                was_running = mm is not None and await mm.disable(mod_name, _persist=False)
+                try:
+                    replace_staged_dir(source, target_dir)
+                except OSError:
+                    if was_running and mm is not None:
+                        await mm.enable(mod_name, _skip_deps=True, _persist=False)
+                    raise
 
         return web.json_response(
             {

@@ -3,12 +3,17 @@
 import io
 import os
 import shutil
+import tempfile
 import zipfile
+from contextlib import ExitStack, contextmanager
+from importlib.util import cache_from_source
+from pathlib import Path
 
 from aiohttp import web
 
 from core.application import get_app
 from core.base.python_source import read_dict_assignment
+from core.module.manager import ModuleManager
 from web.tools._market.fetch import (
     _download_file,
 )
@@ -22,7 +27,7 @@ from web.tools._market.shared import (
     get_github_mirror,
     log,
 )
-from web.tools._zipsafe import is_runtime_cache, is_within, remove_path
+from web.tools._zipsafe import InstallationRecoveryError, extension_install_lock, installed_path, is_runtime_cache, is_within, remove_path, staged_zip
 
 # 共享单文件插件目录 (位于 plugins/ 下), 仅当 single 插件显式声明 alone=True 时使用
 _ALONE_DIR = 'alone'
@@ -228,8 +233,11 @@ def _install_py(content, plugin_name, url):
     alone_dir = _alone_dir()
     os.makedirs(alone_dir, exist_ok=True)
     rel = f'{_ALONE_DIR}/{safe}.py'
-    with open(os.path.join(alone_dir, f'{safe}.py'), 'wb') as f:
-        f.write(content)
+    with tempfile.TemporaryDirectory(dir=alone_dir, prefix='__update-') as stage:
+        source = Path(stage) / f'{safe}.py'
+        compile(content, str(source), 'exec', dont_inherit=True)
+        source.write_bytes(content)
+        os.replace(source, os.path.join(alone_dir, source.name))
     return {'success': True, 'message': f'已安装到 plugins/{rel}', 'path': f'plugins/{rel}', 'safe': safe}
 
 
@@ -246,25 +254,6 @@ def _alone_dep_dest_name(basename, safe):
     if basename.endswith('_requirements.txt'):
         return basename
     return None
-
-
-async def _install_alone_extra(github_url, rel_path, branch, safe, mirror):
-    """下载 path 里声明的依赖清单到 plugins/alone/。"""
-    dest_name = _alone_dep_dest_name(os.path.basename(rel_path), safe)
-    if not dest_name:
-        return
-    try:
-        content = await _download_file(_repo_raw_url(github_url, rel_path, branch), mirror=mirror)
-    except Exception:
-        content = None
-    if not content or content[:4] == b'PK\x03\x04' or b'<html' in content[:200].lower():
-        return
-    try:
-        with open(os.path.join(_alone_dir(), dest_name), 'wb') as f:
-            f.write(content)
-        log.info(f'alone 插件 {safe} 依赖清单已保存: plugins/{_ALONE_DIR}/{dest_name}')
-    except Exception as e:
-        log.warning(f'保存 {dest_name} 失败: {e}')
 
 
 def _resolve_subdir(flist, root_prefix, subdir_path):
@@ -285,74 +274,113 @@ def _resolve_subdir(flist, root_prefix, subdir_path):
     return None
 
 
-def _extract_zip_subset(
-    content,
-    item_name,
-    subdir_path='',
-    *,
-    dest_root=None,
-    dest_label='plugins',
-    preserve_data=False,
-):
-    """从仓库 zip 中仅提取指定目录到插件或模块安装目录。"""
+@contextmanager
+def _staged_subset(content, subdir_path, dest_root):
+    """选取 GitHub 归档中的模块或插件，并在同卷暂存。"""
+    os.makedirs(dest_root, exist_ok=True)
+    with zipfile.ZipFile(io.BytesIO(content)) as archive, staged_zip(archive, dest_root) as stage:
+        files = archive.namelist()
+        roots = {path.partition('/')[0] for path in files}
+        root = next(iter(roots)) + '/' if len(roots) == 1 and '/' in files[0] else ''
+        prefix = _resolve_subdir(files, root, subdir_path)
+        if prefix is None:
+            raise ValueError(f'仓库内未找到: {subdir_path}')
+        source = Path(stage) / prefix
+        if not is_within(stage, str(source)) or not source.is_dir():
+            raise ValueError('无效的仓库子目录')
+        for gitdir in source.rglob('.git'):
+            remove_path(str(gitdir))
+        paths = [path for path in source.rglob('*') if path.is_file()]
+        if not paths:
+            raise ValueError('未找到要安装的文件')
+        yield source, len(paths)
+
+
+def _preserve_local(source, target):
+    for name in _PERSISTENT_DIRS:
+        previous = target / name
+        if previous.is_dir():
+            shutil.copytree(previous, source / name, dirs_exist_ok=True, symlinks=True)
+    if target.name.casefold() in ('groupguard', '群管'):
+        legacy = target / 'reply_templates.json'
+        if legacy.is_file() and not (target / 'data' / 'reply_templates.json').is_file():
+            (source / 'data').mkdir(exist_ok=True)
+            shutil.copy2(legacy, source / 'data' / 'reply_templates.json')
+
+
+def _install_result(target, total):
+    return {'success': True, 'message': f'已安装到 {target} ({total} 个文件)', 'path': target, 'files': total}
+
+
+def _extract_zip_subset(content, item_name, subdir_path='', *, dest_root=None, dest_label='plugins', preserve_data=False):
     dest_root = dest_root or _plugins_dir()
-    safe = _safe_name(item_name) or 'unknown'
-    dest_dir = os.path.join(dest_root, safe)
+    name = _safe_name(item_name) or 'unknown'
+    target = Path(dest_root) / name
     try:
-        with zipfile.ZipFile(io.BytesIO(content), 'r') as zf:
-            flist = zf.namelist()
-            if not flist:
-                return {'success': False, 'message': '空压缩包'}
-            # GitHub archive zip 总有一个根目录 (如 repo-main/), 自动去除
-            roots = {f.split('/')[0] for f in flist if '/' in f and f.split('/')[0]}
-            root_prefix = (list(roots)[0] + '/') if len(roots) == 1 else ''
-
-            strip_prefix = _resolve_subdir(flist, root_prefix, subdir_path)
-            if strip_prefix is None:
-                return {'success': False, 'message': f'仓库内未找到: {subdir_path}'}
-            selected = [f for f in flist if f.startswith(strip_prefix) and not f.endswith('/')]
-
+        with _staged_subset(content, subdir_path, dest_root) as (source, total):
             if preserve_data:
-                _migrate_legacy_groupguard_templates(dest_dir)
-                _clear_dir_except_persistent(dest_dir)
-            os.makedirs(dest_dir, exist_ok=True)
-            extracted = []
-            for fp in selected:
-                rel = fp[len(strip_prefix) :] if fp.startswith(strip_prefix) else fp
-                if not rel:
-                    continue
-                dest = os.path.join(dest_dir, rel)
-                if not is_within(dest_dir, dest):
-                    log.warning(f'跳过越界成员 (疑似路径穿越): {fp!r}')
-                    continue
-                normalized = fp.replace('\\', '/').strip('/')
-                if is_runtime_cache(rel) or '/.git/' in f'/{normalized}/':
-                    continue
-                top_dir = rel.split('/', 1)[0]
-                if preserve_data and top_dir in _PERSISTENT_DIRS and os.path.exists(dest):
-                    continue
-                os.makedirs(os.path.dirname(dest) or dest_dir, exist_ok=True)
-                with zf.open(fp) as src, open(dest, 'wb') as dst:
-                    dst.write(src.read())
-                extracted.append(rel)
-            if not extracted:
-                return {'success': False, 'message': '未找到要安装的文件'}
-            total = len(extracted)
-            if dest_label == 'plugins':
-                py_count = sum(1 for path in extracted if path.endswith('.py'))
-                log.info(f'插件 {safe} 安装完成: {total} 个文件 ({py_count} 个 .py)')
-                message = f'已安装到 plugins/{safe}/ ({total} 个文件, {py_count} 个 Python)'
-            else:
-                log.info(f'模块 {safe} 安装完成: {total} 个文件')
-                message = f'已更新 {dest_label}/{safe}/ ({total} 个文件)'
-            return {
-                'success': True,
-                'message': message,
-                'path': f'{dest_label}/{safe}',
-                'files': total,
-            }
-    except Exception as e:
-        return {'success': False, 'message': str(e)}
+                _preserve_local(source, target)
+            with installed_path(str(source), str(target)):
+                pass
+        return _install_result(f'{dest_label}/{name}', total)
+    except Exception as exc:
+        return {'success': False, 'message': str(exc)}
+
+
+async def _activate_stage(source, target, *, module=False, overlay=False):
+    """切换、启动和回滚使用同一份旧代码，并串行化短暂的切换阶段。"""
+    app = get_app()
+    mm = app.module_manager if app and module else None
+    pm = app.plugin_manager if app and not module else None
+    name = target.name
+    async with extension_install_lock(target):
+        previous_plugin = pm.plugins.get(name) if pm else None
+        was_running = mm.is_enabled(name) if mm else previous_plugin is not None
+        existing_module = module and (target / 'main.py').is_file()
+        strict_files = {file.stem for file in source.glob('*.py')} if overlay and name == _ALONE_DIR else None
+        overlay = overlay and target.is_dir()
+        bytecode = [cache_from_source(str(target / file.name)) for file in source.glob('*.py')] if overlay else []
+        try:
+            if was_running:
+                if mm:
+                    await mm.disable(name, _persist=False)
+                elif pm:
+                    await pm.unload(name)
+            with ExitStack() as installation:
+                if overlay:
+                    for file in source.iterdir():
+                        installation.enter_context(installed_path(str(file), str(target / file.name)))
+                    for path in bytecode:
+                        remove_path(path)
+                else:
+                    _preserve_local(source, target)
+                    installation.enter_context(installed_path(str(source), str(target)))
+                if mm:
+                    if mm.discover_module(name) is None:
+                        raise RuntimeError(f'未能发现已安装模块 {name}')
+                    if was_running or not existing_module:
+                        if not await mm.enable(name, _persist=False):
+                            raise RuntimeError(f'新版模块 {name} 启动失败')
+                        if not existing_module and not mm.set_module_enabled_persist(name, True):
+                            await mm.disable(name, _persist=False)
+                            raise RuntimeError(f'模块 {name} 启用状态保存失败')
+                elif pm and not pm.is_load_disabled(name):
+                    await pm.reload(name, strict=True, strict_files=strict_files)
+        except InstallationRecoveryError:
+            raise
+        except BaseException:
+            for path in bytecode:
+                remove_path(path, ignore_errors=True)
+            if mm:
+                mm.forget_stopped(name)
+                mm.discover_module(name)
+                if was_running and not await mm.enable(name, _persist=False, _skip_deps=True):
+                    raise RuntimeError(f'旧代码已恢复，模块 {name} 重新启用失败') from None
+            elif was_running and pm:
+                await pm.reload(name)
+                if not previous_plugin.enabled:
+                    pm.disable_plugin(name)
+            raise
 
 
 def _clear_dir_except_persistent(dest_dir):
@@ -400,14 +428,20 @@ async def _install_repository_item(
         return {'success': False, 'message': '下载失败, 请检查网络或镜像'}
     if content[:4] != b'PK\x03\x04':
         return {'success': False, 'message': '下载内容不是有效的 zip 文件'}
-    return _extract_zip_subset(
-        content,
-        item_name,
-        subdir_path=subdir_path,
-        dest_root=dest_root,
-        dest_label=dest_label,
-        preserve_data=True,
-    )
+    dest_root = dest_root or _plugins_dir()
+    name = _safe_name(item_name) or 'unknown'
+    try:
+        with _staged_subset(content, subdir_path, dest_root) as (source, total):
+            module = dest_label == 'modules'
+            if module:
+                if name.startswith('_') or ModuleManager.inspect_directory(str(source)) is None:
+                    raise ValueError('模块缺少有效的 main.py 入口')
+            elif not any(p.is_file() and not p.name.startswith('_') for p in source.glob('*.py')):
+                raise ValueError('插件缺少 Python 入口')
+            await _activate_stage(source, Path(dest_root) / name, module=module)
+        return _install_result(f'{dest_label}/{name}', total)
+    except Exception as exc:
+        return {'success': False, 'message': str(exc)}
 
 
 async def _install_module(github_url, module_name, subdir_path='', branch='main', mirror=None):
@@ -423,39 +457,6 @@ async def _install_module(github_url, module_name, subdir_path='', branch='main'
         dest_root=_modules_dir(),
         dest_label='modules',
     )
-
-
-async def _auto_enable_module(module_name):
-    """安装后持久启用模块，并在当前进程中立即启动。"""
-    if not module_name:
-        return
-    try:
-        app = get_app()
-        mm = app.module_manager if app else None
-        if not mm:
-            log.warning(f'模块已安装但管理器未初始化 [{module_name}]')
-            return
-
-        if await mm.refresh_and_enable(module_name):
-            log.info(f'模块 {module_name} 已自动启用')
-        else:
-            log.warning(f'模块自动启用失败 [{module_name}]')
-    except Exception as e:
-        log.warning(f'模块自动启用失败 [{module_name}]: {e}')
-
-
-async def _auto_enable_plugin(reload_name):
-    """安装后自动加载插件; reload_name 为插件目录名 (single 共享安装时为 'alone')"""
-    if not reload_name:
-        return
-    try:
-        app = get_app()
-        if not app or not app.plugin_manager:
-            return
-        await app.plugin_manager.reload(reload_name)
-        log.info(f'插件 {reload_name} 已自动启用')
-    except Exception as e:
-        log.warning(f'插件自动启用失败 [{reload_name}]: {e}')
 
 
 async def _install_complete(github_url, plugin_name, subdir_path='', branch='main', mirror=None):
@@ -484,12 +485,17 @@ async def _install_single(github_url, plugin_name, path='', branch='main', alone
         content = await _download_file(url, mirror=mirror)
         if content is None:
             return {'success': False, 'message': '文件下载失败, 请检查路径或网络'}, None
-        result = _install_py(content, plugin_name, url)
-        if result.get('success'):
-            for extra in files:
-                if extra != main:
-                    await _install_alone_extra(github_url, extra, branch, result.get('safe', ''), mirror)
-        return result, _ALONE_DIR
+        safe = _alone_safe_name(plugin_name, url)
+        payload = {f'{safe}.py': content}
+        for extra in files:
+            destination = _alone_dep_dest_name(os.path.basename(extra), safe)
+            if destination:
+                dep = await _download_file(_repo_raw_url(github_url, extra, branch), mirror=mirror)
+                if not dep or b'<html' in dep[:200].lower() or dep.startswith(b'PK\x03\x04'):
+                    return {'success': False, 'message': f'依赖清单下载失败: {extra}'}, None
+                payload[destination] = dep
+        await _install_single_files(Path(_alone_dir()), payload)
+        return _install_result(f'plugins/{_ALONE_DIR}/{safe}.py', len(payload)), _ALONE_DIR
 
     # 专属目录: path 单字符串, 误传数组取首个
     if isinstance(path, list | tuple):
@@ -503,15 +509,24 @@ async def _install_single(github_url, plugin_name, path='', branch='main', alone
         if content is None:
             return {'success': False, 'message': '文件下载失败, 请检查路径或网络'}, None
         dest_dir = os.path.join(_plugins_dir(), safe)
-        os.makedirs(dest_dir, exist_ok=True)
         fname = os.path.basename(p)
-        with open(os.path.join(dest_dir, fname), 'wb') as f:
-            f.write(content)
+        await _install_single_files(Path(dest_dir), {fname: content})
         log.info(f'独立插件安装: {safe}/{fname}')
         return {'success': True, 'message': f'已安装到 plugins/{safe}/{fname}', 'path': f'plugins/{safe}', 'files': 1}, safe
 
     # 子目录或整仓库: zip 解压 (自动带上同目录 html 等附属文件)
     return await _install_complete(github_url, plugin_name, subdir_path=p, branch=branch, mirror=mirror), safe
+
+
+async def _install_single_files(target, payload):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='__update-', dir=target.parent) as stage:
+        source = Path(stage)
+        for filename, content in payload.items():
+            if filename.endswith('.py'):
+                compile(content, filename, 'exec', dont_inherit=True)
+            (source / filename).write_bytes(content)
+        await _activate_stage(source, target, overlay=True)
 
 
 async def handle_market_install(request: web.Request):
@@ -530,25 +545,15 @@ async def handle_market_install(request: web.Request):
     try:
         # 模块
         if item_type == TYPE_MODULE:
-            # 先停止运行中的模块，释放其可能占用的 .pyc/扩展文件；更新成功后
-            # _auto_enable_module 会重新发现并启用模块。
-            await _disable_module_runtime(_safe_name(item_name))
             result = await _install_module(github_url, item_name, file_path, branch, mirror)
-            if result.get('success'):
-                await _auto_enable_module(_safe_name(item_name))
-            return web.json_response(result)
-
-        # 独立插件 (single)
-        if item_type == TYPE_SINGLE:
-            result, reload_target = await _install_single(github_url, item_name, path=file_path, branch=branch, alone=alone, mirror=mirror)
-            if result.get('success'):
-                await _auto_enable_plugin(reload_target)
-            return web.json_response(result)
-
-        # 完整插件 (complete): 整仓库 / 仓库内子目录
-        result = await _install_complete(github_url, item_name, subdir_path=file_path, branch=branch, mirror=mirror)
+        elif item_type == TYPE_SINGLE:
+            result, _ = await _install_single(github_url, item_name, path=file_path, branch=branch, alone=alone, mirror=mirror)
+        else:
+            result = await _install_complete(github_url, item_name, subdir_path=file_path, branch=branch, mirror=mirror)
         if result.get('success'):
-            await _auto_enable_plugin(_safe_name(item_name))
+            log.info(f'安装成功 [{item_name}]: {result["message"]}')
+        else:
+            log.error(f'安装失败 [{item_name}]: {result["message"]}')
         return web.json_response(result)
     except Exception as e:
         log.error(f'安装失败 [{item_name}]: {e}')
@@ -602,18 +607,28 @@ async def handle_market_uninstall(request: web.Request):
         if not os.path.isdir(dest_dir):
             alone_py = os.path.join(_alone_dir(), f'{safe}.py')
             if os.path.isfile(alone_py):
-                try:
-                    await _unload_plugin_runtime(_ALONE_DIR)
-                    os.remove(alone_py)
-                    # 一并清理该插件的依赖清单
-                    alone_req = os.path.join(_alone_dir(), f'{safe}_requirements.txt')
-                    if os.path.isfile(alone_req):
-                        os.remove(alone_req)
-                    log.info(f'plugins/{_ALONE_DIR}/{safe}.py 已卸载')
-                    return web.json_response({'success': True, 'message': f'已卸载 plugins/{_ALONE_DIR}/{safe}.py'})
-                except Exception as e:
-                    return web.json_response({'success': False, 'message': f'删除失败: {e}'})
+                async with extension_install_lock(_alone_dir()):
+                    return await _uninstall_alone(safe, alone_py)
 
+    async with extension_install_lock(dest_dir):
+        return await _uninstall_directory(item_type, safe, dest_dir, label, keep_data)
+
+
+async def _uninstall_alone(safe, alone_py):
+    try:
+        await _unload_plugin_runtime(_ALONE_DIR)
+        os.remove(alone_py)
+        # 一并清理该插件的依赖清单
+        alone_req = os.path.join(_alone_dir(), f'{safe}_requirements.txt')
+        if os.path.isfile(alone_req):
+            os.remove(alone_req)
+        log.info(f'plugins/{_ALONE_DIR}/{safe}.py 已卸载')
+        return web.json_response({'success': True, 'message': f'已卸载 plugins/{_ALONE_DIR}/{safe}.py'})
+    except Exception as e:
+        return web.json_response({'success': False, 'message': f'删除失败: {e}'})
+
+
+async def _uninstall_directory(item_type, safe, dest_dir, label, keep_data):
     if not os.path.isdir(dest_dir):
         return web.json_response({'success': False, 'message': f'{label} 不存在'})
 

@@ -43,13 +43,23 @@ def _collect_pending(file_name=''):
     )
 
 
-async def _run_hooks(manager, funcs, name):
+async def _run_hooks(manager, funcs, name, *, strict=False, strict_hooks=None):
     for func, is_coro, file_name in funcs:
         try:
             with plugin_bot_scope(manager, name, file_name):
                 await func() if is_coro else await asyncio.to_thread(func)
         except Exception as e:
             report_error(PLUGIN, name, e)
+            if strict and (strict_hooks is None or func in strict_hooks):
+                raise
+
+
+async def _run_load_hooks(manager, plugin, strict, strict_hooks=None):
+    try:
+        await _run_hooks(manager, plugin.on_load_funcs, plugin.name, strict=strict, strict_hooks=strict_hooks)
+    except BaseException:
+        await _run_hooks(manager, plugin.on_unload_funcs, plugin.name)
+        raise
 
 
 def _read_plugin_meta(module):
@@ -81,6 +91,10 @@ def _sub_key(func, plugin_name, prefix):
 class _LoaderMixin:
     """插件加载/卸载/导入逻辑"""
 
+    def is_load_disabled(self, name):
+        entry = self._find_large_entry(os.path.join(self._dir, name))
+        return name in self._disabled_plugins or bool(entry and f'{name}/{os.path.basename(entry)[:-3]}' in self._disabled_plugins)
+
     async def load_all(self):
         if not os.path.isdir(self._dir):
             os.makedirs(self._dir, exist_ok=True)
@@ -92,8 +106,7 @@ class _LoaderMixin:
             try:
                 entry = self._find_large_entry(os.path.join(self._dir, name))
                 # 禁用检查: 目录级 or 入口文件级
-                entry_key = f'{name}/{os.path.basename(entry)[:-3]}' if entry else ''
-                if name in self._disabled_plugins or (entry_key and entry_key in self._disabled_plugins):
+                if self.is_load_disabled(name):
                     log.info(f'插件 [{name}] 已禁用, 跳过')
                     skipped += 1
                     continue
@@ -111,7 +124,7 @@ class _LoaderMixin:
         self._snapshot_all_mtimes()
         log.info(f'插件加载完成: {loaded}/{len(dirs)} 个 (大型 {large}, 跳过 {skipped}), 共 {self.handler_count} 个处理器')
 
-    async def load(self, name):
+    async def load(self, name, *, strict=False, strict_files=None):
         plugin_dir = os.path.join(self._dir, name)
         if not os.path.isdir(plugin_dir):
             get_logger(PLUGIN, name).error(f'[{name}]插件所在目录不存在: {plugin_dir}')
@@ -125,13 +138,15 @@ class _LoaderMixin:
             await self.unload(name)
             return
         async with self._lock:
+            if not await _install_deps(name, plugin_dir, skip_if_met=True):
+                raise RuntimeError(f'插件 [{name}] 依赖未就绪，请查看依赖安装日志')
             if name in self._plugins:
                 await self._unload_plugin(name)
-            await _install_deps(name, plugin_dir, skip_if_met=True)
             plugin_ctx = PluginContext(name, plugin_dir)
             _ctx_mod.ctx = plugin_ctx
             start = time.time()
             all_h, all_load, all_unload, all_ic = [], [], [], []
+            strict_hooks = set() if strict_files is not None else None
             first_module = None
             for py_path in py_files:
                 _clear_pending()
@@ -146,12 +161,17 @@ class _LoaderMixin:
                     if first_module is None:
                         first_module = module
                     h, lo, ul, ic = _collect_pending(fname)
+                    if strict_hooks is not None and fname in strict_files:
+                        strict_hooks.update(func for func, _, _ in lo)
                     all_h.extend(h)
                     all_load.extend(lo)
                     all_unload.extend(ul)
                     all_ic.extend(ic)
                 except Exception as e:
                     report_error(PLUGIN, f'{name}/{fname}', e)
+                    if strict and (strict_files is None or fname in strict_files):
+                        _clear_pending()
+                        raise
             error = '未注册任何处理器 (可能存在导入错误)' if not all_h and py_files else ''
             plugin = _finalize_plugin(
                 name,
@@ -165,20 +185,21 @@ class _LoaderMixin:
                 start,
                 error=error,
             )
-            await _run_hooks(self, plugin.on_load_funcs, name)
+            await _run_load_hooks(self, plugin, strict, strict_hooks)
             self._plugins[name] = plugin
             get_logger(PLUGIN, name).info(f'加载完成 ({len(py_files)} 个文件, {len(plugin.handlers)} 个处理器, {plugin.load_time:.2f}s)')
 
-    async def _load_large(self, name):
+    async def _load_large(self, name, *, strict=False):
         plugin_dir = os.path.join(self._dir, name)
         entry = self._find_large_entry(plugin_dir)
         if not entry:
             get_logger(PLUGIN, name).error(f'[{name}]大型插件入口不存在: {plugin_dir}')
             return
         async with self._lock:
+            if not await _install_deps(name, plugin_dir, skip_if_met=True):
+                raise RuntimeError(f'插件 [{name}] 依赖未就绪，请查看依赖安装日志')
             if name in self._plugins:
                 await self._unload_plugin(name)
-            await _install_deps(name, plugin_dir, skip_if_met=True)
             _clear_pending()
             plugin_ctx = PluginContext(name, plugin_dir)
             _ctx_mod.ctx = plugin_ctx
@@ -191,13 +212,20 @@ class _LoaderMixin:
             h = [x for x in h if _sub_key(x['func'], name, prefix) not in self._disabled_plugins]
             ic = [x for x in ic if _sub_key(x['func'], name, prefix) not in self._disabled_plugins]
             plugin = _finalize_plugin(name, plugin_dir, module, plugin_ctx, h, lo, ul, ic, start, is_large=True)
-            await _run_hooks(self, plugin.on_load_funcs, name)
+            await _run_load_hooks(self, plugin, strict)
             self._plugins[name] = plugin
             get_logger(PLUGIN, name).info(f'大型插件加载完成 ({len(h)} 个处理器, {plugin.load_time:.2f}s)')
 
-    async def reload(self, name):
+    async def reload(self, name, *, strict=False, strict_files=None):
         is_large = bool(self._find_large_entry(os.path.join(self._dir, name)))
-        await (self._load_large(name) if is_large else self.load(name))
+        try:
+            await (self._load_large(name, strict=strict) if is_large else self.load(name, strict=strict, strict_files=strict_files))
+        except BaseException:
+            if strict:
+                _ctx_mod.ctx = None
+                _clear_pending()
+                self._clear_imports(name)
+            raise
         self._rebuild_handler_list()
         pdir = os.path.join(self._dir, name)
         if os.path.isdir(pdir):
@@ -219,6 +247,10 @@ class _LoaderMixin:
         if not plugin:
             return
         await _run_hooks(self, plugin.on_unload_funcs, name)
+        self._clear_imports(name)
+
+    @staticmethod
+    def _clear_imports(name):
         from core.plugin.web_pages import clear_routes_by_owner
 
         clear_routes_by_owner(name)

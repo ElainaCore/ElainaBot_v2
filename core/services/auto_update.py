@@ -18,6 +18,7 @@ class AutoUpdateService:
         self._app = app
         self._task = None
         self._running = False
+        self._check_error = None
         self._pending = Path(base_dir) / 'data' / 'auto_update_pending.json'
 
     def start(self):
@@ -84,7 +85,13 @@ class AutoUpdateService:
         self._running = True
         try:
             check = await updater.check_for_updates()
-            if check.get('error') or not check.get('has_update'):
+            error = check.get('error')
+            if error and error != self._check_error:
+                log.warning(f'自动更新检查失败: {error}')
+            elif not error and self._check_error:
+                log.info('自动更新检查已恢复')
+            self._check_error = error
+            if error or not check.get('has_update'):
                 return
             latest = check.get('latest_version', '')
             changes = '\n'.join(

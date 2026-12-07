@@ -3,10 +3,11 @@
 
 import asyncio
 import contextlib
+import hashlib
 import json
+import logging
 import os
 import pathlib
-import shutil
 import ssl
 import sys
 
@@ -29,17 +30,42 @@ def _no_verify(*a, **kw):
 ssl.create_default_context = _no_verify
 
 
-def _load_env():
-    path = os.path.join(_ROOT, '.env')
-    if not os.path.isfile(path):
-        return True
+def _migrate_deprecated_files(root):
+    """每版清单只迁移一次，只清理与最后发布版本内容一致的文件。"""
+    root = pathlib.Path(root).resolve()
+    manifest = root / 'web' / 'deprecated_files.json'
+    marker = root / 'data' / 'migrations' / 'deprecated-files-v1'
+    logger = logging.getLogger('ElainaBot.migration')
     try:
-        from dotenv import load_dotenv
-    except ImportError:
-        return False
+        if marker.exists() or not manifest.is_file():
+            return
+        entries = json.loads(manifest.read_text(encoding='utf-8'))
+        if not isinstance(entries, dict) or not all(isinstance(d, str) and len(d) == 64 for d in entries.values()):
+            raise ValueError('预期文件路径与 SHA-256 对照表')
+        marker.parent.mkdir(parents=True, exist_ok=True)
+    except (OSError, ValueError) as exc:
+        logger.warning('跳过废弃文件迁移 %s: %s', manifest, exc)
+        return
 
-    load_dotenv(path, override=False)
-    return True
+    complete = True
+    for name, expected in entries.items():
+        path = root / name
+        try:
+            if path.resolve() != path or not path.is_relative_to(root) or not path.is_file():
+                continue
+            content = path.read_bytes().replace(b'\r\n', b'\n')
+            if hashlib.sha256(content).hexdigest() == expected:
+                path.unlink()
+        except FileNotFoundError:
+            continue
+        except (OSError, RuntimeError, ValueError) as exc:
+            complete = False
+            logger.warning('保留废弃文件 %s: %s', path, exc)
+    if complete:
+        try:
+            marker.touch()
+        except OSError as exc:
+            logger.warning('无法记录废弃文件迁移结果 %s: %s', marker, exc)
 
 
 def _is_debugger() -> bool:
@@ -66,31 +92,17 @@ def _resolve_env() -> str:
 
 
 def main():
-    from core.base.pip_helper import ensure_framework_dependencies
+    from core.base.pip_helper import ensure_framework_dependencies, load_bootstrap_env
 
-    env_loaded = _load_env()
+    env_loaded = load_bootstrap_env()
     ensure_framework_dependencies()
     if not env_loaded:
-        _load_env()
+        load_bootstrap_env()
 
     _env = _resolve_env()
 
-    # 清理废弃文件/目录 (仅生产环境执行)
-    while _env == 'prod':
-        with contextlib.suppress(Exception):
-            dep_path = pathlib.Path(_ROOT, 'web', 'deprecated_files.json')
-            if dep_path.is_file() is False:
-                break
-            for r in json.loads(dep_path.read_text('utf-8')):
-                if not r:
-                    continue
-                t = pathlib.Path(_ROOT, r)
-                if r.endswith('/'):
-                    shutil.rmtree(t, ignore_errors=True)
-                    continue
-                t.unlink(missing_ok=True)
-                shutil.rmtree(t.parent / '__pycache__', ignore_errors=True)
-            break
+    if _env == 'prod':
+        _migrate_deprecated_files(_ROOT)
 
     if sys.platform == 'win32':
         asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())

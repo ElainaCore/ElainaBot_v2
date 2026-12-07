@@ -14,7 +14,10 @@ _UPSERT_SQL = (
     'ON CONFLICT(template_id, target_id) DO UPDATE SET '
     'sub_type=excluded.sub_type, subscribe_id=excluded.subscribe_id, '
     'status=excluded.status, subscribe_ts=excluded.subscribe_ts, '
-    'update_ts=excluded.update_ts, updated_at=excluded.updated_at'
+    'update_ts=excluded.update_ts, updated_at=excluded.updated_at '
+    # 缺失的更新时间按 0 排序；同一时刻保留退订，重复通知不再写入。
+    'WHERE excluded.update_ts > COALESCE(log.update_ts, 0) '
+    'OR (excluded.update_ts = COALESCE(log.update_ts, 0) AND excluded.status < log.status)'
 )
 
 
@@ -56,8 +59,7 @@ class SubscribeMixin:
         if not rows:
             return 0
         with self._transaction(self._resolve_db_path('subscribe'), 'subscribe') as conn:
-            conn.executemany(_UPSERT_SQL, rows)
-        return len(rows)
+            return conn.executemany(_UPSERT_SQL, rows).rowcount
 
     def subscribe_get_map(self, sub_type=None, target_type='group'):
         """{template_id: [target_id, ...]} — 仅返回允许订阅 (status=1) 的映射"""

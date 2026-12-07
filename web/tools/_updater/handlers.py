@@ -9,9 +9,9 @@ import tempfile
 from datetime import datetime, timedelta, timezone
 from typing import cast
 
-from aiohttp import BodyPartReader, web
+from aiohttp import BodyPartReader, ClientPayloadError, web
 
-from web.tools._updater.framework import FrameworkUpdater
+from web.tools._updater.framework import UPDATE_BUSY, FrameworkUpdater
 from web.tools._updater.mirror import _test_one_mirror, clear_mirror_cache, detect_environment
 from web.tools._updater.shared import GITHUB_FILE_MIRRORS, _load_mirror_cache, _save_mirror_cache
 
@@ -131,25 +131,15 @@ async def handle_start_update(request: web.Request):
 
     updater = _get_updater()
 
-    # 设置自定义镜像
-    if body.get('mirror'):
-        updater.set_custom_mirror(body['mirror'])
-
-    skip_backup = body.get('skip_backup', False)
-    auto_restart = body.get('auto_restart', False)
-
-    async def _do_update():
-        try:
-            if body.get('force'):
-                await updater.force_update(skip_backup=skip_backup, auto_restart=auto_restart)
-            elif body.get('version'):
-                await updater.update_to_version(body['version'], skip_backup=skip_backup, auto_restart=auto_restart)
-            else:
-                await updater.update_to_latest(skip_backup=skip_backup, auto_restart=auto_restart)
-        except Exception as e:
-            updater._report('failed', f'更新出错: {e}', 0)
-
-    asyncio.ensure_future(_do_update())
+    task = updater.start_update(
+        body.get('version'),
+        force=body.get('force', False),
+        skip_backup=body.get('skip_backup', False),
+        auto_restart=body.get('auto_restart', False),
+        mirror=body.get('mirror'),
+    )
+    if task is None:
+        return web.json_response({'success': False, 'message': UPDATE_BUSY}, status=409)
     return web.json_response({'success': True, 'message': '更新已开始'})
 
 
@@ -228,63 +218,66 @@ async def handle_upload_update(request: web.Request):
     """接收上传的 zip 压缩包并应用更新"""
     updater = _get_updater()
 
-    reader = await request.multipart()
-    field = cast(BodyPartReader, await reader.next())
-    if not field or field.name != 'file':
-        return web.json_response({'success': False, 'message': '缺少文件'}, status=400)
-
-    filename = os.path.basename((field.filename or '').replace('\\', '/'))
-    if not filename.lower().endswith('.zip'):
-        return web.json_response({'success': False, 'message': '仅支持 zip 格式'}, status=400)
-
-    # 保存到临时文件
-    upload_dir = os.path.join(_base_dir, 'data', 'temp_update')
-    os.makedirs(upload_dir, exist_ok=True)
-    fd, filepath = tempfile.mkstemp(prefix='upload_', suffix='.zip', dir=upload_dir)
-    os.close(fd)
-
-    try:
-        with open(filepath, 'wb') as f:
-            while True:
-                chunk = await field.read_chunk()
-                if not chunk:
-                    break
-                f.write(chunk)
-    except Exception as e:
-        with contextlib.suppress(OSError):
-            os.remove(filepath)
-        return web.json_response({'success': False, 'message': f'保存文件失败: {e}'}, status=500)
-
-    # 读取额外字段
-    version_name = None
-    skip_backup = False
-    auto_restart = False
-    while True:
-        field = cast(BodyPartReader, await reader.next())
-        if field is None:
-            break
-        val = (await field.read()).decode('utf-8', errors='ignore')
-        if field.name == 'version_name':
-            version_name = val.strip() or None
-        elif field.name == 'skip_backup':
-            skip_backup = val.lower() in ('true', '1', 'yes')
-        elif field.name == 'auto_restart':
-            auto_restart = val.lower() in ('true', '1', 'yes')
-
-    def _do():
+    if updater.is_update_reserved():
+        return web.json_response({'success': False, 'message': UPDATE_BUSY}, status=409)
+    # 上传尚未完成时只占用自己的临时文件，其他管理员仍可发起任务。
+    with contextlib.ExitStack() as cleanup:
         try:
-            updater.update_from_upload(
-                filepath,
-                version_name,
-                skip_backup=skip_backup,
-                auto_restart=auto_restart,
-            )
-        except Exception as e:
-            updater._report('failed', f'更新出错: {e}', 0)
-        finally:
-            with contextlib.suppress(OSError):
-                os.remove(filepath)
+            reader = await request.multipart()
+            field = cast(BodyPartReader, await reader.next())
+        except (ConnectionError, ClientPayloadError, ValueError) as exc:
+            return web.json_response({'success': False, 'message': f'上传表单无效: {exc}'}, status=400)
+        if not field or field.name != 'file':
+            return web.json_response({'success': False, 'message': '缺少文件'}, status=400)
+        if not (field.filename or '').lower().endswith('.zip'):
+            return web.json_response({'success': False, 'message': '仅支持 zip 格式'}, status=400)
 
-    loop = asyncio.get_event_loop()
-    loop.run_in_executor(None, _do)
+        upload_dir = os.path.join(_base_dir, 'data', 'temp_update')
+        try:
+            os.makedirs(upload_dir, exist_ok=True)
+            with tempfile.NamedTemporaryFile(prefix='upload_', suffix='.zip', dir=upload_dir, delete=False) as upload:
+                cleanup.callback(_remove_upload, upload.name)
+                while chunk := await field.read_chunk():
+                    upload.write(chunk)
+            version_name = None
+            skip_backup = auto_restart = False
+            while field := cast(BodyPartReader, await reader.next()):
+                value = (await field.read()).decode('utf-8').strip()
+                if field.name == 'version_name':
+                    version_name = value or None
+                elif field.name == 'skip_backup':
+                    skip_backup = value.lower() in ('true', '1', 'yes')
+                elif field.name == 'auto_restart':
+                    auto_restart = value.lower() in ('true', '1', 'yes')
+        except (ConnectionError, ClientPayloadError, ValueError) as exc:
+            return web.json_response({'success': False, 'message': f'读取上传文件失败: {exc}'}, status=400)
+        except OSError as exc:
+            log.error(f'保存更新包失败 [{upload_dir}]: {exc}')
+            return web.json_response({'success': False, 'message': f'保存更新包失败: {exc}'}, status=500)
+
+        reservation = updater.reserve_update()
+        if reservation is None:
+            return web.json_response({'success': False, 'message': UPDATE_BUSY}, status=409)
+        cleanup.enter_context(reservation)
+        updater._report('preparing', '上传完成，准备应用更新...', 0)
+        job = cleanup.pop_all()
+
+        def run():
+            with job:
+                updater._apply_reserved_upload(upload.name, version_name, skip_backup, auto_restart)
+
+        try:
+            asyncio.get_running_loop().run_in_executor(None, run)
+        except BaseException:
+            job.close()
+            raise
     return web.json_response({'success': True, 'message': '上传成功，开始更新'})
+
+
+def _remove_upload(path):
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        log.warning(f'清理上传暂存文件失败 {path}: {exc}')

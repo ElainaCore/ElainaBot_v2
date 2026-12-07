@@ -6,6 +6,8 @@ import logging
 import os
 import re
 import secrets
+import stat
+import tempfile
 import time
 from urllib.parse import quote
 
@@ -35,168 +37,84 @@ def _config_dir():
 # ===== YAML 序列化工具 =====
 
 
-def _yaml_scalar(v):
-    """标量值序列化"""
-    if v is None:
-        return 'null'
-    if isinstance(v, bool):
-        return 'true' if v else 'false'
-    if isinstance(v, int | float):
-        return str(v)
-    if not isinstance(v, str):
-        return str(v)
-    if not v:
-        return "''"
-    if v == '|':
-        return "'|'"
-    needs_quote = any(c in v for c in ':#[]{}|>&*!?,\'"') or v[0] in (' ', '-') or v[-1] == ' '
-    return f'"{v}"' if needs_quote else v
+class _TemplateDumper(yaml.SafeDumper):
+    def represent_str(self, value):
+        style = '|' if '\n' in value else None
+        return self.represent_scalar('tag:yaml.org,2002:str', value, style=style)
+
+    def represent_mapping(self, tag, mapping, flow_style=None):
+        node = super().represent_mapping(tag, mapping, flow_style)
+        for key, value in node.value:
+            if key.value == 'buttons' and isinstance(value, yaml.SequenceNode):
+                value.flow_style = True
+        return node
 
 
-def _serialize_buttons(buttons):
-    """按钮序列化为单行 flow: [[{k: v,...},{k: v,...}],[{k: v,...}]]"""
-    rows = []
-    for row in buttons:
-        if not isinstance(row, list):
-            continue
-        items = []
-        for btn in row:
-            if not isinstance(btn, dict):
-                continue
-            parts = [f'{k}: {_yaml_scalar(v)}' for k, v in btn.items()]
-            items.append('{' + ', '.join(parts) + '}')
-        rows.append('[' + ','.join(items) + ']')
-    return '[' + ','.join(rows) + ']'
-
-
-def _serialize_value(key, value, indent=1):
-    """序列化单个键值对"""
-    pad = '  ' * indent
-    if key == 'buttons' and isinstance(value, list):
-        return [f'{pad}{key}: {_serialize_buttons(value)}']
-    if isinstance(value, str) and '\n' in value:
-        lines = [f'{pad}{key}: |']
-        lines.extend(f'{pad}  {ln}' if ln.strip() else f'{pad}' for ln in value.rstrip('\n').split('\n'))
-        return lines
-    return [f'{pad}{key}: {_yaml_scalar(value)}']
-
-
-def _serialize_template(key, value):
-    """序列化单个模板条目"""
-    if isinstance(value, dict):
-        lines = [f'{key}:']
-        for k, v in value.items():
-            lines.extend(_serialize_value(k, v))
-        return lines
-    if isinstance(value, list):
-        lines = [f'{key}:']
-        for item in value:
-            if not isinstance(item, dict):
-                continue
-            first = True
-            for ik, iv in item.items():
-                prefix = '  - ' if first else '    '
-                first = False
-                if ik == 'buttons' and isinstance(iv, list):
-                    lines.append(f'{prefix}{ik}: {_serialize_buttons(iv)}')
-                elif isinstance(iv, str) and '\n' in iv:
-                    lines.append(f'{prefix}{ik}: |')
-                    for ln in iv.rstrip('\n').split('\n'):
-                        lines.append(f'      {ln}' if ln.strip() else '')
-                else:
-                    lines.append(f'{prefix}{ik}: {_yaml_scalar(iv)}')
-        return lines
-    if isinstance(value, str) and '\n' in value:
-        lines = [f'{key}: |']
-        for ln in value.rstrip('\n').split('\n'):
-            lines.append(f'  {ln}' if ln.strip() else '')
-        return lines
-    return [f'{key}: {_yaml_scalar(value)}']
+_TemplateDumper.add_representer(str, _TemplateDumper.represent_str)
 
 
 def _serialize_templates(data: dict) -> str:
-    """将模板数据字典序列化为 YAML 文本"""
-    lines = []
-    for key, value in data.items():
-        lines.extend(_serialize_template(key, value))
-        lines.append('')
-    return '\n'.join(lines)
+    return yaml.dump(data, Dumper=_TemplateDumper, allow_unicode=True, sort_keys=False, width=4096)
+
+
+def _same_yaml_values(left, right):
+    # 比较 YAML 标记及标量值，包括 Python 中相等的 true/1 和 1/1.0。
+    return yaml.safe_dump(left, sort_keys=True) == yaml.safe_dump(right, sort_keys=True)
 
 
 # ===== 注释保留合并 =====
 
-_TOP_KEY_RE = re.compile(r'^([A-Za-z_][\w]*)\s*:')
+def _contains_yaml_comments(source):
+    # 扫描标记之间的空白，避免将 Markdown 标题、URL、块标量内的 # 当作 YAML 注释。
+    previous = 0
+    for token in yaml.scan(source, Loader=yaml.SafeLoader):
+        if '#' in source[previous:token.start_mark.index]:
+            return True
+        previous = token.end_mark.index
+    return False
 
 
-def _merge_preserving_comments(original_text: str, new_data: dict) -> str:
-    """将新数据合并到原始文件，保留注释和空行结构"""
-    if not original_text.strip():
-        return _serialize_templates(new_data)
+def _merge_preserving_comments(source: str, existing: dict, updates: dict) -> str:
+    """仅替换有改动的顶层模板块，沿用文件头、相邻注释和其他模板的原文。"""
+    merged = {**existing, **updates}
+    if _same_yaml_values(merged, existing):
+        return source
+    node = yaml.compose(source, Loader=yaml.SafeLoader)
+    if not isinstance(node, yaml.MappingNode):
+        return _serialize_templates(merged)
+    if node.flow_style:
+        # flow 根映射没有独立的逐行模板块。重排映射时沿用文档前后的注释与标记。
+        prefix = source[:node.start_mark.index]
+        if prefix and not prefix.endswith('\n'):
+            prefix += '\n'
+        return prefix + _serialize_templates(merged) + source[node.end_mark.index:]
+    entries = [key for key, _ in node.value]
+    if any(key.tag != 'tag:yaml.org,2002:str' or key.start_mark.column != 0 for key in entries):
+        return _serialize_templates(merged)
 
-    sections: list[tuple[str, str | None, list[str], list[str]]] = []
-    current_comments: list[str] = []
-    current_key = None
-    current_lines = []
+    lines = source.splitlines(keepends=True)
+    end = node.end_mark.line + int(node.end_mark.column > 0)
+    additions = {key: value for key, value in updates.items() if key not in existing}
+    if additions:
+        lines[end:end] = ['\n', _serialize_templates(additions)]
+    for key in reversed(entries):
+        start = key.start_mark.line
+        name = key.value
+        if name in updates and not _same_yaml_values(existing.get(name), updates[name]):
+            last = end
+            while last > start and (not lines[last - 1].strip() or lines[last - 1].lstrip().startswith('#')):
+                last -= 1
+            lines[start:last] = [_serialize_templates({name: updates[name]})]
+        end = start
 
-    for line in original_text.split('\n'):
-        m = _TOP_KEY_RE.match(line)
-        if m:
-            if current_key is not None:
-                sections.append(('key', current_key, current_comments, current_lines))
-                current_comments = []
-            elif current_comments or (not sections):
-                sections.append(('header', None, current_comments, []))
-                current_comments = []
-            current_key = m.group(1)
-            current_lines = [line]
-        elif current_key is not None:
-            if line == '' or line.startswith('  ') or line.startswith('\t'):
-                current_lines.append(line)
-            elif line.startswith('#'):
-                sections.append(('key', current_key, [], current_lines))
-                current_key = None
-                current_lines = []
-                current_comments = [line]
-            else:
-                current_lines.append(line)
-        else:
-            current_comments.append(line)
-
-    if current_key is not None:
-        sections.append(('key', current_key, current_comments, current_lines))
-    elif current_comments:
-        sections.append(('tail', None, current_comments, []))
-
-    output: list[str] = []
-    used_keys = set()
-
-    for sec_type, key, comments, lines in sections:
-        if sec_type in ('header', 'tail'):
-            output.extend(comments)
-            continue
-
-        output.extend(comments)
-        used_keys.add(key)
-
-        if key in new_data:
-            output.extend(_serialize_template(key, new_data[key]))
-        else:
-            output.extend(lines)
-
-        trailing_blank = lines and lines[-1] == ''
-        if trailing_blank and (not output or output[-1] != ''):
-            output.append('')
-
-    for key, value in new_data.items():
-        if key not in used_keys:
-            output.append('')
-            block = _serialize_templates({key: value}).rstrip('\n')
-            output.append(block)
-
-    result = '\n'.join(output)
-    if not result.endswith('\n'):
-        result += '\n'
-    return result
+    candidate = ''.join(lines)
+    try:
+        if _same_yaml_values(yaml.safe_load(candidate), merged):
+            return candidate
+    except yaml.YAMLError:
+        pass
+    # 显式文档标记、块标量结尾空行等特殊布局也必须保留值和类型。
+    return _serialize_templates(merged)
 
 
 # ===== 路由处理 =====
@@ -219,6 +137,23 @@ async def handle_get_config(request: web.Request):
     return ok(result)
 
 
+def _save_yaml(path, content, expected):
+    """在目标目录校验实际写入的 YAML，再原子替换原文件。"""
+    fd, temp_path = tempfile.mkstemp(dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as tmp:
+            tmp.write(content)
+        with open(temp_path, encoding='utf-8') as saved:
+            if not _same_yaml_values(yaml.safe_load(saved), expected):
+                raise ValueError('保存后 YAML 内容或类型发生变化')
+        if os.path.isfile(path):
+            os.chmod(temp_path, stat.S_IMODE(os.stat(path).st_mode))
+        os.replace(temp_path, path)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temp_path)
+
+
 async def handle_save_config(request: web.Request):
     try:
         body = await request.json()
@@ -226,38 +161,38 @@ async def handle_save_config(request: web.Request):
         content = body.get('content', '')
         if file_name not in ('bot', 'settings', 'templates'):
             return error('无效的配置文件名', status=400)
-        if not content:
+        if not isinstance(content, str) or not content.strip():
             return error('内容不能为空', status=400)
+        expected = yaml.safe_load(content)
+        if not isinstance(expected, dict):
+            return error('配置必须是 YAML 映射', status=400)
 
-        cdir = _config_dir()
-        path = os.path.join(cdir, f'{file_name}.yaml')
-
-        # 备份
+        path = os.path.join(_config_dir(), f'{file_name}.yaml')
         if os.path.exists(path):
-            bak = path + '.bak'
             with open(path, encoding='utf-8') as f:
                 original_text = f.read()
-            with open(bak, 'w', encoding='utf-8') as fb:
-                fb.write(original_text)
-
-            # templates.yaml: 保留注释 + 正确序列化按钮
             if file_name == 'templates':
+                # 面板允许提交部分模板，保留其他条目与原始注释。
                 try:
-                    new_data = yaml.safe_load(content)
-                    if isinstance(new_data, dict):
-                        content = _merge_preserving_comments(original_text, new_data)
-                except Exception as e:
-                    log.debug(f'templates 注释保留合并失败: {e}')
+                    existing = yaml.safe_load(original_text)
+                except yaml.YAMLError:
+                    existing = None
+                if isinstance(existing, dict):
+                    merged = {**existing, **expected}
+                    # 源文件编辑器提交整份带注释的 YAML；可视化表单发送序列化后的数据。
+                    if not (existing.keys() <= expected.keys() and _contains_yaml_comments(content)):
+                        content = _merge_preserving_comments(original_text, existing, expected)
+                    expected = merged
+            with open(path + '.bak', 'w', encoding='utf-8') as backup:
+                backup.write(original_text)
 
-        with open(path, 'w', encoding='utf-8') as f:
-            f.write(content)
-
-        # bot 配置保存后立即触发热重载, 新增/移除的机器人无需重启即可连接
-        if file_name == 'bot':
-            mtime = os.path.getmtime(path)
-            cfg._do_reload('bot', path, mtime)
+        _save_yaml(path, content, expected)
+        if file_name in ('bot', 'settings'):
+            cfg._do_reload(file_name, path, os.path.getmtime(path))
 
         return ok(message='配置已保存')
+    except (ValueError, yaml.YAMLError) as e:
+        return error(str(e), status=400)
     except Exception as e:
         return error(str(e), status=500)
 

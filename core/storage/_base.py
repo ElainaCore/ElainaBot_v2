@@ -42,6 +42,10 @@ class _ExpiredLogError(FileNotFoundError):
     """保留策略已阻止重建该日期的数据库。"""
 
 
+class PendingLogWritesError(RuntimeError):
+    """保留了未提交的日志，存储恢复后可再次调用 shutdown。"""
+
+
 class _BatchQueue(Queue):
     def take(self, limit):
         """批量出队只获取一次队列锁；锁内不解析日志或执行 SQL。"""
@@ -505,6 +509,16 @@ class _BaseLogService:
         return (any(not q.empty() for t, q in self._queues.items() if t in _INSERTS)
                 or any(self._pending_batches.values()) or any(self._unprepared_batches.values()))
 
+    def _pending_details(self):
+        details = []
+        for log_type in self._queues:
+            for path, rows in self._pending_batches[log_type]:
+                details.append(f'{path} ({len(rows)} 条)')
+            waiting = self._queues[log_type].qsize() + len(self._unprepared_batches[log_type])
+            if waiting and log_type in _INSERTS:
+                details.append(f'{log_type} 待分批 {waiting} 条')
+        return details
+
     async def _shutdown_inner(self):
         with self._queue_lock:
             self._accepting = False
@@ -514,7 +528,7 @@ class _BaseLogService:
         while self._has_backlog():
             if not await self._flush_all():
                 # 不把持久化失败报告成停机成功，也不无期限重试阻塞退出。
-                raise RuntimeError(f'[{self._log_tag}] 停机刷写失败，未提交批次仍保留')
+                raise PendingLogWritesError(f'[{self._log_tag}] 停机刷写失败，保留未提交批次: {", ".join(self._pending_details())}')
         while self._io_futures:
             await asyncio.gather(*tuple(self._io_futures), return_exceptions=True)
             # gather 已完成的 Future 可能不让出执行权，完成回调仍需运行。

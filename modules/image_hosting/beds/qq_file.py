@@ -37,15 +37,15 @@ class Bed(BaseBed):
         if not self._cfg.get('enabled'):
             return (False, 'QQ分片文件图床未开启, 请在 image_hosting 模块配置中启用')
         target_type = target_type or self._cfg.get('target_type', 'group')
-        target_id = target_id or self._cfg.get('target_id', '') or await _auto_target(target_type)
-        if not target_id:
-            return (False, 'QQ分片文件图床无可用 target_id (未配置且自动获取失败)')
         if not isinstance(file_data, bytes) or not file_data:
             return (False, '无效的文件数据')
         if sender is None:
             sender = get_any_sender()
         if sender is None:
             return (False, '无可用机器人实例')
+        target_id = target_id or self._cfg.get('target_id', '') or await _auto_target(sender, target_type)
+        if not target_id:
+            return (False, '未找到该机器人可用的上传目标，请指定 target_id')
 
         kind = 'groups' if target_type == 'group' else 'users'
         scope = f'/v2/{kind}/{target_id}'
@@ -125,15 +125,21 @@ class Bed(BaseBed):
         return result['url'] if result.get('url') else (False, '未返回 raw_url (文件类型4无直链)')
 
 
-async def _auto_target(target_type):
-    """未配置 target_id 时自动从数据库取一个群/用户 openid"""
+async def _auto_target(sender, target_type):
+    """仅从此 sender 所属机器人的数据库选择上传目标。"""
     try:
-        from core.bot.manager import _bot_manager_ref
-        if not (_bot_manager_ref and _bot_manager_ref._bots):
-            return ''
-        ls = getattr(next(iter(_bot_manager_ref._bots.values())), 'log_service', None)
+        ls = getattr(sender, '_log_service', None)
         if ls is None:
-            return ''
+            from core.bot.manager import _bot_manager_ref
+            if _bot_manager_ref is None:
+                return ''
+            # 兼容没有绑定日志服务的发送器，凭同一实例或共享的令牌管理器确认归属。
+            token_manager = getattr(sender, '_token_mgr', None)
+            bot = next((b for b in _bot_manager_ref._bots.values()
+                        if b.sender is sender or (token_manager is not None and getattr(b, 'token_manager', None) is token_manager)), None)
+            if bot is None:
+                return ''
+            ls = bot.log_service
         if target_type == 'group':
             row = await ls.db_fetch_one(
                 'SELECT group_id FROM groups_users WHERE in_group=1 ORDER BY rowid DESC LIMIT 1')

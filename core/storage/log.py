@@ -204,6 +204,13 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
     def _has_backlog(self):
         return super()._has_backlog() or bool(self._data_pending) or not self._data_write_queue.empty()
 
+    def _pending_details(self):
+        details = super()._pending_details()
+        if self._data_pending or not self._data_write_queue.empty():
+            path = self._resolve_db_path('data')
+            details.append(f'{path} (未提交 {len(self._data_pending)} 条，待分批 {self._data_write_queue.qsize()} 条)')
+        return details
+
     def db_queue(self, sql, params=()):
         """非阻塞入队；返回是否接受。需提交确认/原子事务时用 db_execute / db_execute_ops。"""
         with self._queue_lock:

@@ -339,14 +339,14 @@ async def handle_toggle_bot(request: web.Request):
     sync_error = ''
     if app and app.bot_registry is not None:
         try:
-            await app.bot_registry._sync()
+            await app.bot_registry._sync(report_appid=appid)
         except Exception as e:
             log.error(f'机器人同步失败: {e}')
             sync_error = str(e)
 
     status = '启用' if enabled else '关闭'
     if sync_error:
-        return ok(message=f'机器人 {appid} 已{status} (同步异常: {sync_error})')
+        return error(f'机器人 {appid} 的配置已保存，{status}未完成: {sync_error}', status=503)
     return ok(message=f'机器人 {appid} 已{status}')
 
 

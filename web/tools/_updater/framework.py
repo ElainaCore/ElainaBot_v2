@@ -3,27 +3,31 @@
 import asyncio
 import contextlib
 import fnmatch
+import hashlib
 import json
 import os
 import re
 import shutil
 import sqlite3
+import ssl
 import tempfile
 import threading
+import time
 import zipfile
 from datetime import datetime
 from pathlib import Path
 
 import aiohttp as _aiohttp
 import yaml
+from aiohttp.helpers import get_env_proxy_for_url
+from yarl import URL
 
 from core.application import get_app
 from web.tools._updater.mirror import detect_environment
 from web.tools._updater.shared import (
     DEFAULT_SKIP,
     DEFAULT_WHITELIST,
-    GITHUB_API_MIRRORS,
-    GITHUB_DOWNLOAD_URL,
+    GITHUB_API_URL,
     GITHUB_FILE_MIRRORS,
     GITHUB_REPO,
     _build_mirror_url,
@@ -34,13 +38,41 @@ from web.tools._zipsafe import remove_path, safe_extractall
 
 _SHA_RE = re.compile(r'[0-9a-f]{8,40}', re.IGNORECASE)
 _SQLITE_EXTENSIONS = ('.db', '.db3', '.s3db', '.sl3', '.sqlite', '.sqlite3')
-_INSTALL_LOCK = threading.Lock()  # 面板、定时任务和插件命令可使用不同的更新器实例
+_UPDATE_SLOT = threading.Lock()
+UPDATE_BUSY = '已有框架更新正在进行'
 
 
 def _normalize_version(version):
     """commit SHA 统一为 8 位短 SHA"""
     v = str(version or '').strip()
     return v[:8] if _SHA_RE.fullmatch(v) else v
+
+
+async def _proxy_settings(url):
+    # 只使用部署环境的代理设置，避免把 .netrc 的默认站点凭据发给下载镜像。
+    try:
+        proxy, auth = await asyncio.to_thread(get_env_proxy_for_url, URL(url))
+    except LookupError:
+        return {}
+    return {'proxy': proxy, 'proxy_auth': auth}
+
+
+async def _finish_in_thread(operation, *args):
+    """取消等待者时，先让已接手文件的工作线程结束。"""
+    worker = asyncio.get_running_loop().run_in_executor(None, operation, *args)
+    cancellation = None
+    while True:
+        try:
+            result = await asyncio.shield(worker)
+            break
+        except asyncio.CancelledError as exc:
+            cancellation = exc
+            if worker.done():
+                result = worker.result()
+                break
+    if cancellation is not None:
+        raise cancellation
+    return result
 
 
 class FrameworkUpdater:
@@ -53,6 +85,10 @@ class FrameworkUpdater:
         self.skip_files = self._load_skip_files()
         self.whitelist = self._load_setting('update_whitelist', None) or list(DEFAULT_WHITELIST)
         self.current_version = self._load_version()
+        self._commits_lock = asyncio.Lock()
+        self._main_history: list[dict] = []
+        self._history_time = 0.0
+        self._api_retry_at = 0.0
         self.progress = {
             'stage': 'idle',
             'message': '',
@@ -169,49 +205,46 @@ class FrameworkUpdater:
     # ==================== 检查更新 ====================
 
     async def _fetch_api(self, path=''):
-        """通过多个 API 代理访问 GitHub API"""
-        headers = {
-            'User-Agent': 'Mozilla/5.0 ElainaBot/1.0',
-            'Accept': 'application/vnd.github+json',
-        }
-        timeout = _aiohttp.ClientTimeout(total=15)
-        urls = [base + path for base in GITHUB_API_MIRRORS]
-        async with _aiohttp.ClientSession() as session:
-            for u in urls:
-                try:
-                    log.debug(f'API 请求: {u}')
-                    async with session.get(
-                        u,
-                        headers=headers,
-                        timeout=timeout,
-                        allow_redirects=True,
-                    ) as resp:
-                        if resp.status == 200:
-                            ct = resp.headers.get('content-type', '')
-                            body = await resp.read()
-                            if b'[' in body[:2] or b'{' in body[:2]:
-                                return json.loads(body)
-                            log.debug(f'API 返回非 JSON: {ct}, url={u}')
-                        else:
-                            log.debug(f'API 状态码 {resp.status}: {u}')
-                except Exception as e:
-                    log.debug(f'API 请求失败: {u} -> {e}')
-                    continue
-        return None
+        """版本和文件摘要的信任根始终是官方仓库。"""
+        if self._api_retry_at > time.time():
+            raise RuntimeError(f'GitHub API 限流，请在 {datetime.fromtimestamp(self._api_retry_at):%H:%M:%S} 后重试')
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        tls.load_default_certs()
+        url = GITHUB_API_URL + path
+        proxy = await _proxy_settings(url)
+        async with (
+            _aiohttp.ClientSession(timeout=_aiohttp.ClientTimeout(total=20)) as session,
+            session.get(url, ssl=tls, allow_redirects=False, **proxy) as resp,
+        ):
+            if resp.status in (403, 429) and (resp.status == 429 or resp.headers.get('Retry-After') or resp.headers.get('X-RateLimit-Remaining') == '0'):
+                reset = resp.headers.get('X-RateLimit-Reset', '')
+                wait = resp.headers.get('Retry-After', '')
+                reset_time = int(reset) if reset.isdigit() and resp.headers.get('X-RateLimit-Remaining') == '0' else 0
+                wait_seconds = int(wait) if wait.isdigit() else (1 if reset_time else 60)
+                self._api_retry_at = max(reset_time, time.time() + wait_seconds)
+                raise RuntimeError(f'GitHub API 限流，请在 {datetime.fromtimestamp(self._api_retry_at):%H:%M:%S} 后重试')
+            if resp.status != 200:
+                raise RuntimeError(f'官方 GitHub API 校验失败 (HTTP {resp.status})')
+            return await resp.json()
+
+    async def _main_commits(self):
+        # 更新页会同时读取版本和日志，两个请求共享同一份官方响应。
+        async with self._commits_lock:
+            if not self._main_history or time.monotonic() - self._history_time > 10:
+                history = await self._fetch_api('/commits?sha=main&per_page=20')
+                if not isinstance(history, list) or not history:
+                    raise ValueError('无法获取官方 main 分支的提交')
+                self._main_history = history
+                self._history_time = time.monotonic()
+            return self._main_history
 
     async def check_for_updates(self):
         try:
-            self._report('checking', '正在检查更新...', 0)
-            commits = await self._fetch_api('/commits?per_page=10')
-            if not commits or not isinstance(commits, list):
-                self._report('idle', '', 0)
-                return {'has_update': False, 'error': '无法获取更新信息'}
-
+            commits = await self._main_commits()
             latest = commits[0].get('sha', '')[:8]
             current = self.current_version[:8] if len(self.current_version) >= 8 else self.current_version
             has_update = (current != latest and self.current_version != 'unknown') or self.current_version == 'unknown'
 
-            self._report('idle', '', 0)
             return {
                 'has_update': has_update,
                 'latest_version': latest,
@@ -220,27 +253,43 @@ class FrameworkUpdater:
                 'error': None,
             }
         except Exception as e:
-            self._report('idle', '', 0)
-            return {'has_update': False, 'error': str(e)}
+            return {'has_update': False, 'error': str(e) or type(e).__name__}
 
     async def fetch_changelog(self):
         """获取更新日志 (commits)"""
-        return await self._fetch_api('/commits?per_page=20')
+        return await self._main_commits()
 
     # ==================== 下载 ====================
+
+    async def _release_tree(self, version):
+        version = str(version or 'latest').strip()
+        if version not in ('latest', 'main') and not re.fullmatch(r'[0-9a-f]{7,40}', version, re.IGNORECASE):
+            raise ValueError('版本必须为 Commit SHA、main 或 latest')
+        ref = 'main' if version in ('latest', 'main') else version
+        history = self._main_history if time.monotonic() - self._history_time <= 10 else []
+        matches = [item for item in history if item['sha'].startswith(ref.lower())]
+        pinned = matches[0] if len(matches) == 1 else None
+        commit = pinned or await self._fetch_api(f'/commits/{ref}')
+        sha = commit['sha']
+        tree_sha = commit['commit']['tree']['sha']
+        if not all(re.fullmatch(r'[0-9a-f]{40}', value) for value in (sha, tree_sha)):
+            raise ValueError('官方仓库返回了无效的提交或文件树')
+        if ref != 'main' and pinned is None:
+            comparison = await self._fetch_api(f'/compare/{sha}...main?per_page=1')
+            if not sha.startswith(ref.lower()) or comparison['merge_base_commit']['sha'] != sha:
+                raise ValueError('所选提交不在官方 main 的历史中')
+        tree = await self._fetch_api(f'/git/trees/{tree_sha}?recursive=1')
+        if tree.get('sha') != tree_sha or tree.get('truncated') is not False:
+            raise ValueError('未获得官方仓库完整文件清单')
+        return sha, tree['tree']
 
     async def download_update(self, version):
         zip_file = None
         completed = False
         try:
             self._report('downloading', '正在选择最快镜像...', 5)
-            version = str(version or 'latest').strip()
-            if version in ('latest', 'main'):
-                original = GITHUB_DOWNLOAD_URL
-            elif re.fullmatch(r'[0-9a-f]{7,40}', version, re.IGNORECASE):
-                original = f'https://github.com/{GITHUB_REPO}/archive/{version}.zip'
-            else:
-                raise ValueError('版本必须为 Commit SHA、main 或 latest')
+            sha, entries = await self._release_tree(version)
+            original = f'https://github.com/{GITHUB_REPO}/archive/{sha}.zip'
 
             temp_dir = self.base_dir / 'data' / 'temp_update'
             temp_dir.mkdir(parents=True, exist_ok=True)
@@ -256,7 +305,8 @@ class FrameworkUpdater:
                     url = _build_mirror_url(original, mirror)
                     try:
                         self._report('downloading', f'下载中 (线路: {mirror or "直连"})...', 8)
-                        async with session.get(url, headers=headers, timeout=timeout, allow_redirects=True) as resp:
+                        proxy = await _proxy_settings(url)
+                        async with session.get(url, headers=headers, timeout=timeout, allow_redirects=True, **proxy) as resp:
                             if resp.status != 200:
                                 raise RuntimeError(f'HTTP {resp.status}')
                             total = int(resp.headers.get('content-length', 0))
@@ -269,8 +319,7 @@ class FrameworkUpdater:
                                         percent = min(downloaded * 100 // total, 100)
                                         self._report('downloading', f'下载中... {percent}%', 10 + percent * 30 // 100)
 
-                        # 镜像可能返回 HTTP 200 的 HTML 错误页或损坏的归档。
-                        await asyncio.to_thread(self._validate_update_zip, zip_file)
+                        await _finish_in_thread(self._validate_update_zip, zip_file, sha, entries)
                         completed = True
                         self._report('downloading', '下载完成', 40)
                         return str(zip_file)
@@ -289,14 +338,43 @@ class FrameworkUpdater:
                     zip_file.unlink(missing_ok=True)
 
     @staticmethod
-    def _validate_update_zip(path):
-        """下载成功前验证 ZIP 目录和文件 CRC，不依赖文件大小猜测。"""
+    def _validate_update_zip(path, commit, tree):
+        """将下载内容逐个匹配到官方提交中的 Git blob，再允许安装。"""
+        prefix = f'{GITHUB_REPO.split("/")[-1]}-{commit}/'
+        files = {item['path']: item for item in tree if item['type'] == 'blob'}
+        directories = {item['path'] for item in tree if item['type'] == 'tree'} | {''}
+        if not files or len(files) + len(directories) - 1 != len(tree):
+            raise ValueError('官方提交包含不支持的文件类型')
         with zipfile.ZipFile(path) as archive:
-            if not archive.namelist():
-                raise ValueError('更新包为空')
-            bad_file = archive.testzip()
-            if bad_file:
-                raise ValueError(f'更新包校验失败: {bad_file}')
+            for member in archive.infolist():
+                if not member.filename.startswith(prefix):
+                    raise ValueError('更新包的提交目录不匹配')
+                name = member.filename[len(prefix):]
+                if member.is_dir() and name.rstrip('/') in directories:
+                    continue
+                item = files.pop(name, None)
+                if item is None or item['mode'] not in ('100644', '100755'):
+                    raise ValueError(f'更新包成员与提交不符: {name}')
+                size = item['size']
+                windows_text = name.lower().endswith(('.bat', '.cmd', '.ps1'))
+                if member.file_size != size and not (windows_text and size < member.file_size <= 2 * size):
+                    raise ValueError(f'更新文件大小不符: {name}')
+                digest = hashlib.sha1(f'blob {size}\0'.encode())
+                with archive.open(member) as file:
+                    if member.file_size != size:
+                        # git archive 可按 .gitattributes 将脚本展开为 CRLF。
+                        raw = file.read()
+                        canonical = raw.replace(b'\r\n', b'\n')
+                        if len(canonical) != size or canonical.replace(b'\n', b'\r\n') != raw:
+                            raise ValueError(f'更新文件换行格式不符: {name}')
+                        digest.update(canonical)
+                    else:
+                        for chunk in iter(lambda: file.read(1024 * 1024), b''):
+                            digest.update(chunk)
+                if digest.hexdigest() != item['sha']:
+                    raise ValueError(f'更新文件摘要不符: {name}')
+        if files:
+            raise ValueError(f'更新包缺少提交中的 {len(files)} 个文件')
 
     # ==================== 备份 ====================
 
@@ -495,6 +573,13 @@ class FrameworkUpdater:
                     directory.rmdir()
 
     def apply_update(self, zip_file, version, skip_backup=False):
+        reservation = self.reserve_update()
+        if reservation is None:
+            return {'success': False, 'message': UPDATE_BUSY}
+        with reservation:
+            return self._apply_update(zip_file, version, skip_backup)
+
+    def _apply_update(self, zip_file, version, skip_backup):
         result = {
             'success': False,
             'message': '',
@@ -502,38 +587,98 @@ class FrameworkUpdater:
             'skipped': 0,
             'config_diff': None,
         }
-        with _INSTALL_LOCK:
-            try:
-                if skip_backup:
-                    self._report('backing_up', '跳过备份...', 45)
-                else:
-                    self._report('backing_up', '正在备份...', 45)
-                    if not self.backup_current_version():
-                        raise OSError('备份失败')
+        try:
+            if skip_backup:
+                self._report('backing_up', '跳过备份...', 45)
+            else:
+                self._report('backing_up', '正在备份...', 45)
+                if not self.backup_current_version():
+                    raise OSError('备份失败')
 
-                self._report('updating', '正在解压...', 55)
-                temp_root = self.base_dir / 'data' / 'temp_update'
-                temp_root.mkdir(exist_ok=True)
-                with tempfile.TemporaryDirectory(dir=temp_root, ignore_cleanup_errors=True) as temp:
-                    with zipfile.ZipFile(zip_file) as zf:
-                        safe_extractall(zf, temp)
-                    items = list(Path(temp).iterdir())
-                    source = items[0] if len(items) == 1 and items[0].is_dir() else Path(temp)
-                    self._report('updating', '正在更新文件...', 60)
-                    self._install_files(source, version, result)
-                with contextlib.suppress(OSError):
-                    os.remove(zip_file)
-                result['success'] = True
-                result['message'] = f'更新成功！更新 {result["updated"]} 个文件，跳过 {result["skipped"]} 个'
-                self._report('completed', result['message'], 100, result['config_diff'])
-            except Exception as e:
-                result['message'] = f'更新失败: {e}'
-                self._report('failed', result['message'], 0)
+            self._report('updating', '正在解压...', 55)
+            temp_root = self.base_dir / 'data' / 'temp_update'
+            temp_root.mkdir(exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=temp_root, ignore_cleanup_errors=True) as temp:
+                with zipfile.ZipFile(zip_file) as zf:
+                    safe_extractall(zf, temp)
+                items = list(Path(temp).iterdir())
+                source = items[0] if len(items) == 1 and items[0].is_dir() else Path(temp)
+                self._report('updating', '正在更新文件...', 60)
+                self._install_files(source, version, result)
+            with contextlib.suppress(OSError):
+                os.remove(zip_file)
+            result['success'] = True
+            result['message'] = f'更新成功！更新 {result["updated"]} 个文件，跳过 {result["skipped"]} 个'
+            self._report('completed', result['message'], 100, result['config_diff'])
+        except Exception as e:
+            result['message'] = f'更新失败: {e}'
+            self._report('failed', result['message'], 0)
         return result
 
     # ==================== 更新流程 ====================
 
+    @staticmethod
+    def is_update_reserved():
+        return _UPDATE_SLOT.locked()
+
+    @staticmethod
+    def reserve_update():
+        if not _UPDATE_SLOT.acquire(blocking=False):
+            return None
+        reservation = contextlib.ExitStack()
+        reservation.callback(_UPDATE_SLOT.release)
+        return reservation
+
+    def start_update(self, version=None, *, force=False, skip_backup=False, auto_restart=False, mirror=None):
+        reservation = self.reserve_update()
+        if reservation is None:
+            return None
+
+        async def run():
+            try:
+                if mirror:
+                    self.set_custom_mirror(mirror)
+                selected = version
+                if selected in (None, 'main', 'latest') or force:
+                    check = await self.check_for_updates()
+                    if check.get('error'):
+                        raise RuntimeError(check['error'])
+                    if selected is None and not force and not check['has_update']:
+                        self._report('completed', '已是最新版本', 100)
+                        return {'success': False, 'message': '已是最新版本'}
+                    selected = check['latest_version']
+                return await self._update_selected(selected, skip_backup, auto_restart)
+            except Exception as exc:
+                self._report('failed', f'更新失败: {exc}', 0)
+                return {'success': False, 'message': str(exc)}
+
+        try:
+            self._report('preparing', '准备更新...', 0)
+            task = asyncio.create_task(run())
+        except BaseException:
+            reservation.close()
+            raise
+        self._online_task = task
+        def finished(completed):
+            try:
+                if completed.cancelled() and self.progress['is_updating']:
+                    self._report('failed', '更新已取消', 0)
+            finally:
+                reservation.close()
+
+        task.add_done_callback(finished)
+        return task
+
+    async def _wait_for_update(self, version=None, **options):
+        task = self.start_update(version, **options)
+        if task is None:
+            return {'success': False, 'message': UPDATE_BUSY}
+        return await asyncio.shield(task)
+
     async def update_to_version(self, version, skip_backup=False, auto_restart=False):
+        return await self._wait_for_update(version, skip_backup=skip_backup, auto_restart=auto_restart)
+
+    async def _update_selected(self, version, skip_backup, auto_restart):
         # 更新前环境检查
         env = detect_environment()
         if not env['writable']:
@@ -543,9 +688,14 @@ class FrameworkUpdater:
         self._report('preparing', f'准备更新到 {version}...', 0)
         zip_file = await self.download_update(version)
         if not zip_file:
-            return {'success': False, 'message': '下载失败'}
+            return {'success': False, 'message': self.progress['message'] or '下载失败'}
         # apply_update 为同步阻塞操作 (备份/解压/复制), 放线程执行避免阻塞事件循环导致进度接口无响应
-        result = await asyncio.to_thread(self.apply_update, zip_file, version, skip_backup)
+        try:
+            result = await _finish_in_thread(self._apply_update, zip_file, version, skip_backup)
+        finally:
+            if Path(zip_file).parent == self.base_dir / 'data' / 'temp_update':
+                with contextlib.suppress(OSError):
+                    Path(zip_file).unlink(missing_ok=True)
         if result['success']:
             result['environment'] = env
             if auto_restart:
@@ -553,24 +703,10 @@ class FrameworkUpdater:
         return result
 
     async def update_to_latest(self, skip_backup=False, auto_restart=False):
-        check = await self.check_for_updates()
-        if check.get('error'):
-            return {'success': False, 'message': f'检查失败: {check["error"]}'}
-        if not check['has_update']:
-            return {'success': False, 'message': '已是最新版本'}
-        return await self.update_to_version(check['latest_version'], skip_backup=skip_backup, auto_restart=auto_restart)
+        return await self._wait_for_update(skip_backup=skip_backup, auto_restart=auto_restart)
 
     async def force_update(self, skip_backup=False, auto_restart=False):
-        try:
-            self._report('checking', '获取最新版本...', 0)
-            commits = await self._fetch_api('/commits?per_page=1')
-            if not commits or not isinstance(commits, list):
-                return {'success': False, 'message': '无法获取版本信息'}
-            latest = commits[0].get('sha', '')[:8]
-            return await self.update_to_version(latest, skip_backup=skip_backup, auto_restart=auto_restart)
-        except Exception as e:
-            self._report('failed', f'获取版本失败: {e}', 0)
-            return {'success': False, 'message': str(e)}
+        return await self._wait_for_update(force=True, skip_backup=skip_backup, auto_restart=auto_restart)
 
     @staticmethod
     def _trigger_restart():
@@ -589,6 +725,13 @@ class FrameworkUpdater:
 
     def update_from_upload(self, zip_file_path, version_name=None, skip_backup=False, auto_restart=False):
         """从上传的压缩包更新"""
+        reservation = self.reserve_update()
+        if reservation is None:
+            return {'success': False, 'message': UPDATE_BUSY}
+        with reservation:
+            return self._apply_reserved_upload(zip_file_path, version_name, skip_backup, auto_restart)
+
+    def _apply_reserved_upload(self, zip_file_path, version_name, skip_backup, auto_restart):
         try:
             self._report('preparing', '准备从上传的压缩包更新...', 0)
             if not os.path.exists(zip_file_path):
@@ -600,7 +743,7 @@ class FrameworkUpdater:
 
             version = version_name or f'upload_{datetime.now().strftime("%Y%m%d_%H%M%S")}'
             self._report('updating', '正在应用更新...', 40)
-            result = self.apply_update(zip_file_path, version, skip_backup=skip_backup)
+            result = self._apply_update(zip_file_path, version, skip_backup=skip_backup)
             if result['success'] and auto_restart:
                 self._trigger_restart()
             return result

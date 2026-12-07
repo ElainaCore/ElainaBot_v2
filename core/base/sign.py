@@ -2,10 +2,13 @@
 """HTTP 回调签名验证"""
 
 import json
+import time
 from functools import lru_cache
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric import ed25519
+
+_MAX_SIGNATURE_SKEW = 300  # 秒，允许平台与本机之间的小幅时钟偏差
 
 
 def _private_key(bot_secret: str) -> ed25519.Ed25519PrivateKey:
@@ -23,7 +26,9 @@ def _public_key(bot_secret: str) -> ed25519.Ed25519PublicKey:
 
 def verify_event_signature(bot_secret: str, timestamp: str | None, raw_body: bytes, signature: str | None) -> bool:
     """按 QQ 协议验证时间戳和原始 HTTP 请求体。"""
-    if not timestamp or not timestamp.isascii() or not timestamp.isdecimal():
+    if not timestamp or len(timestamp) > 12 or not timestamp.isascii() or not timestamp.isdecimal():
+        return False
+    if abs(int(time.time()) - int(timestamp)) > _MAX_SIGNATURE_SKEW:
         return False
     if not signature or len(signature) != 128:
         return False

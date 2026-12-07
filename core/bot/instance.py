@@ -10,7 +10,19 @@ from core.message.sender import MessageSender
 from core.module.connection_status import ConnectionStatusManager
 from core.network.access import DEFAULT_API_VERSION, TokenManager
 from core.network.websocket import WSClient
+from core.storage._base import PendingLogWritesError
 from core.storage.log import LogService
+
+
+def check_stop_results(label, resources, results):
+    failures = {name: result for name, result in zip(resources, results, strict=True) if isinstance(result, BaseException)}
+    if failures:
+        details = '；'.join(f'{name}: {error}' for name, error in failures.items())
+        message = f'{label}停止失败: {details}'
+        get_logger(FRAMEWORK, label).error(message)
+        if any(isinstance(error, PendingLogWritesError) for error in failures.values()):
+            raise PendingLogWritesError(message)
+        raise RuntimeError(message)
 
 
 class BotInstance:
@@ -134,15 +146,13 @@ class BotInstance:
     async def stop(self, *, reason='local_stop'):
         """停止机器人"""
         self._webhook_status.publish('stopped', reason=reason)
-        tasks = []
+        tasks = {
+            '日志服务': self.log_service.shutdown(),
+            '消息发送': self.sender.close(),
+            '令牌服务': self.token_manager.close(),
+        }
         if self.ws_client:
-            tasks.append(self.ws_client.close(reason=reason))
-        tasks.extend(
-            [
-                self.log_service.shutdown(),
-                self.sender.close(),
-                self.token_manager.close(),
-            ]
-        )
-        await asyncio.gather(*tasks, return_exceptions=True)
+            tasks['WebSocket'] = self.ws_client.close(reason=reason)
+        results = await asyncio.gather(*tasks.values(), return_exceptions=True)
+        check_stop_results(self.appid, tasks, results)
         get_logger(FRAMEWORK, self.name).info('已停止')

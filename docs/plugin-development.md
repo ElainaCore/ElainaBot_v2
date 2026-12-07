@@ -308,7 +308,7 @@ from core.plugin.decorators import handler, interceptor, on_load, on_unload
 | `name` | 函数名 | Web 面板和日志中的处理器名称 |
 | `desc` | 空字符串 | 功能描述 |
 | `priority` | `0` | 数字越大越先匹配、先执行 |
-| `owner_only` | `False` | 消息事件仅允许当前机器人配置的主人触发 |
+| `owner_only` | `False` | 仅允许当前机器人配置的主人触发；按钮回调与其他事件也检查发起人 |
 | `group_only` | `False` | 仅群聊场景 |
 | `direct_only` | `False` | 仅私聊场景 |
 | `channel_only` | `False` | 仅频道场景 |
@@ -318,7 +318,7 @@ from core.plugin.decorators import handler, interceptor, on_load, on_unload
 | `block` | `False` | 命中后停止收集后续低优先级处理器 |
 | `fallback` | `False` | 只在普通处理器未命中后参与匹配；也可传入 `Callable[[Event], bool]` |
 
-`owner_only` 属于消息分发权限。生命周期事件和其他非消息事件走快速分发路径，不应把 `owner_only` 当作这类事件的授权校验。
+消息和按钮回调都遵循黑名单与维护设置。需要在维护期间或屏蔽用户命令期间继续观察入群、退群等平台通知的插件，应在 `event_types` 中显式订阅相应通知。带有 `owner_only=True` 的通知处理器仍要求事件包含已配置的主人身份。
 
 ### 4.2 事件类型
 

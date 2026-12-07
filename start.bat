@@ -141,7 +141,6 @@ switch ($FirstArgument.ToLowerInvariant()) {
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$BootstrapVersion = '5'
 $MinimumPythonVersion = '3.11'
 $ManagedPythonVersion = '3.13'
 $DefaultPythonInstallMirror = 'https://registry.npmmirror.com/-/binary/python'
@@ -150,45 +149,16 @@ $PythonInstallMirror = if (-not [string]::IsNullOrWhiteSpace($env:ELAINABOT_PYTH
 } else {
     $DefaultPythonInstallMirror
 }
-$PipMirror = 'https://pypi.tuna.tsinghua.edu.cn/simple'
-$OfficialPipSource = 'https://pypi.org/simple'
-$FrameworkArchiveUrl = 'https://github.com/ElainaCore/ElainaBot_v2/archive/refs/heads/main.zip'
-$FrameworkManualDownloadUrl = 'https://codeload.github.com/ElainaCore/ElainaBot_v2/zip/refs/heads/main'
-$FrameworkMirrors = @(
-    'https://github.chenc.dev/'
-    'https://fastgit.cc/'
-    'https://gh.dpik.top/'
-    'https://gh.jasonzeng.dev/'
-    'https://ghf.xn--eqrr82bzpe.top/'
-    'https://gh.xxooo.cf/'
-    'https://ghproxy.imciel.com/'
-    'https://ghproxy.cxkpro.top/'
-    'https://gh.927223.xyz/'
-    'https://gitproxy.mrhjx.cn/'
-)
-$WebPanelPackage = 'pywebview>=6.2,<7'
+$FrameworkArchiveUrl = 'https://codeload.github.com/ElainaCore/ElainaBot_v2/zip/refs/heads/main'
 $RootDir = [IO.Path]::GetFullPath($env:ELAINABOT_ROOT)
 $VenvDir = Join-Path $RootDir '.venv'
 $VenvPython = Join-Path $VenvDir 'Scripts\python.exe'
 $ToolsDir = Join-Path $RootDir '.bootstrap\uv'
-$StampFile = Join-Path $VenvDir '.elainabot-requirements.sha256'
 Set-Location $RootDir
 
 function Write-Step {
     param([string]$Message)
     Write-ConsoleLine "[ElainaBot] $Message" Cyan
-}
-
-function Write-DependencyProgress {
-    param(
-        [Parameter(Mandatory = $true)][ValidateRange(0, 100)][int]$Percent,
-        [Parameter(Mandatory = $true)][string]$Activity
-    )
-
-    $width = 30
-    $filled = [Math]::Min($width, [Math]::Floor($Percent * $width / 100))
-    $bar = ('#' * $filled) + ('-' * ($width - $filled))
-    Write-ConsoleLine ("[ElainaBot] [5/6] [$bar] {0,3}%  $Activity" -f $Percent)
 }
 
 function Refresh-ProcessPath {
@@ -276,39 +246,6 @@ function Invoke-VisibleProcess {
     } finally {
         if ($process) { $process.Dispose() }
         Remove-Item -LiteralPath $stdoutPath,$stderrPath -Force -ErrorAction SilentlyContinue
-    }
-}
-
-function Invoke-PipInstall {
-    param([Parameter(Mandatory = $true)][string[]]$Arguments)
-
-    $richDisplayArguments = @('--progress-bar', 'on')
-    $compatibleDisplayArguments = @('--progress-bar', 'off', '--no-color')
-    Write-Step '正在优先使用清华 PyPI 镜像安装依赖...'
-    Write-Step 'pip 正在解析、下载并安装依赖，请稍候；过程中会持续显示包名。'
-
-    if ($UseRichConsoleOutput) {
-        $pipArguments = @('-u', '-m', 'pip', 'install', '--disable-pip-version-check') + $richDisplayArguments + @('--index-url', $PipMirror) + $Arguments
-        & $VenvPython @pipArguments
-        $pipExitCode = $LASTEXITCODE
-        if ($pipExitCode -ne 0) {
-            Write-Step '动态进度模式执行失败，正在使用纯文本兼容模式重试当前镜像...'
-            $pipArguments = @('-u', '-m', 'pip', 'install', '--disable-pip-version-check') + $compatibleDisplayArguments + @('--index-url', $PipMirror) + $Arguments
-            $pipExitCode = Invoke-VisibleProcess -FilePath $VenvPython -Arguments $pipArguments -HeartbeatMessage 'pip 仍在以兼容模式处理依赖，请耐心等待...'
-        }
-    } else {
-        $pipArguments = @('-u', '-m', 'pip', 'install', '--disable-pip-version-check') + $compatibleDisplayArguments + @('--index-url', $PipMirror) + $Arguments
-        $pipExitCode = Invoke-VisibleProcess -FilePath $VenvPython -Arguments $pipArguments -HeartbeatMessage 'pip 仍在处理依赖，请耐心等待...'
-    }
-    if ($pipExitCode -eq 0) {
-        return
-    }
-
-    Write-Step '镜像源安装失败，正在切换到官方 PyPI...'
-    $fallbackArguments = @('-u', '-m', 'pip', 'install', '--disable-pip-version-check') + $compatibleDisplayArguments + @('--index-url', $OfficialPipSource) + $Arguments
-    $fallbackExitCode = Invoke-VisibleProcess -FilePath $VenvPython -Arguments $fallbackArguments -HeartbeatMessage '官方 PyPI 仍在以兼容模式处理依赖，请耐心等待...'
-    if ($fallbackExitCode -ne 0) {
-        throw "命令执行失败，退出代码 ${fallbackExitCode}：$VenvPython $($fallbackArguments -join ' ')"
     }
 }
 
@@ -596,17 +533,19 @@ function Ensure-VirtualEnvironment {
     throw '系统 Python 无法创建虚拟环境，请确认 Python 安装包含 venv 模块。'
 }
 
+$FrameworkRequired = @(
+    'main.py',
+    'requirements.txt',
+    'pyproject.toml',
+    'config/settings.example.yaml',
+    'core/application.py',
+    'core/base/config.py',
+    'core/base/pip_helper.py',
+    'web/setup.py'
+)
+
 function Test-FrameworkComplete {
-    $required = @(
-        'main.py',
-        'requirements.txt',
-        'pyproject.toml',
-        'config/settings.example.yaml',
-        'core/application.py',
-        'core/base/config.py',
-        'web/setup.py'
-    )
-    foreach ($relativePath in $required) {
+    foreach ($relativePath in $FrameworkRequired) {
         if (-not (Test-Path -LiteralPath (Join-Path $RootDir $relativePath) -PathType Leaf)) {
             return $false
         }
@@ -614,108 +553,6 @@ function Test-FrameworkComplete {
     return $true
 }
 
-function Get-FrameworkDownloadUrls {
-    $customMirror = [string]$env:ELAINABOT_FRAMEWORK_MIRROR
-    if (-not [string]::IsNullOrWhiteSpace($customMirror)) {
-        $customMirror = $customMirror.Trim().TrimEnd('/')
-        if ($customMirror -match '\.(zip)(\?.*)?$') {
-            Write-Output $customMirror
-        } else {
-            Write-Output ("$customMirror/$FrameworkArchiveUrl")
-        }
-    }
-    foreach ($mirror in $FrameworkMirrors) {
-        Write-Output ("$($mirror.TrimEnd('/'))/$FrameworkArchiveUrl")
-    }
-    Write-Output $FrameworkArchiveUrl
-}
-
-function Get-AvailableFrameworkDownloadUrl {
-    $urls = @(Get-FrameworkDownloadUrls | Select-Object -Unique)
-    if ($urls.Count -eq 0) {
-        throw '没有可用的框架下载地址。'
-    }
-
-    Write-Step "正在并发检测 $($urls.Count) 个框架下载源..."
-    $probeSource = @'
-import concurrent.futures
-import os
-import socket
-import sys
-import urllib.request
-
-urls = [line for line in os.environ['ELAINABOT_FRAMEWORK_PROBE_URLS'].splitlines() if line]
-zip_signatures = (b'PK\x03\x04', b'PK\x05\x06', b'PK\x07\x08')
-
-default_getaddrinfo = socket.getaddrinfo
-def ipv4_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
-    results = default_getaddrinfo(host, port, family, type, proto, flags)
-    ipv4_results = [item for item in results if item[0] == socket.AF_INET]
-    return ipv4_results or results
-socket.getaddrinfo = ipv4_getaddrinfo
-
-proxy_config = urllib.request.getproxies()
-
-def probe(item):
-    index, url = item
-    openers = [urllib.request.build_opener(urllib.request.ProxyHandler({}))]
-    if any(name in proxy_config for name in ('http', 'https', 'all')):
-        openers.append(urllib.request.build_opener(urllib.request.ProxyHandler(proxy_config)))
-    for opener in openers:
-        try:
-            request = urllib.request.Request(
-                url,
-                headers={
-                    'User-Agent': 'ElainaBot-Startup-Mirror-Test',
-                    'Accept': 'application/zip, application/octet-stream;q=0.9, */*;q=0.1',
-                    'Accept-Encoding': 'identity',
-                    'Range': 'bytes=0-3',
-                },
-            )
-            with opener.open(request, timeout=3) as response:
-                if response.read(4) in zip_signatures:
-                    return index
-        except Exception:
-            pass
-    return None
-
-with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(urls))) as executor:
-    available = [index for index in executor.map(probe, enumerate(urls)) if index is not None]
-
-if not available:
-    raise SystemExit(1)
-print(urls[min(available)])
-'@
-
-    $previousProbeUrls = $env:ELAINABOT_FRAMEWORK_PROBE_URLS
-    try {
-        $env:ELAINABOT_FRAMEWORK_PROBE_URLS = $urls -join "`n"
-        $previousPreference = $ErrorActionPreference
-        try {
-            $ErrorActionPreference = 'Continue'
-            $probeOutput = @($probeSource | & $VenvPython - 2>&1)
-            $probeExitCode = $LASTEXITCODE
-        } finally {
-            $ErrorActionPreference = $previousPreference
-        }
-    } finally {
-        if ($null -eq $previousProbeUrls) {
-            Remove-Item Env:ELAINABOT_FRAMEWORK_PROBE_URLS -ErrorAction SilentlyContinue
-        } else {
-            $env:ELAINABOT_FRAMEWORK_PROBE_URLS = $previousProbeUrls
-        }
-    }
-
-    if ($probeExitCode -ne 0 -or $probeOutput.Count -eq 0) {
-        throw "下载框架失败，请手动下载：[https://github.com/ElainaCore/ElainaBot_v2]($FrameworkManualDownloadUrl)"
-    }
-    $availableUrl = $probeOutput[-1].ToString().Trim()
-    if ([string]::IsNullOrWhiteSpace($availableUrl)) {
-        throw "下载框架失败，请手动下载：[https://github.com/ElainaCore/ElainaBot_v2]($FrameworkManualDownloadUrl)"
-    }
-    Write-Step "已找到可用框架下载源: $availableUrl"
-    return $availableUrl
-}
 function Invoke-FrameworkArchiveDownload {
     param(
         [Parameter(Mandatory = $true)][string]$Url,
@@ -723,6 +560,7 @@ function Invoke-FrameworkArchiveDownload {
     )
 
     $downloadSource = @'
+import hashlib
 import os
 import shutil
 import socket
@@ -742,10 +580,16 @@ def ipv4_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
     return ipv4_results or results
 socket.getaddrinfo = ipv4_getaddrinfo
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+expected_hash = os.environ.get('ELAINABOT_FRAMEWORK_SHA256', '').lower()
+redirect_handlers = [] if expected_hash else [NoRedirect()]
 proxy_config = urllib.request.getproxies()
-openers = [('direct-ipv4', urllib.request.build_opener(urllib.request.ProxyHandler({})))]
+openers = [('direct-ipv4', urllib.request.build_opener(urllib.request.ProxyHandler({}), *redirect_handlers))]
 if any(name in proxy_config for name in ('http', 'https', 'all')):
-    openers.append(('system-proxy-ipv4', urllib.request.build_opener(urllib.request.ProxyHandler(proxy_config))))
+    openers.append(('system-proxy-ipv4', urllib.request.build_opener(urllib.request.ProxyHandler(proxy_config), *redirect_handlers)))
 
 errors = []
 for mode, opener in openers:
@@ -796,6 +640,10 @@ for mode, opener in openers:
                 finally:
                     if close_progress_output:
                         progress_output.close()
+        if expected_hash:
+            with partial.open('rb') as archive:
+                if hashlib.file_digest(archive, 'sha256').hexdigest() != expected_hash:
+                    raise ValueError('SHA-256 mismatch')
         os.replace(partial, destination)
         print(mode)
         raise SystemExit(0)
@@ -823,7 +671,7 @@ raise SystemExit(1)
             $previousPreference = $ErrorActionPreference
             try {
                 $ErrorActionPreference = 'Continue'
-                $downloadOutput = @($downloadSource | & $VenvPython - 2>&1)
+                $downloadOutput = @($downloadSource | & $VenvPython -I - 2>&1)
                 $downloadExitCode = $LASTEXITCODE
             } finally {
                 $ErrorActionPreference = $previousPreference
@@ -895,6 +743,7 @@ required = (
     'config/settings.example.yaml',
     'core/application.py',
     'core/base/config.py',
+    'core/base/pip_helper.py',
     'web/setup.py',
 )
 missing = [relative for relative in required if not (source / relative).is_file()]
@@ -920,7 +769,7 @@ for item in source.rglob('*'):
         $env:ELAINABOT_RESTORE_ARCHIVE = $ArchivePath
         $env:ELAINABOT_RESTORE_STAGING = $StagingPath
         $env:ELAINABOT_RESTORE_ROOT = $RootDir
-        $restoreSource | & $VenvPython -
+        $restoreSource | & $VenvPython -I -
         $restoreExitCode = $LASTEXITCODE
     } finally {
         if ($null -eq $previousArchive) { Remove-Item Env:ELAINABOT_RESTORE_ARCHIVE -ErrorAction SilentlyContinue } else { $env:ELAINABOT_RESTORE_ARCHIVE = $previousArchive }
@@ -934,195 +783,84 @@ for item in source.rglob('*'):
 }
 
 function Ensure-Framework {
-    $required = @(
-        'main.py',
-        'requirements.txt',
-        'pyproject.toml',
-        'config/settings.example.yaml',
-        'core/application.py',
-        'core/base/config.py',
-        'web/setup.py'
-    )
-    $missing = @($required | Where-Object { -not (Test-Path -LiteralPath (Join-Path $RootDir $_) -PathType Leaf) })
+    $missing = @($FrameworkRequired | Where-Object { -not (Test-Path -LiteralPath (Join-Path $RootDir $_) -PathType Leaf) })
     if ($missing.Count -eq 0) {
         Write-Step '[3/6] 框架基本文件完整，无需下载。'
         return
     }
 
-    Write-Step ("[3/6] 缺少框架基本文件: $($missing -join ', ')，正在检测镜像...")
-    $downloadUrl = Get-AvailableFrameworkDownloadUrl
+    Write-Step ("[3/6] 正在恢复缺少的框架文件: $($missing -join ', ')")
+    $digest = [string]$env:ELAINABOT_FRAMEWORK_SHA256
+    $mirror = [string]$env:ELAINABOT_FRAMEWORK_MIRROR
+    $archiveUrl = 'https://github.com/ElainaCore/ElainaBot_v2/archive/refs/heads/main.zip'
+    $sources = @()
+    if ($digest -and $digest -notmatch '\A[0-9a-fA-F]{64}\z') {
+        throw 'ELAINABOT_FRAMEWORK_SHA256 必须是可信 ZIP 的 64 位十六进制 SHA-256。'
+    }
+    if ($mirror -and $digest) {
+        if ($mirror -notmatch '^https?://') { throw '框架镜像必须使用 HTTP 或 HTTPS。' }
+        if ($mirror -notmatch '\.zip(\?.*)?$') { $mirror = "$($mirror.TrimEnd('/'))/$archiveUrl" }
+        $sources += $mirror
+    } elseif ($mirror) {
+        Write-Step '要启用框架镜像，请同时设置来自可信渠道的 ELAINABOT_FRAMEWORK_SHA256。'
+    }
+    $sources += $FrameworkArchiveUrl
+    if ($digest) {
+        $sources += @("https://github.chenc.dev/$archiveUrl", "https://ghproxy.cfd/$archiveUrl")
+    }
+
     $staging = Join-Path ([IO.Path]::GetTempPath()) ("elainabot-framework-$([guid]::NewGuid().ToString('N'))")
     $extractPath = Join-Path $staging 'extracted'
     $archivePath = Join-Path $staging 'framework.zip'
     New-Item -ItemType Directory -Path $extractPath -Force | Out-Null
     try {
-        foreach ($url in @($downloadUrl)) {
-            Write-Step "正在下载框架镜像: $url"
-            Remove-Item -LiteralPath $archivePath -Force -ErrorAction SilentlyContinue
-            try {
-                Invoke-FrameworkArchiveDownload -Url $url -DestinationPath $archivePath
-                & $VenvPython -c "import zipfile,sys; raise SystemExit(0 if zipfile.is_zipfile(sys.argv[1]) else 1)" $archivePath
-                if ($LASTEXITCODE -ne 0) {
-                    throw '下载内容不是有效 ZIP'
+        $downloaded = $false
+        if (-not $digest -and (Test-Path -LiteralPath (Join-Path $RootDir '.git')) -and (Get-Command git -ErrorAction SilentlyContinue)) {
+            $tracked = @(& git -C $RootDir ls-tree -r --name-only HEAD -- @FrameworkRequired)
+            if ($LASTEXITCODE -eq 0 -and $tracked.Count -eq $FrameworkRequired.Count) {
+                & git -C $RootDir archive --format=zip "--output=$archivePath" HEAD
+                if ($LASTEXITCODE -eq 0) {
+                    $downloaded = $true
+                    Write-Step '已读取当前工作区的 Git HEAD。'
                 }
-                Remove-Item -LiteralPath $extractPath -Recurse -Force -ErrorAction SilentlyContinue
-                New-Item -ItemType Directory -Path $extractPath -Force | Out-Null
-                if ((Restore-FrameworkArchive -ArchivePath $archivePath -StagingPath $extractPath) -and (Test-FrameworkComplete)) {
-                    Write-Step '框架基本文件已从镜像恢复。'
-                    return
-                }
-                Write-Step '镜像压缩包解压后仍缺少框架文件，尝试下一个来源。'
-            } catch {
-                Write-Step "镜像下载或解压失败，尝试下一个来源：$($_.Exception.Message)"
             }
         }
-        throw "下载框架失败，请手动下载：[https://github.com/ElainaCore/ElainaBot_v2]($FrameworkManualDownloadUrl)"
+        if (-not $downloaded) {
+            foreach ($url in $sources) {
+                try {
+                    Invoke-FrameworkArchiveDownload -Url $url -DestinationPath $archivePath
+                    $downloaded = $true
+                    break
+                } catch {
+                    Write-Step "框架归档下载或校验失败，尝试下一来源。$($_.Exception.Message)"
+                }
+            }
+        }
+        if (-not $downloaded) { throw '无法下载可信的框架归档。' }
+        if (-not (Restore-FrameworkArchive -ArchivePath $archivePath -StagingPath $extractPath) -or -not (Test-FrameworkComplete)) {
+            throw '无法从可信归档恢复框架基本文件。'
+        }
     } finally {
         Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
 
-function Get-RequirementFiles {
-    $files = @()
-    $files += Get-ChildItem -LiteralPath $RootDir -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -eq 'requirements.txt' -or $_.Name -like '*_requirements.txt' }
-    foreach ($directory in @('modules', 'plugins')) {
-        $path = Join-Path $RootDir $directory
-        if (Test-Path -LiteralPath $path) {
-            $files += Get-ChildItem -LiteralPath $path -Recurse -File -ErrorAction SilentlyContinue |
-                Where-Object { $_.Name -eq 'requirements.txt' -or $_.Name -like '*_requirements.txt' }
-        }
-    }
-    return @($files | Sort-Object FullName -Unique)
-}
-
-function Get-RequirementsFingerprint {
-    param([System.IO.FileInfo[]]$Files)
-
-    $builder = New-Object System.Text.StringBuilder
-    [void]$builder.AppendLine("bootstrap=$BootstrapVersion")
-    foreach ($file in $Files) {
-        $relativePath = $file.FullName.Substring($RootDir.Length).TrimStart('\', '/')
-        $fileHasher = [Security.Cryptography.SHA256]::Create()
-        try {
-            $fileBytes = [IO.File]::ReadAllBytes($file.FullName)
-            $fileHash = ([BitConverter]::ToString($fileHasher.ComputeHash($fileBytes))).Replace('-', '').ToLowerInvariant()
-        } finally {
-            $fileHasher.Dispose()
-        }
-        [void]$builder.AppendLine("$relativePath=$fileHash")
-    }
-
-    $sha256 = [Security.Cryptography.SHA256]::Create()
-    try {
-        $bytes = [Text.Encoding]::UTF8.GetBytes($builder.ToString())
-        return ([BitConverter]::ToString($sha256.ComputeHash($bytes))).Replace('-', '').ToLowerInvariant()
-    } finally {
-        $sha256.Dispose()
-    }
-}
-
-function Test-CoreDependencies {
-    $previousPreference = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try {
-        & $VenvPython -c "import aiohttp, cryptography, dotenv, httpx, psutil, websockets, yaml" *> $null
-        $importExitCode = $LASTEXITCODE
-    } catch {
-        $importExitCode = 1
-    } finally {
-        $ErrorActionPreference = $previousPreference
-    }
-    return $importExitCode -eq 0
-}
-
 function Ensure-Dependencies {
-    Write-Step '[4/6] 正在扫描框架、模块和插件的依赖文件...'
-    $requirements = @(Get-RequirementFiles)
-    if ($requirements.Count -eq 0) {
-        throw '未找到任何依赖文件。'
+    Write-Step '[4/6] 正在按 pip.auto_install 设置核对框架、模块和插件的依赖...'
+    $arguments = @('-m', 'core.base.pip_helper')
+    if ($SetupOnly) { $arguments += '--setup-only' }
+    Invoke-Checked -FilePath $VenvPython -Arguments $arguments
+    $localDeps = Join-Path $RootDir '.pydeps'
+    if (Test-Path -LiteralPath $localDeps) {
+        $env:PYTHONPATH = (@($localDeps, $env:PYTHONPATH) | Where-Object { $_ }) -join ';'
     }
-    Write-Step "[4/6] 已找到 $($requirements.Count) 个依赖文件。"
-
-    $fingerprint = Get-RequirementsFingerprint $requirements
-    $savedFingerprint = if (Test-Path -LiteralPath $StampFile) {
-        (Get-Content -LiteralPath $StampFile -Raw).Trim()
-    } else {
-        ''
+    if (-not $UseSystemBrowserPanel) {
+        & $VenvPython -m core.base.pip_helper --desktop
+        if ($LASTEXITCODE -ne 0) {
+            $script:UseSystemBrowserPanel = $true
+            Write-Step '[5/6] 桌面面板依赖未就绪，将使用系统浏览器。'
+        }
     }
-
-    if ($savedFingerprint -eq $fingerprint -and (Test-CoreDependencies)) {
-        Write-DependencyProgress -Percent 100 -Activity '依赖已是最新状态'
-        Write-Step '[5/6] 框架依赖已经安装且为最新状态，无需重复安装。'
-        return
-    }
-
-    Write-Step "[5/6] 正在根据 $($requirements.Count) 个依赖文件安装框架依赖..."
-    Write-DependencyProgress -Percent 5 -Activity '正在准备 pip'
-    Write-Step '[5/6] 正在准备 pip 安装工具...'
-    & $VenvPython -m ensurepip --upgrade 2>$null
-    if ($LASTEXITCODE -ne 0) {
-        throw "pip 安装工具准备失败，退出代码 ${LASTEXITCODE}。"
-    }
-    Write-DependencyProgress -Percent 15 -Activity '正在更新基础安装工具'
-    Invoke-PipInstall -Arguments @('--upgrade', 'pip', 'setuptools', 'wheel')
-    Write-DependencyProgress -Percent 30 -Activity '基础安装工具已就绪'
-
-    $arguments = @()
-    foreach ($requirement in $requirements) {
-        $arguments += @('-r', $requirement.FullName)
-    }
-    Write-DependencyProgress -Percent 35 -Activity "正在安装 $($requirements.Count) 个依赖清单"
-    Invoke-PipInstall -Arguments $arguments
-    Write-DependencyProgress -Percent 90 -Activity '依赖安装完成，正在验证核心包'
-
-    if (-not (Test-CoreDependencies)) {
-        throw '依赖安装已经结束，但仍有一个或多个核心包无法导入。'
-    }
-    Set-Content -LiteralPath $StampFile -Value $fingerprint -Encoding ASCII
-    Write-DependencyProgress -Percent 100 -Activity '框架依赖安装完成'
-    Write-Step '[5/6] 框架依赖安装完成并通过验证。'
-}
-
-function Test-WebPanelDependency {
-    $previousPreference = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try {
-        & $VenvPython -c "import webview" *> $null
-        $importExitCode = $LASTEXITCODE
-    } catch {
-        $importExitCode = 1
-    } finally {
-        $ErrorActionPreference = $previousPreference
-    }
-    return $importExitCode -eq 0
-}
-
-function Ensure-WebPanelDependency {
-    if ($UseSystemBrowserPanel) {
-        Write-Step '[5/6] 当前 Windows 不支持内嵌桌面窗口，将使用外部浏览器打开管理面板。'
-        return
-    }
-
-    Write-Step '[5/6] 正在检查 Windows 桌面窗口组件...'
-    if (Test-WebPanelDependency) {
-        Write-Step '[5/6] Windows 桌面窗口组件已经安装，无需重复安装。'
-        return
-    }
-
-    Write-Step '[5/6] 正在安装启动脚本专用的 Windows 桌面窗口组件...'
-    Write-DependencyProgress -Percent 92 -Activity '正在安装桌面窗口组件'
-    Write-Step '[5/6] 正在准备 pip 安装工具...'
-    & $VenvPython -m ensurepip --upgrade 2>$null
-    if ($LASTEXITCODE -ne 0) {
-        throw "pip 安装工具准备失败，退出代码 ${LASTEXITCODE}。"
-    }
-    Invoke-PipInstall -Arguments @($WebPanelPackage)
-    if (-not (Test-WebPanelDependency)) {
-        throw 'Windows 桌面窗口组件安装结束，但 pywebview 仍无法导入。'
-    }
-    Write-DependencyProgress -Percent 100 -Activity '桌面窗口组件安装完成'
-    Write-Step '[5/6] Windows 桌面窗口组件安装完成。'
 }
 
 function Get-ConfiguredWebPort {
@@ -1468,7 +1206,6 @@ try {
     Ensure-VirtualEnvironment
     Ensure-Framework
     Ensure-Dependencies
-    Ensure-WebPanelDependency
 
     if ($SetupOnly) {
         Write-Step '[6/6] 已选择仅配置环境模式，跳过框架启动。'

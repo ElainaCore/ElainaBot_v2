@@ -675,8 +675,9 @@ class EventHandlerMixin:
 
         self._prune_event_caches(now)
 
+        user_key = (item.appid, uid)
         if item.username:
-            bot.log_service.db_queue(
+            accepted = bot.log_service.db_queue(
                 'INSERT INTO users (user_id, name) VALUES (?, ?) '
                 'ON CONFLICT(user_id) DO UPDATE SET name=excluded.name '
                 "WHERE users.name = '' OR users.name IS NULL",
@@ -684,7 +685,7 @@ class EventHandlerMixin:
             )
 
         # 已知用户: 跳过 DB 查询
-        if uid in self._known_users:
+        if user_key in self._known_users:
             await self._run_side_tasks(item)
             return
 
@@ -702,12 +703,13 @@ class EventHandlerMixin:
 
         # 没有昵称时直接幂等建档，避免额外 SELECT。
         if not item.username:
-            bot.log_service.db_queue(
+            accepted = bot.log_service.db_queue(
                 'INSERT OR IGNORE INTO users (user_id) VALUES (?)',
                 (uid,),
             )
 
-        self._known_users[uid] = now + _USER_CACHE_TTL
+        if accepted:
+            self._known_users[user_key] = now + _USER_CACHE_TTL
 
         if not welcome_enabled:
             await self._run_side_tasks(item)

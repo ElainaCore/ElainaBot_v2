@@ -17,7 +17,7 @@ from web.tools._plugin_mgr.shared import (
     plugins_dir,
     validate_path,
 )
-from web.tools._zipsafe import is_within, replace_dir_from_zip
+from web.tools._zipsafe import extension_install_lock, is_within, replace_dir_from_zip
 
 # 插件编辑器允许读写的文件类型 (代码 + 常见配置/文本), 阻止读写二进制/其它敏感文件
 _EDITABLE_EXTS = frozenset(
@@ -292,14 +292,16 @@ async def handle_upload_plugin(request: web.Request):
                 folder_name = list(top_dirs)[0]
                 safe_folder = re.sub(r'[^\w\u4e00-\u9fa5\-]', '_', folder_name)
                 target_dir = os.path.join(pdir, safe_folder)
-                replace_dir_from_zip(zf, target_dir, top_dir=folder_name)
+                wrapper = folder_name
             else:
                 # zip 内直接是文件 → 用压缩包名字作为插件目录名
                 zip_stem = os.path.splitext(filename)[0]
                 safe_folder = re.sub(r'[^\w\u4e00-\u9fa5\-]', '_', zip_stem)
                 target_dir = os.path.join(pdir, safe_folder)
-                replace_dir_from_zip(zf, target_dir)
+                wrapper = ''
 
+            async with extension_install_lock(target_dir):
+                replace_dir_from_zip(zf, target_dir, top_dir=wrapper)
             plugin_name = os.path.basename(target_dir)
 
         return web.json_response(

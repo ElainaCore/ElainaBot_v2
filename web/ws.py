@@ -49,6 +49,8 @@ class WSBroadcast:
         payload = json.dumps({'type': msg_type, 'data': data}, ensure_ascii=False, default=str)
         # WebSocket
         async def send(ws):
+            if ws not in self._clients:
+                return
             try:
                 async with asyncio.timeout(_WS_SEND_TIMEOUT):
                     await ws.send_str(payload)
@@ -182,26 +184,32 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
     # 禁用 permessage-deflate: 部分代理/加速层无法正确转发压缩帧, 会导致浏览器报 Invalid frame header
     ws = web.WebSocketResponse(heartbeat=30, compress=False)
     await ws.prepare(request)
-    _broadcast._loop = asyncio.get_running_loop()
-    _broadcast.clients.add(ws)
-    log.debug(f'面板 WebSocket 已连接 ({len(_broadcast.clients)} clients)')
 
-    try:
-        # 通知前端已连接, 初始数据由前端通过 API 获取
-        await ws.send_json({'type': 'init', 'data': {}})
-
-        async for msg in ws:
-            if msg.type == WSMsgType.TEXT:
-                try:
-                    data = json.loads(msg.data)
-                    await _handle_client_msg(ws, data)
-                except json.JSONDecodeError:
-                    pass
-            elif msg.type in (WSMsgType.ERROR, WSMsgType.CLOSE):
-                break
-    finally:
+    def disconnect():
         _broadcast.clients.discard(ws)
-        log.debug(f'面板 WebSocket 已断开 ({len(_broadcast.clients)} clients)')
+        spawn(ws.close(code=1008, message=b'Session ended'))
+
+    with auth.watch_session(request, disconnect) as active:
+        if not active:
+            await ws.close(code=1008)
+            return ws
+        _broadcast._loop = asyncio.get_running_loop()
+        _broadcast.clients.add(ws)
+        log.debug(f'面板 WebSocket 已连接 ({len(_broadcast.clients)} clients)')
+        try:
+            await ws.send_json({'type': 'init', 'data': {}})
+            async for msg in ws:
+                if msg.type == WSMsgType.TEXT:
+                    try:
+                        data = json.loads(msg.data)
+                        await _handle_client_msg(ws, data)
+                    except json.JSONDecodeError:
+                        pass
+                elif msg.type in (WSMsgType.ERROR, WSMsgType.CLOSE):
+                    break
+        finally:
+            _broadcast.clients.discard(ws)
+            log.debug(f'面板 WebSocket 已断开 ({len(_broadcast.clients)} clients)')
 
     return ws
 
@@ -226,25 +234,35 @@ async def handle_sse(request: web.Request) -> web.StreamResponse:
     await resp.prepare(request)
 
     queue: asyncio.Queue[str] = asyncio.Queue(maxsize=256)
-    _broadcast._loop = asyncio.get_running_loop()
-    _broadcast.sse_queues.add(queue)
-    log.debug(f'SSE 客户端已连接 (WS:{len(_broadcast.clients)} SSE:{len(_broadcast.sse_queues)})')
+    stream_task = asyncio.current_task()
 
-    try:
-        # 发送初始连接确认
-        await resp.write(b'data: {"type":"init","data":{}}\n\n')
-        while True:
-            try:
-                payload = await asyncio.wait_for(queue.get(), timeout=25)
-                await resp.write(f'data: {payload}\n\n'.encode())
-            except TimeoutError:
-                await resp.write(b': keepalive\n\n')
-    except asyncio.CancelledError:
-        pass  # 客户端断开时 aiohttp 会取消 handler
-    except Exception as e:
-        log.debug(f'SSE 连接异常: {e}')
-    finally:
+    def disconnect():
         _broadcast.sse_queues.discard(queue)
-        log.debug(f'SSE 客户端已断开 (WS:{len(_broadcast.clients)} SSE:{len(_broadcast.sse_queues)})')
+        # 停止正在等待队列或网络写入的流，随后由 aiohttp 正常结束响应。
+        if stream_task is not None:
+            stream_task.cancel()
+
+    with auth.watch_session(request, disconnect) as active:
+        if not active:
+            return resp
+        _broadcast._loop = asyncio.get_running_loop()
+        _broadcast.sse_queues.add(queue)
+        log.debug(f'SSE 客户端已连接 (WS:{len(_broadcast.clients)} SSE:{len(_broadcast.sse_queues)})')
+        try:
+            await resp.write(b'data: {"type":"init","data":{}}\n\n')
+            while queue in _broadcast.sse_queues:
+                try:
+                    payload = await asyncio.wait_for(queue.get(), timeout=25)
+                    if queue in _broadcast.sse_queues:
+                        await resp.write(f'data: {payload}\n\n'.encode())
+                except TimeoutError:
+                    await resp.write(b': keepalive\n\n')
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            log.debug(f'SSE 连接异常: {e}')
+        finally:
+            _broadcast.sse_queues.discard(queue)
+            log.debug(f'SSE 客户端已断开 (WS:{len(_broadcast.clients)} SSE:{len(_broadcast.sse_queues)})')
 
     return resp

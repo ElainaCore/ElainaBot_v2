@@ -1,5 +1,6 @@
 """Web 面板 zip 安全解压工具。"""
 
+import asyncio
 import os
 import shutil
 import stat
@@ -7,6 +8,21 @@ import tempfile
 import zipfile
 from collections.abc import Iterator
 from contextlib import contextmanager
+from weakref import WeakValueDictionary
+
+_install_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+
+
+def extension_install_lock(directory) -> asyncio.Lock:
+    key = os.path.normcase(os.path.realpath(directory))
+    lock = _install_locks.get(key)
+    if lock is None:
+        lock = _install_locks[key] = asyncio.Lock()
+    return lock
+
+
+class InstallationRecoveryError(RuntimeError):
+    """磁盘拒绝恢复，旧安装保留在诊断消息给出的位置。"""
 
 
 def is_within(base_dir: str, target: str) -> bool:
@@ -95,32 +111,42 @@ def staged_zip(zf: zipfile.ZipFile, parent_dir: str) -> Iterator[str]:
         remove_path(stage, ignore_errors=True)
 
 
-def replace_staged_dir(source: str, target_dir: str) -> None:
-    """用同文件系统上的暂存目录替换安装，恢复失败时保留旧目录。"""
-    if not os.path.lexists(target_dir):
-        os.rename(source, target_dir)
-        return
+@contextmanager
+def installed_path(source: str, target_dir: str) -> Iterator[None]:
+    """暂存目录切换成功后保留旧安装，直到调用方完成启用。"""
+    backup_dir = backup_target = None
+    if os.path.lexists(target_dir):
+        backup_dir = tempfile.mkdtemp(prefix='__update-old-', dir=os.path.dirname(target_dir))
+        backup_target = os.path.join(backup_dir, os.path.basename(os.path.normpath(target_dir)))
+        try:
+            os.rename(target_dir, backup_target)
+        except BaseException:
+            remove_path(backup_dir, ignore_errors=True)
+            raise
 
-    backup_dir = tempfile.mkdtemp(prefix='__update-old-', dir=os.path.dirname(target_dir))
-    backup_target = os.path.join(backup_dir, os.path.basename(os.path.normpath(target_dir)))
-    try:
-        os.rename(target_dir, backup_target)
-    except BaseException:
-        # 同文件系统 rename 失败时旧安装仍在原位，备份容器为空。
-        remove_path(backup_dir, ignore_errors=True)
-        raise
-
+    installed = False
     try:
         os.rename(source, target_dir)
+        installed = True
+        yield
     except BaseException:
         try:
-            os.rename(backup_target, target_dir)
+            if installed:
+                os.rename(target_dir, source)
+            if backup_target is not None:
+                os.rename(backup_target, target_dir)
         except OSError as exc:
-            raise RuntimeError(f'恢复旧安装失败，原目录保留在 {backup_target}') from exc
+            recovery = f'原目录保留在 {backup_target}' if backup_target else f'需要清理 {target_dir}'
+            raise InstallationRecoveryError(f'恢复安装失败，{recovery}') from exc
         remove_path(backup_dir, ignore_errors=True)
         raise
 
     remove_path(backup_dir, ignore_errors=True)
+
+
+def replace_staged_dir(source: str, target_dir: str) -> None:
+    with installed_path(source, target_dir):
+        pass
 
 
 def replace_dir_from_zip(zf: zipfile.ZipFile, target_dir: str, top_dir: str = '') -> None:

@@ -23,11 +23,13 @@ ElainaBot v2 是一个基于 Python 的 QQ 官方机器人框架，采用纯异�
 ```bash
 git clone https://github.com/ElainaCore/ElainaBot_v2.git
 cd ElainaBot_v2
-pip install -r requirements.txt
+python -m pip install -r requirements.txt -c requirements.lock
 python main.py
 ```
 
-或下载项目。在 Windows 中直接运行 `start.bat` 即可
+也可以在 Windows 运行 `start.bat`，或在 Linux 运行 `./start.sh`。两个启动器和 Python 入口都遵循 `pip.auto_install`。关闭后，依赖检查会列出缺少的软件包及受影响的扩展。
+
+启动器发现框架基本文件缺失时，优先用当前工作区的 Git HEAD 补齐文件，独立部署则从 GitHub 官方归档恢复。只能访问镜像时，将 `ELAINABOT_FRAMEWORK_MIRROR` 设为镜像前缀或完整 ZIP 地址，并用 `ELAINABOT_FRAMEWORK_SHA256` 指定从可信渠道取得的 64 位归档摘要。指定摘要后，所有下载来源均须通过校验才会解压。
 
 ## 📁 框架结构
 

@@ -176,7 +176,12 @@ async def update_framework(event, match):
     if not check.get('has_update'):
         return await reply(event, f'<@{event.user_id}>\n✅ 已是最新版本 ({updater.current_version})')
 
-    commits = await updater.fetch_changelog() or check.get('changelog') or []
+    try:
+        commits = await updater.fetch_changelog()
+    except Exception as exc:
+        log.warning(f'获取完整更新日志失败: {exc}')
+        commits = []
+    commits = commits or check.get('changelog') or []
     new_commits = _slice_changelog(commits, updater.current_version)
     total = len(new_commits)
     lines = [

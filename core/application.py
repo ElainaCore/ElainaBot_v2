@@ -7,8 +7,6 @@ import logging
 import os
 import subprocess
 import sys
-import threading
-import time
 from collections.abc import Callable
 
 from core.base.config import cfg
@@ -28,6 +26,7 @@ from core.services.config_watcher import ConfigWatcherService
 from core.services.health_watch import HealthWatchService
 from core.services.media_cleanup import MediaCleanupService
 from core.services.scheduler import RestartScheduler
+from core.storage._base import PendingLogWritesError
 from core.storage.dau import DAUService
 from core.storage.log import SharedLogService
 from core.storage.statistics import StatisticsService
@@ -321,7 +320,7 @@ class Application(EventHandlerMixin):
         except (KeyboardInterrupt, asyncio.CancelledError):
             pass
         finally:
-            await self.shutdown()
+            await self.shutdown(retry_storage=True)
         return self._restart_requested
 
     def _install_signal_handlers(self):
@@ -346,12 +345,8 @@ class Application(EventHandlerMixin):
 
     # ===== 关闭 =====
 
-    async def shutdown(self):
+    async def shutdown(self, *, retry_storage=False):
         log.info('正在关闭...')
-
-        # 整体关闭限时 10 秒, 超时强制退出 (重启时强制重新拉起)
-        force = relaunch if self._restart_requested else lambda: os._exit(0)
-        threading.Thread(target=lambda: (time.sleep(10), force()), daemon=True).start()
 
         if self._plugin_manager:
             self._plugin_manager.stop_watcher()
@@ -367,24 +362,60 @@ class Application(EventHandlerMixin):
             await self._http_server.stop(timeout=5)
 
         # 按依赖顺序关闭; 用户追踪队列 (含群成员写入) 必须在日志服务关闭前排空
-        cleanup = [
-            self._drain_track_queue(),
-            self._dau_service and self._dau_service.stop(),
-            self._statistics_service and self._statistics_service.stop(),
-            self._bot_registry.shutdown() if self._bot_registry is not None else None,
-            self._module_manager and self._module_manager.shutdown(),
-            self._shared_log and self._shared_log.shutdown(),
-        ]
-        for coro in cleanup:
-            if coro:
-                try:
-                    await asyncio.wait_for(coro, timeout=3)
-                except TimeoutError:
-                    log.warning(f'关闭超时(3s), 跳过: {coro}')
+        cleanup = (
+            (self._drain_track_queue, False),
+            (self._dau_service and self._dau_service.stop, False),
+            (self._statistics_service and self._statistics_service.stop, False),
+            (self._bot_registry.shutdown if self._bot_registry is not None else None, True),
+            (self._module_manager and self._module_manager.shutdown, False),
+            (self._shared_log and self._shared_log.shutdown, True),
+        )
+        failures = []
+        storage_tasks = []
+        for close, persistent in cleanup:
+            if close is None:
+                continue
+            try:
+                if persistent:
+                    # 保留正在刷盘的任务。单个库被占用时，其他组件仍能按序开始关闭。
+                    first = asyncio.create_task(close())
+                    storage_tasks.append((close, first))
+                    await asyncio.wait({first}, timeout=3)
+                else:
+                    await asyncio.wait_for(close(), timeout=3)
+            except TimeoutError:
+                log.warning(f'关闭超时(3s), 跳过: {close}')
+            except Exception as exc:
+                failures.append(exc)
 
         shutdown_pool()
-
+        results = await asyncio.gather(*(
+            self._finish_persistent_shutdown(close, retry_storage, first)
+            for close, first in storage_tasks
+        ), return_exceptions=True)
+        failures.extend(result for result in results if isinstance(result, Exception))
+        for result in results:
+            if isinstance(result, asyncio.CancelledError):
+                raise result
+        if failures:
+            raise ExceptionGroup('关闭未完成', failures)
         log.info('已关闭')
+
+    @staticmethod
+    async def _finish_persistent_shutdown(close, retry, first):
+        delay = 2
+        attempt = first
+        while True:
+            try:
+                await attempt
+                return
+            except PendingLogWritesError as exc:
+                if not retry:
+                    raise
+                log.error(f'关闭未完成: {exc}；请检查存储与服务状态，{delay} 秒后重试')
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 60)
+            attempt = close()
 
     async def _drain_track_queue(self):
         """退出前把用户追踪队列处理完 (最多 2 秒), 避免丢掉未落库的成员事件。"""

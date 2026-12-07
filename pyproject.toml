@@ -8,12 +8,13 @@ license = "MIT"
 
 dependencies = [
     "pyyaml>=6.0.3",
-    "aiohttp>=3.14.0",
+    "aiohttp>=3.14.5",
     "httpx>=0.28.1",
     "websockets>=16.1",
-    "cryptography>=49.0.0",
+    "cryptography>=50.0.2",
     "psutil>=7.2.2",
     "python-dotenv>=1.2.2",
+    "packaging>=24.2",
 ]
 
 [project.optional-dependencies]

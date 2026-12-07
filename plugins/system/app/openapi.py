@@ -221,6 +221,18 @@ async def _poll_login(event, sender, user_id, session, use_md):
 
 @handler(r'^bot通知$', name='bot通知', desc='查看开放平台私信通知', event_types=MESSAGE_TYPES | {INTERACTION_CREATE})
 async def get_message(event, match):
+    # 部分频道按钮也带有 author.id，通用解析器在缺少群 ID 时会推断 is_direct。
+    private = event.is_direct and bool(event.user_id)
+    if event.event_type == INTERACTION_CREATE:
+        data = event.interaction_data
+        private = (
+            private and data.get('chat_type') in (None, 2) and data.get('scene') in (None, 'c2c')
+            and (data.get('chat_type') == 2 or data.get('scene') == 'c2c' or bool(data.get('user_openid')))
+            and not (event.guild_id or event.channel_id or event.group_id)
+        )
+    if not private:
+        await reply(event, '请私聊机器人发送「bot通知」查看你的开放平台私信。')
+        return
     api = _get_api()
     if not api:
         return

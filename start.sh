@@ -18,20 +18,11 @@ if [ -z "${BASH_VERSION:-}" ]; then
 fi
 set -Eeuo pipefail
 
-BOOTSTRAP_VERSION='5'
 PYTHON_VERSION='3.13'
 DEFAULT_PYTHON_INSTALL_MIRROR='https://registry.npmmirror.com/-/binary/python-build-standalone'
 PYTHON_INSTALL_MIRROR="${ELAINABOT_PYTHON_MIRROR:-$DEFAULT_PYTHON_INSTALL_MIRROR}"
 PYTHON_INSTALL_MIRROR="${PYTHON_INSTALL_MIRROR%/}"
-PIP_MIRROR="${ELAINABOT_PIP_MIRROR:-https://pypi.tuna.tsinghua.edu.cn/simple}"
-OFFICIAL_PIP_SOURCE="${ELAINABOT_OFFICIAL_PIP_SOURCE:-https://pypi.org/simple}"
-FRAMEWORK_DOWNLOAD_URL="https://github.com/ElainaCore/ElainaBot_v2/archive/main.zip"
-FRAMEWORK_MIRRORS=(
-    "https://github.chenc.dev"
-    "https://ghproxy.cfd"
-    "https://github.tbedu.top"
-    "https://ghproxy.cc"
-)
+FRAMEWORK_DOWNLOAD_URL="https://codeload.github.com/ElainaCore/ElainaBot_v2/zip/refs/heads/main"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VENV_DIR="$ROOT_DIR/.venv"
 VENV_PYTHON="$VENV_DIR/bin/python"
@@ -41,7 +32,6 @@ UV_CACHE_DIR="${ELAINABOT_UV_CACHE_DIR:-$ROOT_DIR/.bootstrap/uv-cache}"
 UV_INSTALLER_URL="https://astral.sh/uv/install.sh"
 UV_INSTALLER_FALLBACK_URL="https://github.com/astral-sh/uv/releases/latest/download/uv-installer.sh"
 export UV_CACHE_DIR
-STAMP_FILE="$VENV_DIR/.elainabot-requirements.sha256"
 SETUP_ONLY=0
 
 for argument in "$@"; do
@@ -136,12 +126,8 @@ find_preferred_python() {
 }
 
 install_uv_installer() {
-    local destination="$1" url mirror
-    local -a sources=("$UV_INSTALLER_URL")
-    for mirror in "${FRAMEWORK_MIRRORS[@]}"; do
-        sources+=("${mirror%/}/$UV_INSTALLER_FALLBACK_URL")
-    done
-    sources+=("$UV_INSTALLER_FALLBACK_URL")
+    local destination="$1" url
+    local -a sources=("$UV_INSTALLER_URL" "$UV_INSTALLER_FALLBACK_URL")
     for url in "${sources[@]}"; do
         if command -v curl >/dev/null 2>&1; then
             curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 1 --connect-timeout 10 --max-time 120 "$url" --output "$destination" && return 0
@@ -258,18 +244,20 @@ ensure_virtual_environment() {
     step '[2/6] 虚拟环境创建成功。'
 }
 
+FRAMEWORK_REQUIRED=(
+    main.py
+    requirements.txt
+    pyproject.toml
+    config/settings.example.yaml
+    core/application.py
+    core/base/config.py
+    core/base/pip_helper.py
+    web/setup.py
+)
+
 framework_is_complete() {
-    local required path
-    required=(
-        main.py
-        requirements.txt
-        pyproject.toml
-        config/settings.example.yaml
-        core/application.py
-        core/base/config.py
-        web/setup.py
-    )
-    for path in "${required[@]}"; do
+    local path
+    for path in "${FRAMEWORK_REQUIRED[@]}"; do
         if [[ ! -f "$ROOT_DIR/$path" ]]; then
             return 1
         fi
@@ -277,20 +265,36 @@ framework_is_complete() {
     return 0
 }
 
-framework_download_urls() {
-    local custom_mirror="${ELAINABOT_FRAMEWORK_MIRROR:-}" mirror
-    if [[ -n "$custom_mirror" ]]; then
-        printf '%s\n' "${custom_mirror%/}/$FRAMEWORK_DOWNLOAD_URL"
-    fi
-    for mirror in "${FRAMEWORK_MIRRORS[@]}"; do
-        printf '%s\n' "${mirror%/}/$FRAMEWORK_DOWNLOAD_URL"
-    done
-    printf '%s\n' "$FRAMEWORK_DOWNLOAD_URL"
+download_framework_archive() {
+    "$VENV_PYTHON" -I - "$1" "$2" "$3" <<'PY'
+import hashlib
+import shutil
+import sys
+import urllib.request
+
+url, archive, expected = sys.argv[1:]
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+opener = urllib.request.build_opener(*([] if expected else [NoRedirect()]))
+request = urllib.request.Request(url, headers={'User-Agent': 'ElainaBot-Startup-Downloader'})
+try:
+    with opener.open(request, timeout=30) as response, open(archive, 'wb') as output:
+        shutil.copyfileobj(response, output, length=1024 * 1024)
+    if expected:
+        with open(archive, 'rb') as stored:
+            if hashlib.file_digest(stored, 'sha256').hexdigest() != expected.lower():
+                raise ValueError('SHA-256 mismatch')
+except (OSError, ValueError) as exc:
+    raise SystemExit(f'Framework download failed: {exc}')
+PY
 }
 
 restore_framework_from_archive() {
     local archive="$1" staging="$2"
-    "$VENV_PYTHON" - "$archive" "$staging" "$ROOT_DIR" <<'PY'
+    "$VENV_PYTHON" -I - "$archive" "$staging" "$ROOT_DIR" <<'PY'
 import os
 import shutil
 import stat
@@ -330,6 +334,7 @@ required = (
     'config/settings.example.yaml',
     'core/application.py',
     'core/base/config.py',
+    'core/base/pip_helper.py',
     'web/setup.py',
 )
 missing = [relative for relative in required if not (source / relative).is_file()]
@@ -351,17 +356,11 @@ PY
 }
 
 ensure_framework() {
-    local path url archive staging
-    local -a required download
+    local path archive staging url mirror digest git_count downloaded=0
+    local archive_url="https://github.com/ElainaCore/ElainaBot_v2/archive/refs/heads/main.zip"
+    local -a required sources
     required=()
-    for path in \
-        main.py \
-        requirements.txt \
-        pyproject.toml \
-        config/settings.example.yaml \
-        core/application.py \
-        core/base/config.py \
-        web/setup.py; do
+    for path in "${FRAMEWORK_REQUIRED[@]}"; do
         [[ -f "$ROOT_DIR/$path" ]] || required+=("$path")
     done
     if (( ${#required[@]} == 0 )); then
@@ -369,114 +368,60 @@ ensure_framework() {
         return
     fi
 
-    step "[3/6] 缺少框架基本文件: ${required[*]}，正在通过镜像下载并解压..."
-    ensure_downloader
-    mkdir -p "$TOOLS_DIR"
-    staging="$(mktemp -d "${TMPDIR:-/tmp}/elainabot-framework.XXXXXX")"
-    archive="$staging/framework.zip"
-    while IFS= read -r url; do
-        step "正在尝试框架镜像: $url"
-        rm -f -- "$archive"
-        if command -v curl >/dev/null 2>&1; then
-            download=(curl --fail --location --silent --show-error --retry 2 --connect-timeout 10 --max-time 180 "$url" --output "$archive")
-        else
-            download=(wget --quiet --timeout=20 --tries=2 --output-document="$archive" "$url")
-        fi
-        if "${download[@]}" && "$VENV_PYTHON" -c 'import zipfile,sys; raise SystemExit(0 if zipfile.is_zipfile(sys.argv[1]) else 1)' "$archive"; then
-            rm -rf -- "$staging/extracted"
-            mkdir -p "$staging/extracted"
-            if restore_framework_from_archive "$archive" "$staging/extracted"; then
-                if framework_is_complete; then
-                    step '框架基本文件已从镜像恢复。'
-                    rm -rf -- "$staging"
-                    return
-                fi
-                step '镜像压缩包解压后仍缺少框架文件，尝试下一个来源。'
-            fi
-        else
-            step '镜像下载失败或返回的文件不是有效 ZIP，尝试下一个来源。'
-        fi
-    done < <(framework_download_urls)
-    rm -rf -- "$staging"
-    fail '框架基本文件缺失，镜像源和官方源均无法下载或解压。'
-}
-
-collect_requirement_files() {
-    REQ_FILES=()
-    local file directory
-    while IFS= read -r -d '' file; do
-        REQ_FILES+=("$file")
-    done < <(find "$ROOT_DIR" -maxdepth 1 -type f \( -name 'requirements.txt' -o -name '*_requirements.txt' \) -print0 | sort -z)
-
-    for directory in "$ROOT_DIR/modules" "$ROOT_DIR/plugins"; do
-        [[ -d "$directory" ]] || continue
-        while IFS= read -r -d '' file; do
-            REQ_FILES+=("$file")
-        done < <(find "$directory" -type f \( -name 'requirements.txt' -o -name '*_requirements.txt' \) -print0 | sort -z)
-    done
-}
-
-requirements_fingerprint() {
-    "$VENV_PYTHON" - "$BOOTSTRAP_VERSION" "${REQ_FILES[@]}" <<'PY'
-import hashlib
-import pathlib
-import sys
-
-version, *paths = sys.argv[1:]
-digest = hashlib.sha256()
-digest.update(f'bootstrap={version}\n'.encode())
-for raw_path in paths:
-    path = pathlib.Path(raw_path)
-    digest.update(str(path).encode())
-    digest.update(b'\0')
-    digest.update(hashlib.sha256(path.read_bytes()).digest())
-print(digest.hexdigest())
-PY
-}
-
-core_dependencies_work() {
-    "$VENV_PYTHON" -c 'import aiohttp, cryptography, dotenv, httpx, psutil, websockets, yaml' >/dev/null 2>&1
-}
-
-pip_install() {
-    step '正在优先使用清华 PyPI 镜像安装依赖...'
-    if "$VENV_PYTHON" -m pip install --disable-pip-version-check --index-url "$PIP_MIRROR" "$@"; then
-        return
+    step "[3/6] 正在恢复缺少的框架文件: ${required[*]}"
+    digest="${ELAINABOT_FRAMEWORK_SHA256:-}"
+    mirror="${ELAINABOT_FRAMEWORK_MIRROR:-}"
+    if [[ -n "$digest" && ! "$digest" =~ ^[a-fA-F0-9]{64}$ ]]; then
+        fail 'ELAINABOT_FRAMEWORK_SHA256 必须是可信 ZIP 的 64 位十六进制 SHA-256。'
+    fi
+    sources=()
+    if [[ -n "$mirror" && -n "$digest" ]]; then
+        [[ "$mirror" == http://* || "$mirror" == https://* ]] || fail '框架镜像必须使用 HTTP 或 HTTPS。'
+        if [[ ! "$mirror" =~ \.[zZ][iI][pP](\?.*)?$ ]]; then mirror="${mirror%/}/$archive_url"; fi
+        sources+=("$mirror")
+    elif [[ -n "$mirror" ]]; then
+        step '要启用框架镜像，请同时设置来自可信渠道的 ELAINABOT_FRAMEWORK_SHA256。'
+    fi
+    sources+=("$FRAMEWORK_DOWNLOAD_URL")
+    if [[ -n "$digest" ]]; then
+        sources+=("https://github.chenc.dev/$archive_url" "https://ghproxy.cfd/$archive_url")
     fi
 
-    step '镜像源安装失败，正在切换到官方 PyPI...'
-    "$VENV_PYTHON" -m pip install --disable-pip-version-check --index-url "$OFFICIAL_PIP_SOURCE" "$@"
+    staging="$(mktemp -d "${TMPDIR:-/tmp}/elainabot-framework.XXXXXX")"
+    archive="$staging/framework.zip"
+    git_count=0
+    if [[ -z "$digest" && -e "$ROOT_DIR/.git" ]] && command -v git >/dev/null 2>&1; then
+        git_count="$(git -C "$ROOT_DIR" ls-tree -r --name-only HEAD -- "${FRAMEWORK_REQUIRED[@]}" | wc -l)" || git_count=0
+    fi
+    if (( git_count == ${#FRAMEWORK_REQUIRED[@]} )) &&
+        git -C "$ROOT_DIR" archive --format=zip --output="$archive" HEAD; then
+        step '已读取当前工作区的 Git HEAD。'
+        downloaded=1
+    else
+        for url in "${sources[@]}"; do
+            if ! download_framework_archive "$url" "$archive" "$digest"; then
+                step '框架归档下载或校验失败，尝试下一来源。'
+                continue
+            fi
+            downloaded=1
+            break
+        done
+    fi
+    mkdir -p "$staging/extracted"
+    if (( downloaded )) && restore_framework_from_archive "$archive" "$staging/extracted" && framework_is_complete; then
+        rm -rf -- "$staging"
+        return
+    fi
+    rm -rf -- "$staging"
+    fail '无法从可信归档恢复框架基本文件。'
 }
 
 ensure_dependencies() {
-    step '[4/6] 正在扫描框架、模块和插件的依赖文件...'
-    collect_requirement_files
-    (( ${#REQ_FILES[@]} > 0 )) || fail '未找到任何依赖文件。'
-    step "[4/6] 已找到 ${#REQ_FILES[@]} 个依赖文件。"
-
-    local fingerprint saved_fingerprint=''
-    fingerprint="$(requirements_fingerprint)"
-    if [[ -f "$STAMP_FILE" ]]; then
-        saved_fingerprint="$(<"$STAMP_FILE")"
-    fi
-    if [[ "$saved_fingerprint" == "$fingerprint" ]] && core_dependencies_work; then
-        step '[5/6] 依赖已经安装且为最新状态，无需重复安装。'
-        return
-    fi
-
-    step "[5/6] 正在根据 ${#REQ_FILES[@]} 个依赖文件安装依赖..."
-    "$VENV_PYTHON" -m ensurepip --upgrade >/dev/null 2>&1 || true
-    pip_install --upgrade pip setuptools wheel
-
-    local pip_arguments=()
-    local requirement
-    for requirement in "${REQ_FILES[@]}"; do
-        pip_arguments+=(-r "$requirement")
-    done
-    pip_install "${pip_arguments[@]}"
-    core_dependencies_work || fail '依赖安装已经结束，但仍有一个或多个核心包无法导入。'
-    printf '%s\n' "$fingerprint" > "$STAMP_FILE"
-    step '[5/6] 依赖安装完成并通过验证。'
+    step '[4/6] 正在按 pip.auto_install 设置核对框架、模块和插件的依赖...'
+    local args=()
+    if (( SETUP_ONLY )); then args+=(--setup-only); fi
+    "$VENV_PYTHON" -m core.base.pip_helper "${args[@]}" || fail '依赖未就绪，请查看上方依赖安装日志。'
+    if [[ -d "$ROOT_DIR/.pydeps" ]]; then export PYTHONPATH="$ROOT_DIR/.pydeps${PYTHONPATH:+:$PYTHONPATH}"; fi
 }
 
 get_configured_web_port() {

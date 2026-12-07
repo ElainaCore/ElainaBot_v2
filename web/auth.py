@@ -6,9 +6,11 @@ import hashlib
 import hmac
 import json
 import os
+import tempfile
 import threading
 import time
 import uuid
+from contextlib import contextmanager, suppress
 from datetime import datetime, timedelta
 from functools import wraps
 from urllib.parse import urlsplit
@@ -31,6 +33,8 @@ _SESSION_COOKIE_PREFIX = 'elaina_session'
 SESSION_COOKIE = _SESSION_COOKIE_PREFIX
 
 valid_sessions: dict = {}
+_session_listeners: dict[str, set] = {}
+_session_loop: asyncio.AbstractEventLoop | None = None
 ip_access_data: dict = {}
 _last_session_cleanup = 0
 _last_ip_cleanup = 0
@@ -42,7 +46,7 @@ _io_lock = threading.Lock()  # 串行化文件写入, 避免内容交错损坏
 
 
 def init(base_dir: str):
-    global _data_dir, _ip_file, _session_file, _instance_file, SESSION_COOKIE
+    global _data_dir, _ip_file, _session_file, _instance_file, _session_loop, SESSION_COOKIE
     _data_dir = os.path.join(base_dir, 'data', 'web')
     os.makedirs(_data_dir, exist_ok=True)
     _ip_file = os.path.join(_data_dir, 'ip.json')
@@ -51,6 +55,11 @@ def init(base_dir: str):
     SESSION_COOKIE = f'{_SESSION_COOKIE_PREFIX}_{_load_or_create_instance_id()}'
     _load_ip_data()
     _load_session_data()
+    _session_loop = None
+    _remember_session_loop()
+    if cfg._ready:
+        cfg.off_change('settings', _settings_reloaded)
+        cfg.on_change('settings', _settings_reloaded)
 
 
 # ==================== 密码哈希 ====================
@@ -263,17 +272,60 @@ def _generate_token() -> str:
 
 
 def _load_session_data():
-    global valid_sessions
+    valid_sessions.clear()
     raw = _read_json(_session_file, {})
     now = datetime.now()
     for token, info in raw.items():
         try:
             info['created'] = datetime.fromisoformat(info['created'])
             info['expires'] = datetime.fromisoformat(info['expires'])
-            if now < info['expires']:
+            if now < info['expires'] and hmac.compare_digest(info.get('credential_tag', ''), _current_credential_tag(token)):
                 valid_sessions[token] = info
         except (KeyError, TypeError, ValueError):
             pass
+
+
+def _credential_tag(token, password):
+    # 配置在离线时改密、或在写会话文件前进程退出，旧会话也不能恢复。
+    return hmac.new(token.encode(), str(password).encode(), hashlib.sha256).hexdigest()
+
+
+def _current_credential_tag(token):
+    return _credential_tag(token, cfg.get('settings', 'web.admin_password', ''))
+
+
+def _remember_session_loop():
+    global _session_loop
+    with suppress(RuntimeError):
+        _session_loop = asyncio.get_running_loop()
+
+
+def _revoke_changed_sessions(revoked):
+    if revoked:
+        for token in revoked:
+            _remove_session(token)
+        _save_session_data()
+
+
+def _settings_reloaded(settings):
+    """配置监听器可能运行在后台线程。只在面板事件循环断流、写会话文件。"""
+    loop = _session_loop
+    if not loop or not loop.is_running():
+        return
+    # 使用本次通知的密码快照。下一次重载（包括改回旧密码）可能先于面板事件循环执行。
+    password = cfg._deep_get(settings, 'web.admin_password', '')
+    revoked = tuple(token for token, info in valid_sessions.copy().items()
+                    if not hmac.compare_digest(info.get('credential_tag', ''), _credential_tag(token, password)))
+    if not revoked:
+        return
+    try:
+        current = asyncio.get_running_loop()
+    except RuntimeError:
+        current = None
+    if current is loop:
+        _revoke_changed_sessions(revoked)
+    else:
+        loop.call_soon_threadsafe(_revoke_changed_sessions, revoked)
 
 
 def _save_session_data():
@@ -283,8 +335,49 @@ def _save_session_data():
             'created': info['created'].isoformat(),
             'expires': info['expires'].isoformat(),
             'ip': info.get('ip', ''),
+            'credential_tag': info.get('credential_tag', ''),
         }
-    _write_json(_session_file, data)
+    # 撤销必须先于后续请求持久化；后台写旧快照可能在退出后恢复令牌。
+    fd, temp_path = tempfile.mkstemp(dir=_data_dir)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as tmp:
+            json.dump(data, tmp)
+        os.replace(temp_path, _session_file)
+    finally:
+        with suppress(FileNotFoundError):
+            os.unlink(temp_path)
+
+
+def _remove_session(token):
+    valid_sessions.pop(token, None)
+    for close in _session_listeners.pop(token, ()):
+        close()
+
+
+def _expire_session(token):
+    if token in valid_sessions:
+        _remove_session(token)
+        _save_session_data()
+
+
+@contextmanager
+def watch_session(request, close):
+    """握手完成后再次核对会话，并在过期或撤销时立即关闭关联的流。"""
+    if not validate_token(request):
+        yield False
+        return
+    token = get_request_token(request)
+    remaining = (valid_sessions[token]['expires'] - datetime.now()).total_seconds()
+    expiry = asyncio.get_running_loop().call_later(remaining, _expire_session, token)
+    listeners = _session_listeners.setdefault(token, set())
+    listeners.add(close)
+    try:
+        yield True
+    finally:
+        expiry.cancel()
+        listeners.discard(close)
+        if not listeners:
+            _session_listeners.pop(token, None)
 
 
 def _cleanup_sessions():
@@ -296,18 +389,19 @@ def _cleanup_sessions():
     now = datetime.now()
     expired = [t for t, info in valid_sessions.items() if now >= info['expires']]
     for t in expired:
-        del valid_sessions[t]
+        _remove_session(t)
     if expired:
         _save_session_data()
 
 
 def create_session(request: web.Request) -> str:
     """创建会话。"""
+    _remember_session_loop()
     _cleanup_sessions()
     if len(valid_sessions) >= _MAX_SESSIONS:
         oldest = sorted(valid_sessions, key=lambda t: valid_sessions[t]['created'])
         for t in oldest[: len(valid_sessions) - _MAX_SESSIONS + 1]:
-            valid_sessions.pop(t)
+            _remove_session(t)
 
     ip = get_real_ip(request)
     now = datetime.now()
@@ -316,6 +410,7 @@ def create_session(request: web.Request) -> str:
         'created': now,
         'expires': now + timedelta(days=_SESSION_DAYS),
         'ip': ip,
+        'credential_tag': _current_credential_tag(token),
     }
     _save_session_data()
     return token
@@ -347,23 +442,21 @@ def delete_session_cookie(response: web.StreamResponse) -> None:
 
 def validate_token(request: web.Request) -> bool:
     """验证会话凭据。"""
+    _remember_session_loop()
     _cleanup_sessions()
     token = get_request_token(request)
     if not token or token not in valid_sessions:
         return False
     info = valid_sessions[token]
-    if datetime.now() >= info['expires']:
-        valid_sessions.pop(token, None)
-        _save_session_data()
+    if datetime.now() >= info['expires'] or ('credential_tag' in info and not hmac.compare_digest(info['credential_tag'], _current_credential_tag(token))):
+        _expire_session(token)
         return False
     return True
 
 
 def revoke_session(request: web.Request) -> None:
     token = get_request_token(request)
-    if token:
-        valid_sessions.pop(token, None)
-        _save_session_data()
+    _expire_session(token)
 
 
 def is_same_origin(request: web.Request) -> bool:

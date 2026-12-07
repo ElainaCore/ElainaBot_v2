@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 from core.base.config import cfg
 from core.base.logger import FRAMEWORK, PLUGIN, get_logger, report_error
 from core.base.tasks import spawn
-from core.message.event import INTERACTION_CREATE
+from core.message.event import INTERACTION_CREATE, MESSAGE_TYPES
 from core.plugin.bot_scope import bot_is_visible, plugin_bot_scope
 from core.plugin.context import _make_reply_log_cb
 
@@ -29,17 +29,6 @@ _BLACKLIST_REPLY_COOLDOWN = 60
 _S_GROUP: int = 1
 _S_DIRECT: int = 2
 _S_CHANNEL: int = 4
-
-_FULL_CHECK_TYPES: frozenset[str] = frozenset(
-    {
-        'GROUP_AT_MESSAGE_CREATE',
-        'GROUP_MESSAGE_CREATE',
-        'C2C_MESSAGE_CREATE',
-        'AT_MESSAGE_CREATE',
-        'DIRECT_MESSAGE_CREATE',
-        'MESSAGE_CREATE',
-    }
-)
 
 
 def _scene_mask(h: dict[str, Any]) -> int:
@@ -119,6 +108,14 @@ class _DispatchMixin:
 
     async def dispatch(self, event: Event, sender: Any, *, explicit_only: bool = False) -> bool:
         """分发事件；explicit_only 或机器人回调设置可要求处理器显式声明 event_types。"""
+        is_interaction = event.event_type == INTERACTION_CREATE
+        try:
+            return await self._dispatch_event(event, sender, explicit_only=explicit_only)
+        finally:
+            if is_interaction:
+                event.finish_dispatch()
+
+    async def _dispatch_event(self, event: Event, sender: Any, *, explicit_only: bool) -> bool:
         content: str = event.content or ''
         user_id: str = event.user_id or ''
         appid: str = event.appid or self._appid
@@ -131,33 +128,9 @@ class _DispatchMixin:
         if is_interaction and cfg.get_bot_setting(appid, 'message.interaction_explicit_only', False):
             explicit_only = True
 
-        # 生命周期等通知沿用订阅路径，用户主动触发的按钮与消息共用权限检查。
-        if not is_interaction and et not in _FULL_CHECK_TYPES:
-            handlers = self._handlers_for(et, explicit_only=explicit_only)
-            if not handlers:
-                event.finish_dispatch()
-                return False
-            scene: int = _event_scene(event)
-            matched: list[tuple[dict[str, Any], re.Match[str]]] = []
-            for h in handlers:
-                ab = h['_allowed_bots']
-                if ab is not None and appid not in ab:
-                    continue
-                if h['_smask'] & ~scene:
-                    continue
-                m: re.Match[str] | None = h['compiled'].search(content)
-                if not m:
-                    continue
-                matched.append((h, m))
-                if h.get('block', False):  # 默认放行, block=True 时拦截后续
-                    break
-            if not matched:
-                event.finish_dispatch()
-                return False
-            spawn(self._run_chain(matched, event, user_id, et, content))
-            return True
-
         _get = cfg.get_bot_setting
+        is_message = et in MESSAGE_TYPES
+        is_notification = not is_message and not is_interaction
         is_group_msg: bool = et == 'GROUP_MESSAGE_CREATE'
         is_at_self: bool = getattr(event, 'is_at_self', False)
         is_non_at: bool = is_group_msg and not is_at_self
@@ -178,10 +151,8 @@ class _DispatchMixin:
 
         # 黑名单 (始终拦截，启用回复时按用户或群冷却)
         bl: tuple[str, str] | None = self._check_blacklist(event)
-        if bl:
-            if is_interaction:
-                event.finish_dispatch()
-            elif not suppress_reply and _get(appid, 'blacklist.reply', True):
+        if bl and not is_notification:
+            if is_message and not suppress_reply and _get(appid, 'blacklist.reply', True):
                 kind, reason = bl
                 target_id = user_id if kind == 'user' else event.group_id
                 if self._reserve_blacklist_reply(appid, kind, str(target_id)):
@@ -191,23 +162,21 @@ class _DispatchMixin:
             return True
 
         # 维护模式
-        if _get(appid, 'maintenance.enabled', False) and not self._is_owner(event):
-            if is_interaction:
-                event.finish_dispatch()
-            elif not suppress_reply and _get(appid, 'maintenance.reply', True):
+        maintenance = _get(appid, 'maintenance.enabled', False) and not self._is_owner(event)
+        if maintenance and not is_notification:
+            if is_message and not suppress_reply and _get(appid, 'maintenance.reply', True):
                 spawn(event.reply(template_name='maintenance'))
             return True
 
-        if is_interaction:
-            # 按钮数据按原文匹配一次，保留订阅、优先级和 block 规则。
-            handled = self._match_handlers(
+        if not is_message:
+            # 维护与黑名单限制用户命令；明确订阅平台通知的观察器仍可处理入退群等状态。
+            if is_notification and (bl or maintenance):
+                explicit_only = True
+            return await self._match_handlers(
                 self._handlers_for(et, explicit_only=explicit_only), content, event, appid,
                 is_non_at=False, non_at_ok=False, scene=_event_scene(event),
                 user_id=user_id, et=et, content=content,
             )
-            if not handled:
-                event.finish_dispatch()
-            return handled
 
         # 非AT群消息权限
         non_at_ok: bool = False
@@ -242,19 +211,19 @@ class _DispatchMixin:
         if is_group_msg and _get(appid, 'non_at_message.strip_bot_name_at', False):
             handler_content = _strip_leading_bot_name_at(content, getattr(sender, '_bot_name', '') or '')
 
-        if self._match_handlers(
+        if await self._match_handlers(
             handlers, handler_content, event, appid, is_non_at, non_at_ok,
             scene, user_id, et, content, skip_at_other, fallback_stage=False,
         ):
             return True
         alt = handler_content[1:] if handler_content[:1] == '/' else '/' + handler_content
-        if self._match_handlers(
+        if await self._match_handlers(
             handlers, alt, event, appid, is_non_at, non_at_ok,
             scene, user_id, et, content, skip_at_other, fallback_stage=False,
         ):
             return True
 
-        if self._match_handlers(
+        if await self._match_handlers(
             handlers, handler_content, event, appid, is_non_at, non_at_ok,
             scene, user_id, et, content, skip_at_other, fallback_stage=True,
         ):
@@ -268,7 +237,7 @@ class _DispatchMixin:
                 spawn(event.reply(template_name='default', template_vars={'user_id': user_id}))
         return False
 
-    def _match_handlers(
+    async def _match_handlers(
         self,
         handlers: list[dict[str, Any]],
         try_content: str,
@@ -306,11 +275,11 @@ class _DispatchMixin:
                 continue
             # 权限
             if h['owner_only'] and not self._is_owner(event):
-                self._fire_chain(matched, event, user_id, et, content)
-                if et == INTERACTION_CREATE:
-                    if not matched:
-                        event.finish_dispatch()
-                elif not is_non_at:
+                if et not in MESSAGE_TYPES and et != INTERACTION_CREATE:
+                    # 被过滤的观察器不影响其他插件接收同一条平台通知。
+                    continue
+                await self._fire_chain(matched, event, user_id, et, content)
+                if et in MESSAGE_TYPES and not is_non_at:
                     spawn(
                         event.reply(
                             template_name='owner_only',
@@ -323,10 +292,10 @@ class _DispatchMixin:
                 break
         if not matched:
             return False
-        self._fire_chain(matched, event, user_id, et, content)
+        await self._fire_chain(matched, event, user_id, et, content)
         return True
 
-    def _fire_chain(
+    async def _fire_chain(
         self,
         matched: list[tuple[dict[str, Any], re.Match[str]]],
         event: Event,
@@ -336,7 +305,12 @@ class _DispatchMixin:
     ) -> None:
         """调度命中的 handler 链顺序执行 (空则跳过)"""
         if matched:
-            spawn(self._run_chain(matched, event, user_id, et, content))
+            chain = self._run_chain(matched, event, user_id, et, content)
+            if et == INTERACTION_CREATE:
+                # 两种传输均用 dispatch 完成作为提前默认 ACK 的条件。
+                await chain
+            else:
+                spawn(chain)
 
     async def _run_chain(
         self,
@@ -355,7 +329,7 @@ class _DispatchMixin:
                 event._reply_plugin_name = plugin_name or ''
                 await self._exec_handler(h, event, match, plugin_name, user_id, et, content)
         finally:
-            event.raw = event._reply_log_cb = None
+            event.raw = None
 
     async def _exec_handler(
         self,
@@ -391,7 +365,8 @@ class _DispatchMixin:
         except Exception as e:
             report_error(PLUGIN, plugin_name or '?', e, context=ctx)
         finally:
-            event.raw = event._reply_log_cb = None
+            event._reply_log_cb = None
+            event._reply_plugin_name = ''
 
     # ---------- 日志服务 ----------
 
