@@ -27,9 +27,7 @@ python -m pip install -r requirements.txt -c requirements.lock
 python main.py
 ```
 
-也可以在 Windows 运行 `start.bat`，或在 Linux 运行 `./start.sh`。两个启动器和 Python 入口都允许使用低于声明下限的已安装框架依赖，并在启动时提示实际版本。缺少框架依赖时，开启 `pip.auto_install` 会自动补装，关闭时需手动安装。模块和插件按各自声明的版本范围检查依赖。
-
-启动器发现框架基本文件缺失时，优先用当前工作区的 Git HEAD 补齐文件，独立部署则从 GitHub 官方归档恢复。只能访问镜像时，将 `ELAINABOT_FRAMEWORK_MIRROR` 设为镜像前缀或完整 ZIP 地址，并用 `ELAINABOT_FRAMEWORK_SHA256` 指定从可信渠道取得的 64 位归档摘要。指定摘要后，所有下载来源均须通过校验才会解压。
+也可以在 Windows 运行 `start.bat`，或在 Linux 运行 `./start.sh`。
 
 ## 📁 框架结构
 
@@ -96,14 +94,11 @@ docker run -d \
 | `./modules/` | 模块文件 |
 | `./data/` | 数据库、日志、媒体等运行数据 |
 
-面板内更新的框架代码和版本号保存在当前容器。重建容器时，两者都恢复为所用镜像的版本。要让升级在重建后保留，请更新部署使用的镜像。
-
 ### 自行构建（可选）
 
 ```bash
 git clone https://github.com/ElainaCore/ElainaBot_v2.git
 cd ElainaBot_v2
-git log -1 --abbrev=8 --format='{"version":"%h","update_time":"%ci"}' > .elaina-version.json
 mkdir -p .ci
 curl -o .ci/Dockerfile https://raw.githubusercontent.com/ElainaCore/ElainaBot_v2/ci-assets/docker/Dockerfile
 curl -o .ci/Dockerfile.dockerignore https://raw.githubusercontent.com/ElainaCore/ElainaBot_v2/ci-assets/docker/Dockerfile.dockerignore
@@ -117,3 +112,5 @@ docker compose -f .ci/compose.build.yml up -d --build
 ```bash
 docker build -f .ci/Dockerfile -t elainabot/elainabot:local .
 ```
+
+普通克隆会在构建时自动记录当前提交。使用链接工作树时，在构建前运行 `git log -1 --abbrev=8 --format='{"version":"%h","update_time":"%ci"}' > .elaina-version.json`。从源码归档构建时，可随归档提供对应提交的这个版本文件。

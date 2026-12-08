@@ -154,9 +154,10 @@ class _HttpMixin:
                     failed_before_connect(e) or (_is_retryable(e) and _can_repeat(method, endpoint, kwargs.get('json')))
                 ):
                     net_retries += 1
+                    log_endpoint = '消息撤回接口' if method == 'DELETE' and '/messages/' in endpoint else endpoint
                     log.warning(
                         f'[{self._appid}] 网络异常自动重试 {net_retries}/{_NET_MAX_RETRIES}: '
-                        f'{type(e).__name__} {method} {endpoint}'
+                        f'{type(e).__name__} {method} {log_endpoint}'
                     )
                     await asyncio.sleep(_NET_RETRY_DELAY * net_retries)
                     continue

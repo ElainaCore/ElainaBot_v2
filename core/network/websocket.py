@@ -2,6 +2,7 @@
 """WebSocket 客户端 — 异步, 每个机器人独立 WS 连接接收事件"""
 
 import asyncio
+import inspect
 import json
 import platform as _platform
 import ssl as _ssl_mod
@@ -199,7 +200,11 @@ class WSClient:
                     log.info(f'[{self._appid}] 正在连接 WebSocket: {url}')
                     _ssl = _ssl_mod.create_default_context() if url.startswith('wss://') else None
                     ua = build_user_agent(self._client_name)
-                    kw = {'ssl': _ssl, 'additional_headers': {'User-Agent': ua}}
+                    # 新实现和 10.4 起的旧实现都有专用 UA 参数，更早版本使用 extra_headers。
+                    if 'user_agent_header' in inspect.signature(websockets.connect).parameters:
+                        kw = {'ssl': _ssl, 'user_agent_header': ua}
+                    else:
+                        kw = {'ssl': _ssl, 'extra_headers': {'User-Agent': ua}}
                     async with websockets.connect(url, **kw) as ws:
                         self._ws = ws
                         opened = True

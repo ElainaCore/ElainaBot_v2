@@ -16,11 +16,13 @@ _UPSERT_SQL = (
     'ON CONFLICT(template_id, target_id) DO UPDATE SET '
     'sub_type=CASE WHEN ? THEN excluded.sub_type ELSE log.sub_type END, '
     'subscribe_id=excluded.subscribe_id, '
-    'status=excluded.status, subscribe_ts=excluded.subscribe_ts, '
+    'status=excluded.status, subscribe_ts=COALESCE(NULLIF(excluded.subscribe_ts,0),log.subscribe_ts,0), '
     'update_ts=excluded.update_ts, updated_at=excluded.updated_at '
-    # 缺失的更新时间按 0 排序；同一时刻保留退订，重复通知不再写入。
-    'WHERE excluded.update_ts > COALESCE(log.update_ts, 0) '
-    'OR (excluded.update_ts = COALESCE(log.update_ts, 0) AND excluded.status < log.status)'
+    # 标准通知可能只带授权时间。同秒换票按授权时间排序，相同授权的退订或消费优先。
+    'WHERE (COALESCE(NULLIF(excluded.update_ts,0),excluded.subscribe_ts,0), '
+    '       COALESCE(NULLIF(excluded.subscribe_ts,0),log.subscribe_ts,0), -excluded.status) '
+    '    > (COALESCE(NULLIF(log.update_ts,0),log.subscribe_ts,0), '
+    '       COALESCE(log.subscribe_ts,0), -log.status)'
 )
 
 

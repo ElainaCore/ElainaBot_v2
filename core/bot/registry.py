@@ -14,6 +14,7 @@ from core.plugin.bot_scope import bot_is_visible, current_allowed_bots
 from core.server.webhook import WebhookHandler
 
 log = logging.getLogger('ElainaBot.registry')
+_HOT_STOP_WORK_TIMEOUT = 5
 
 
 class BotRegistry:
@@ -182,7 +183,15 @@ class BotRegistry:
             if self._plugin_manager is not None:
                 self._plugin_manager.retire_dispatch(appid, bot.sender)
             if self._finish_tracking:
-                await self._finish_tracking(bot)
+                # 热停用不能一直占用注册表锁；超时后保留实例和追踪队列，供后续同步重试。
+                deadline = asyncio.timeout(None if self._closing else _HOT_STOP_WORK_TIMEOUT)
+                try:
+                    async with deadline:
+                        await self._finish_tracking(bot)
+                except TimeoutError as exc:
+                    if not deadline.expired():
+                        raise
+                    raise RuntimeError(f'{appid} 后台任务尚未排空，已保留机器人资源，可重试停用') from exc
             elif self._plugin_manager is not None:
                 await self._plugin_manager.wait_for_sync_handlers(appid)
             self._stopping[appid] = self._bots.pop(appid)

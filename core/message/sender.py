@@ -2,6 +2,7 @@
 """消息发送器 — 回复、主动推送、交互、撤回"""
 
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -597,7 +598,19 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
         template = event.recall_endpoint
         if not template:
             return False
-        success, _ = await self.delete(template.format(message_id=mid))
+        success, error = await self.delete(template.format(message_id=mid))
+        if not success:
+            # 异步回调可能已退出；用摘要与原回复或其他撤回失败关联。
+            details = {
+                'handler': getattr(event, '_reply_plugin_name', '') or '未知',
+                'message_id_sha256_12': hashlib.sha256(str(mid).encode('utf-8', 'surrogatepass')).hexdigest()[:12],
+            }
+            if isinstance(error, dict):
+                for key in ('code', 'err_code'):
+                    value = error.get(key)
+                    if isinstance(value, (str, int)) and re.fullmatch(r'-?[0-9]{1,10}', str(value)):
+                        details[key] = value
+            report_error_raw(FRAMEWORK, '消息撤回', content='消息撤回失败', context=details, appid=self._appid)
         return success
 
     # ==================== 工具 ====================

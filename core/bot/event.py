@@ -342,10 +342,11 @@ class EventHandlerMixin:
         pending = self._track_idle.get(bot.appid)
         if pending:
             await pending[1].wait()
-        task = self._track_disk_workers.pop(bot.appid, None)
+        task = self._track_disk_workers.get(bot.appid)
         if task:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+            self._track_disk_workers.pop(bot.appid)
         self._track_disk_dirty.discard(bot.appid)
         self._track_disk_counts.pop(bot.appid, None)
 

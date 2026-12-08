@@ -36,7 +36,7 @@ def load_bootstrap_env():
 
 
 def _bootstrap_auto_install(path):
-    """无 PyYAML 时仅识别示例配置使用的两级映射；复杂 YAML 需要完整解析器。"""
+    """无 PyYAML 时仅读取简单的 pip 映射，其余顶层配置的子项不影响安装策略。"""
     section = ''
     enabled = True
     sections = set()
@@ -49,6 +49,8 @@ def _bootstrap_auto_install(path):
             if header and header[1] not in sections:
                 section = header[1]
                 sections.add(section)
+                continue
+            if section and section != 'pip' and line.startswith(' '):
                 continue
             child = entry.fullmatch(line)
             if not section or not child:
@@ -249,7 +251,10 @@ def _check_specs(specs, constraints=(), *, older=None):
         except ImportError:
             return [], list(specs)
 
+    required_names = set()
+
     def satisfied(req, seen, *, allow_lower_bound=False):
+        required_names.add(_norm_pkg(req.name))
         try:
             dist = _metadata.distribution(req.name)
         except _metadata.PackageNotFoundError:
@@ -263,24 +268,24 @@ def _check_specs(specs, constraints=(), *, older=None):
             ):
                 return False
             older[req.name] = (dist.version, str(req.specifier))
-        # extras 没有独立的已安装标志，逐项核对所请求的可选依赖。
-        if not req.extras or str(req) in seen:
+        # 约束也适用于间接依赖；只沿当前环境和所选 extras 实际启用的依赖查找。
+        if not (req.extras or constraints) or str(req) in seen:
             return True
         seen.add(str(req))
         for dep in dist.requires or ():
             child = Requirement(dep)
-            if (not child.marker or any(child.marker.evaluate({'extra': extra}) for extra in req.extras)) and not satisfied(child, seen):
+            if child.marker and not any(child.marker.evaluate({'extra': extra}) for extra in ('', *req.extras)):
+                continue
+            if not satisfied(child, seen):
                 return False
         return True
 
     missing, unknown = [], []
-    required_names = set()
     for spec in specs:
         try:
             req = Requirement(spec)
             if req.marker and not req.marker.evaluate():
                 continue
-            required_names.add(_norm_pkg(req.name))
             if not satisfied(req, set(), allow_lower_bound=older is not None):
                 missing.append(spec)
         except (InvalidRequirement, ValueError):
