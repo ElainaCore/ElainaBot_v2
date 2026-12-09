@@ -10,6 +10,7 @@ import web.tools._bot.info as robot_info
 import web.tools._bot.restart as bot_restart
 import web.tools._config.handler as config_handler
 import web.tools._database.browser as database_browser
+import web.tools._database.import_csv as database_import
 import web.tools._market.install as _market_install
 import web.tools._market.local as _market_local
 import web.tools._market.market as _market_market
@@ -110,6 +111,8 @@ def get_routes() -> list:
         web.post('/api/message/remarks', _(message_handler.handle_set_remark)),
         web.post('/api/message/remarks/delete', _(message_handler.handle_delete_remark)),
         web.post('/api/message/group-info/refresh', _(message_handler.handle_refresh_group_info)),
+        web.get('/api/message/group-info/auto-refresh', _(message_handler.handle_group_info_auto_refresh_status)),
+        web.post('/api/message/group-info/auto-refresh', _(message_handler.handle_group_info_auto_refresh)),
         web.post('/api/message/group-roles', _(message_handler.handle_get_group_roles)),
         web.post('/api/message/user-groups', _(message_handler.handle_get_user_groups)),
         web.post('/api/message/group-members', _(message_handler.handle_get_group_members)),
@@ -215,6 +218,7 @@ def get_routes() -> list:
         web.post('/api/database/sql', _(database_browser.handle_execute_sql)),
         web.post('/api/database/delete', _(database_browser.handle_delete_rows)),
         web.post('/api/database/search', _(database_browser.handle_search_database)),
+        web.post('/api/database/import-csv', _(database_import.handle_import_csv)),
         web.post('/api/database/browse', _(database_browser.handle_browse_files)),
         web.post('/api/database/mount', _(database_browser.handle_mount_database)),
         web.post('/api/database/unmount', _(database_browser.handle_unmount_database)),

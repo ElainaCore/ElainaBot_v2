@@ -21,10 +21,15 @@ _base_dir = ''
 # 判断是否为返回结果集的查询
 _READ_PATTERN = re.compile(r'^\s*(SELECT|PRAGMA|EXPLAIN|WITH)\b', re.IGNORECASE)
 _SQLITE_EXTENSIONS = ('.db', '.db3', '.s3db', '.sl3', '.sqlite', '.sqlite3')
+_USER_TABLES = "SELECT name FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*'"
 
 
 def _is_sqlite_path(path):
     return os.fspath(path).lower().endswith(_SQLITE_EXTENSIONS)
+
+
+def _quote_identifier(name):
+    return '"' + name.replace('"', '""') + '"'
 
 
 def set_context(bot_manager, base_dir: str):
@@ -169,9 +174,10 @@ def _list_tables_sync(db_path):
     """读取数据库表结构和行数。"""
     with contextlib.closing(_open_readonly(db_path)) as conn:
         tables = []
-        for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"):
+        for row in conn.execute(f'{_USER_TABLES} ORDER BY name'):
             tname = row['name']
-            count_row = conn.execute(f'SELECT COUNT(*) as c FROM "{tname}"').fetchone()
+            quoted_table = _quote_identifier(tname)
+            count_row = conn.execute(f'SELECT COUNT(*) as c FROM {quoted_table}').fetchone()
             count = count_row['c'] if count_row else 0
             columns = [
                 {
@@ -180,7 +186,7 @@ def _list_tables_sync(db_path):
                     'notnull': bool(col['notnull']),
                     'pk': bool(col['pk']),
                 }
-                for col in conn.execute(f'PRAGMA table_info("{tname}")')
+                for col in conn.execute(f'PRAGMA table_info({quoted_table})')
             ]
             tables.append({'name': tname, 'count': count, 'columns': columns})
     return tables
@@ -194,7 +200,8 @@ def _table_metadata(conn, table):
     ).fetchone()
     if not schema:
         raise LookupError(f'表不存在: {table}')
-    columns = list(conn.execute(f'PRAGMA table_info("{table}")'))
+    quoted_table = '"' + table.replace('"', '""') + '"'
+    columns = list(conn.execute(f'PRAGMA table_info({quoted_table})'))
     without_rowid = bool(re.search(
         r'\bWITHOUT\s+ROWID\b', schema['sql'] or '', re.IGNORECASE))
     primary_key = [
@@ -218,7 +225,7 @@ def _default_order(primary_key, without_rowid):
         return 'ORDER BY rowid DESC'
     if primary_key:
         return 'ORDER BY ' + ', '.join(
-            f'"{name}" DESC' for name in primary_key)
+            f'{_quote_identifier(name)} DESC' for name in primary_key)
     return ''
 
 
@@ -226,14 +233,14 @@ def _query_table_sync(db_path, table, page, page_size, order_by, order_dir):
     """执行分页查询。"""
     with contextlib.closing(_open_readonly(db_path)) as conn:
         columns, without_rowid, primary_key = _table_metadata(conn, table)
-        total = conn.execute(f'SELECT COUNT(*) as c FROM "{table}"').fetchone()['c']
+        total = conn.execute(f'SELECT COUNT(*) as c FROM {_quote_identifier(table)}').fetchone()['c']
         # 旧版前端或外部调用可能仍传入 rowid；对无 rowid 表以及未知列
         # 统一回退到安全默认排序，避免再次把查询打成 500。
         column_names = {col['name'] for col in columns}
         if order_by not in column_names:
             order_by = ''
         order_clause = (
-            f'ORDER BY "{order_by}" {order_dir}'
+            f'ORDER BY {_quote_identifier(order_by)} {order_dir}'
             if order_by else _default_order(primary_key, without_rowid)
         )
         offset = (page - 1) * page_size
@@ -276,33 +283,53 @@ def _execute_sql_sync(db_path, sql, is_read):
         return {'affected': affected}, f'执行成功, 影响 {affected} 行'
 
 
-def _search_database_sync(db_path, keyword, limit):
-    """执行全库模糊搜索。"""
+def _search_database_sync(db_path, keyword, limit, table='', column=''):
+    """在整个数据库或指定表与列中执行模糊搜索。"""
     escaped = keyword.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
     pattern = f'%{escaped}%'
     with contextlib.closing(_open_readonly(db_path)) as conn:
         results = []
-        table_rows = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").fetchall()
+        if column and not table:
+            raise ValueError('指定搜索列时必须先选择表')
+        if table:
+            table_rows = conn.execute(f'{_USER_TABLES} AND name=?', (table,)).fetchall()
+            if not table_rows:
+                raise LookupError(f'表不存在: {table}')
+        else:
+            table_rows = conn.execute(f'{_USER_TABLES} ORDER BY name').fetchall()
+
         for trow in table_rows:
             tname = trow['name']
             raw_columns, without_rowid, primary_key = _table_metadata(conn, tname)
             columns = [{'name': col['name'], 'type': col['type']} for col in raw_columns]
-            if not columns:
+            column_names = [
+                item['name'] for item in columns
+                if not column or item['name'] == column
+            ]
+            if column and not column_names:
+                raise LookupError(f'列不存在: {column}')
+            if not column_names:
                 continue
-            conds = ' OR '.join('CAST("{}" AS TEXT) LIKE ? ESCAPE \'\\\''.format(c['name']) for c in columns)
-            params = [pattern] * len(columns)
+            conds = ' OR '.join(
+                f"CAST({_quote_identifier(name)} AS TEXT) LIKE ? ESCAPE '\\'"
+                for name in column_names
+            )
+            params = [pattern] * len(column_names)
+            quoted_table = _quote_identifier(tname)
             try:
-                total = conn.execute(f'SELECT COUNT(*) as c FROM "{tname}" WHERE {conds}', params).fetchone()['c']
+                total = conn.execute(f'SELECT COUNT(*) as c FROM {quoted_table} WHERE {conds}', params).fetchone()['c']
                 if not total:
                     continue
                 select_clause = (
                     'rowid AS _rowid, *' if not without_rowid else '*')
                 rows = conn.execute(
-                    f'SELECT {select_clause} FROM "{tname}" WHERE {conds} '
+                    f'SELECT {select_clause} FROM {quoted_table} WHERE {conds} '
                     f'{_default_order(primary_key, without_rowid)} LIMIT ?',
                     params + [limit],
                 ).fetchall()
             except sqlite3.Error:
+                if table:
+                    raise
                 continue
             data = []
             for row in rows:
@@ -438,24 +465,38 @@ async def handle_execute_sql(request: web.Request):
 
 
 async def handle_search_database(request: web.Request):
-    """全库模糊搜索: 在所有表的所有列中查找包含关键词的记录"""
+    """在数据库中搜索，支持限定表和列。"""
     body = await request.json()
-    db_path = body.get('path', '')
+    db_path = body.get('path') or ''
     keyword = str(body.get('keyword', '') or '').strip()
-    limit = min(200, max(1, int(body.get('limit', 50))))
+    table = body.get('table') or ''
+    column = body.get('column') or ''
 
     if not db_path or not keyword:
         return error('缺少参数 (path/keyword)', status=400)
+    if not all(isinstance(value, str) for value in (db_path, table, column)):
+        return error('path、table 和 column 必须是字符串', status=400)
+    if column and not table:
+        return error('指定搜索列时必须先选择表', status=400)
+    try:
+        limit = min(200, max(1, int(body.get('limit', 50))))
+    except (TypeError, ValueError, OverflowError):
+        return error('limit 必须是整数', status=400)
 
     valid, abs_path = _validate_db_path(db_path)
     if not valid:
         return error('无效路径', status=403)
 
     try:
-        results = await asyncio.to_thread(_search_database_sync, abs_path, keyword, limit)
+        results = await asyncio.to_thread(
+            _search_database_sync, abs_path, keyword, limit, table, column)
         return ok({'results': results, 'keyword': keyword})
+    except ValueError as e:
+        return error(str(e), status=400)
+    except LookupError as e:
+        return error(str(e), status=404)
     except Exception as e:
-        log.warning(f'全库搜索失败: {e}')
+        log.warning(f'数据库搜索失败: {e}')
         return error(str(e), status=500)
 
 

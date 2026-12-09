@@ -23,6 +23,7 @@ from core.plugin.manager import PluginManager
 from core.server.http_server import HttpServer
 from core.services.auto_update import AutoUpdateService
 from core.services.config_watcher import ConfigWatcherService
+from core.services.group_info_refresh import GroupInfoRefreshService
 from core.services.health_watch import HealthWatchService
 from core.services.media_cleanup import MediaCleanupService
 from core.services.scheduler import RestartScheduler
@@ -131,6 +132,7 @@ class Application(EventHandlerMixin):
         self._auto_update: AutoUpdateService | None = None
         self._restart_scheduler: RestartScheduler | None = None
         self._health_watch: HealthWatchService | None = None
+        self._group_info_refresh: GroupInfoRefreshService | None = None
 
         # 状态
         self._web_log_cb: Callable[[str, dict], None] | None = None
@@ -281,6 +283,8 @@ class Application(EventHandlerMixin):
         self._bot_registry._loop = asyncio.get_running_loop()
         if enabled_bots:
             await self._bot_registry.start_all()
+        self._group_info_refresh = GroupInfoRefreshService(self, self._path('data', 'web', 'group_info_refresh.json'))
+        await self._group_info_refresh.start()
 
         cfg.on_change('bot', self._bot_registry.on_config_change)
 
@@ -361,6 +365,8 @@ class Application(EventHandlerMixin):
                     self._restart_scheduler, self._health_watch):
             if svc:
                 svc.stop()
+        if self._group_info_refresh:
+            await self._group_info_refresh.stop()
 
         # 先关 HTTP 服务器尽早释放监听端口, 避免重启后新进程绑定失败
         failures = []

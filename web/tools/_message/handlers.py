@@ -17,6 +17,7 @@ from aiohttp import BodyPartReader, web
 
 import web.tools._message.shared as _shared
 from core.storage.group_profile import group_profile_fields
+from web.response import error, json_body, ok
 from web.tools._bots import iter_bots
 from web.tools._message.history import compact_reference, query_page, query_raw, query_reply_id
 from web.tools._message.log_utils import (
@@ -675,6 +676,32 @@ async def handle_refresh_group_info(request: web.Request):
             status=502,
         )
     return web.json_response({'success': True, 'message': '群信息已更新', 'data': result})
+
+
+async def handle_group_info_auto_refresh_status(request: web.Request):
+    """读取全量群资料定时更新的状态。"""
+    app = _shared._bot_manager
+    service = getattr(app, '_group_info_refresh', None)
+    if not service:
+        return error('群资料更新服务尚未启动', status=503)
+    return ok(service.snapshot())
+
+
+async def handle_group_info_auto_refresh(request: web.Request):
+    """启动或停止全量群资料更新，并立即开始一次所需的刷新。"""
+    body = await json_body(request)
+    if body is None or not isinstance(body.get('enabled'), bool):
+        return error('enabled 必须是布尔值')
+    app = _shared._bot_manager
+    service = getattr(app, '_group_info_refresh', None)
+    if not service:
+        return error('群资料更新服务尚未启动', status=503)
+    try:
+        state = await service.set_enabled(body['enabled'])
+    except OSError as exc:
+        log.warning('保存群资料定时更新设置失败: %s', exc)
+        return error('保存自动更新设置失败', status=500)
+    return ok(state)
 
 
 # ==================== 群成员权限 (带缓存) ====================
