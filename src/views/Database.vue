@@ -1,11 +1,14 @@
 <script setup>
 import { h, ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue'
-import { useMessage, NButton, NTag, NPopover } from 'naive-ui'
+import { useDialog, useMessage, NButton, NPopover } from 'naive-ui'
 import axios from '../utils/axios'
 import { responseMessage, responsePayload, responseOk } from '../utils/api'
+import { useAppStore } from '../stores/app'
 import SvgIcon from '../components/SvgIcon.vue'
 
 const msg = useMessage()
+const dialog = useDialog()
+const app = useAppStore()
 const PAGE = 50
 const loading = ref(false)
 const querying = ref(false)
@@ -23,6 +26,8 @@ const page = ref(1)
 const sql = ref('')
 const mode = ref('table')
 const searchKw = ref('')
+const searchTable = ref('')
+const searchColumn = ref('')
 const searching = ref(false)
 const searchResults = ref([])
 const mountModal = ref(false)
@@ -30,8 +35,12 @@ const browseDir = ref('')
 const browseItems = ref([])
 const browsing = ref(false)
 const mounting = ref(false)
-const selectedKeys = ref([])
-const expandedKeys = ref([])
+const importModal = ref(false)
+const importAppid = ref('')
+const importOverwrite = ref(false)
+const importFiles = ref([])
+const importing = ref(false)
+const importError = ref('')
 const treeSelected = ref([])
 const checkedRows = ref([])
 const deleting = ref(false)
@@ -39,11 +48,23 @@ const tableMaxHeight = ref(480)
 const leftColRef = ref(null)
 const tableWrapRef = ref(null)
 let resizeObserver = null
+let selectionVersion = 0
 
 const scrollX = computed(() => {
   const totalWidth = cols.value.reduce((sum, col) => sum + (col.type === 'selection' ? 48 : Number(col.width || col.minWidth || 180)), 0)
   return totalWidth > 900 ? totalWidth : undefined
 })
+
+const searchColumnOptions = computed(() => {
+  const selectedTable = tables.value.find(table => table.name === searchTable.value)
+  return selectedTable?.columns || []
+})
+
+const currentDatabase = computed(() => databases.value.find(db => db.path === dbPath.value))
+const importModalStyle = {
+  width: 'min(560px, calc(100vw - 32px))',
+  maxHeight: 'calc(100dvh - 32px)',
+}
 
 const popoverStyle = {
   maxWidth: 'min(560px, 78vw)',
@@ -78,11 +99,8 @@ const treeData = computed(() => {
     const name = db.date ? `${db.date}/${db.name}` : db.name
     const size = (db.size / 1024).toFixed(1)
     const suffix = db.mounted
-      ? () => h('span', { class: 'flex items-center gap-1' }, [
-          h(NTag, { size: 'tiny', round: true, bordered: false }, { default: () => `${size}KB` }),
-          h(NButton, { size: 'tiny', quaternary: true, type: 'error', onClick: e => { e?.stopPropagation?.(); unmountDb(db.path) } }, { default: () => '卸载' }),
-        ])
-      : () => h(NTag, { size: 'tiny', round: true, bordered: false }, { default: () => `${size}KB` })
+      ? () => h(NButton, { size: 'tiny', quaternary: true, type: 'error', onClick: e => { e.stopPropagation(); unmountDb(db.path) } }, { default: () => '卸载' })
+      : () => h('span', { class: 'db-tree-size' }, `${size} KB`)
     map[k].children.push({ key: db.path, label: name, suffix })
   }
   const result = []
@@ -130,16 +148,40 @@ async function fetchDatabases() {
 }
 
 function onTreeSelect(keys) {
-  const k = keys[0]; if (!k || k.startsWith('bot_')) return
-  treeSelected.value = [k]; dbPath.value = k; tableName.value = ''; tableInfo.value = null
-  rows.value = []; cols.value = []; dataColKeys.value = []; total.value = 0
-  mode.value = 'table'; searchResults.value = []
-  fetchTables(k)
+  const path = keys[0]
+  if (!path || path.startsWith('bot_') || path === dbPath.value) return
+  selectDatabase(path)
 }
 
-async function fetchTables(path) {
-  try { tables.value = responsePayload(await axios.post('/api/database/tables', { path })).tables || [] }
-  catch { msg.error('获取表列表失败') }
+function selectDatabase(path) {
+  const version = ++selectionVersion
+  treeSelected.value = path ? [path] : []
+  dbPath.value = path
+  tables.value = []
+  tableName.value = ''
+  tableInfo.value = null
+  searchTable.value = ''
+  searchColumn.value = ''
+  searchResults.value = []
+  searching.value = false
+  querying.value = false
+  rows.value = []
+  cols.value = []
+  dataColKeys.value = []
+  checkedRows.value = []
+  total.value = 0
+  sql.value = ''
+  mode.value = 'table'
+  if (path) fetchTables(path, version)
+}
+
+async function fetchTables(path, version) {
+  try {
+    const result = responsePayload(await axios.post('/api/database/tables', { path }))
+    if (version === selectionVersion) tables.value = result.tables || []
+  } catch {
+    if (version === selectionVersion) msg.error('获取表列表失败')
+  }
 }
 
 async function selectTable(t) {
@@ -149,12 +191,18 @@ async function selectTable(t) {
 }
 
 async function fetchData() {
+  const version = selectionVersion
+  const table = tableName.value
   querying.value = true; checkedRows.value = []
   try {
-    const res = responsePayload(await axios.post('/api/database/query', { path: dbPath.value, table: tableName.value, page: page.value, page_size: PAGE }))
+    const res = responsePayload(await axios.post('/api/database/query', { path: dbPath.value, table, page: page.value, page_size: PAGE }))
+    if (version !== selectionVersion || table !== tableName.value) return
     rows.value = res.rows || []; total.value = res.total || 0; buildCols(res.columns || [], true)
-  } catch { msg.error('查询失败') }
-  finally { querying.value = false }
+  } catch {
+    if (version === selectionVersion && table === tableName.value) msg.error('查询失败')
+  } finally {
+    if (version === selectionVersion && table === tableName.value) querying.value = false
+  }
 }
 
 async function execSql() {
@@ -193,17 +241,32 @@ function searchCols(columns) {
 
 async function runSearch() {
   const kw = searchKw.value.trim()
-  if (!kw || !dbPath.value) return
-  searching.value = true; mode.value = 'search'; rows.value = []; total.value = 0
+  if (!kw || !dbPath.value || searching.value) return
+  const version = selectionVersion
+  searching.value = true
+  mode.value = 'search'
+  searchResults.value = []
+  checkedRows.value = []
+  rows.value = []
+  total.value = 0
   try {
-    const res = await axios.post('/api/database/search', { path: dbPath.value, keyword: kw })
+    const res = await axios.post('/api/database/search', {
+      path: dbPath.value,
+      keyword: kw,
+      table: searchTable.value,
+      column: searchColumn.value,
+    })
+    if (version !== selectionVersion) return
     const data = responsePayload(res)
     if (responseOk(res)) {
       searchResults.value = data.results || []
       if (!searchResults.value.length) msg.info('未找到匹配数据')
     } else msg.error(responseMessage(res, '搜索失败'))
-  } catch (e) { msg.error(e.normalizedMessage || responseMessage(e.response, '搜索失败')) }
-  finally { searching.value = false }
+  } catch (e) {
+    if (version === selectionVersion) msg.error(e.normalizedMessage || responseMessage(e.response, '搜索失败'))
+  } finally {
+    if (version === selectionVersion) searching.value = false
+  }
 }
 
 async function loadBrowse(dir) {
@@ -218,6 +281,71 @@ async function loadBrowse(dir) {
 }
 
 function openMount() { mountModal.value = true; loadBrowse(browseDir.value) }
+
+async function openImport() {
+  const preferred = currentDatabase.value?.appid || app.currentBotId
+  importAppid.value = ''
+  importOverwrite.value = false
+  importFiles.value = []
+  importError.value = ''
+  importModal.value = true
+  await app.ensureBots()
+  if (!importModal.value || importAppid.value) return
+  const preferredBot = app.bots.find(bot => bot.appid === preferred)
+  importAppid.value = preferredBot?.appid || (app.bots.length === 1 ? app.bots[0].appid : '')
+}
+
+function requestImport() {
+  if (!importAppid.value || !importFiles.value.length || importing.value) return
+  if (!importOverwrite.value) {
+    uploadCsv()
+    return
+  }
+  dialog.warning({
+    title: '确认覆盖导入',
+    content: '上传的每类数据都会覆盖该类列表，移除这次 CSV 中缺少的记录。请确认已选齐对应的所有分卷。',
+    positiveText: '覆盖导入',
+    negativeText: '返回',
+    onPositiveClick: uploadCsv,
+  })
+}
+
+async function uploadCsv() {
+  if (importing.value) return
+  const appid = importAppid.value
+  if (!appid) return
+  const form = new FormData()
+  form.append('appid', appid)
+  form.append('overwrite', String(importOverwrite.value))
+  for (const file of importFiles.value) form.append('file', file)
+
+  importing.value = true
+  importError.value = ''
+  try {
+    const result = responsePayload(await axios.post('/api/database/import-csv', form, { timeout: 0 }))
+    const details = Object.entries(result).map(([target, counts]) => {
+      const label = target === 'group' ? '群' : '好友'
+      return `${label}新增 ${counts.added} 条，保留 ${counts.kept} 条，删除 ${counts.deleted} 条`
+    })
+    msg.success('导入完成 · ' + details.join(' · '))
+    importModal.value = false
+    const database = currentDatabase.value
+    if (database?.appid === appid && database.name === 'data.db' && !database.date) {
+      await fetchTables(database.path, selectionVersion)
+      const changed = (result.group && tableName.value === 'groups_users') || (result.user && tableName.value === 'members')
+      if (dbPath.value === database.path && changed && mode.value === 'table') {
+        page.value = 1
+        await fetchData()
+      }
+    }
+    await fetchDatabases()
+  } catch (error) {
+    importError.value = error.normalizedMessage || responseMessage(error.response, '导入失败')
+  } finally {
+    importing.value = false
+  }
+}
+
 function enterDir(name) { loadBrowse(browseDir.value ? `${browseDir.value}/${name}` : name) }
 function goUp() {
   if (!browseDir.value) return
@@ -240,7 +368,7 @@ async function unmountDb(path) {
     const res = await axios.post('/api/database/unmount', { path })
     if (responseOk(res)) {
       msg.success('已卸载')
-      if (dbPath.value === path) { dbPath.value = ''; treeSelected.value = []; tables.value = []; tableName.value = ''; tableInfo.value = null; rows.value = []; total.value = 0 }
+      if (dbPath.value === path) selectDatabase('')
       await fetchDatabases()
     } else msg.error(responseMessage(res, '卸载失败'))
   } catch (e) { msg.error(e.normalizedMessage || responseMessage(e.response, '卸载失败')) }
@@ -307,53 +435,82 @@ watch([rows, tables, () => tableInfo.value, () => total.value], () => nextTick(r
 </script>
 
 <template>
-  <div>
+  <div class="database-page">
     <n-spin :show="loading">
-      <div class="grid grid-cols-1 lg:grid-cols-4 gap-4 items-start">
-        <div ref="leftColRef" class="lg:col-span-1 space-y-3">
-          <n-card size="small" title="数据库" :style="{ background: 'var(--bg2)', border: '1px solid var(--border)' }">
+      <div class="database-layout">
+        <div ref="leftColRef" class="database-sidebar">
+          <n-card size="small" title="数据库文件" class="db-panel db-files-panel">
             <template #header-extra>
-              <n-button size="tiny" quaternary type="primary" @click="openMount">挂载数据库</n-button>
+              <div class="db-file-actions">
+                <n-button size="small" secondary aria-label="挂载数据库" @click="openMount">
+                  <template #icon><SvgIcon name="server" :size="14" /></template>
+                  挂载
+                </n-button>
+                <n-button size="small" secondary type="primary" aria-label="导入数据" @click="openImport">
+                  <template #icon><SvgIcon name="upload" :size="14" /></template>
+                  导入
+                </n-button>
+              </div>
             </template>
-            <n-tree :data="treeData" :selected-keys="treeSelected" @update:selected-keys="onTreeSelect" block-line selectable :default-expand-all="false" :default-expanded-keys="expandedKeys" />
+            <n-tree class="db-sidebar-list" :data="treeData" :selected-keys="treeSelected" @update:selected-keys="onTreeSelect" block-line selectable />
             <n-empty v-if="!treeData.length && !loading" description="暂无数据库" size="small" class="mt-2" />
           </n-card>
-          <n-card v-if="tables.length" size="small" title="表" :style="{ background: 'var(--bg2)', border: '1px solid var(--border)' }">
-            <div class="space-y-1">
-              <div v-for="t in tables" :key="t.name" class="flex items-center justify-between px-2 py-1.5 rounded cursor-pointer text-sm transition-colors"
-                :style="{ background: tableName === t.name ? 'var(--primary-alpha)' : 'transparent', color: 'var(--text1)' }" @click="selectTable(t)">
-                <span class="truncate">{{ t.name }}</span>
-                <n-tag size="tiny" round>{{ t.count }}</n-tag>
-              </div>
+          <n-card v-if="tables.length" size="small" title="数据表" class="db-panel">
+            <div class="db-sidebar-list">
+              <button v-for="table in tables" :key="table.name" type="button" class="db-table-item"
+                :aria-pressed="tableName === table.name" :title="table.name" @click="selectTable(table)">
+                <SvgIcon name="list" :size="15" />
+                <span class="truncate">{{ table.name }}</span>
+                <span class="db-row-count">{{ table.count }}</span>
+              </button>
             </div>
           </n-card>
-          <n-card v-if="tableInfo" size="small" title="表结构" :style="{ background: 'var(--bg2)', border: '1px solid var(--border)' }">
-            <div class="text-xs space-y-0.5">
-              <div v-for="c in tableInfo.columns" :key="c.name" class="flex gap-2">
-                <span class="font-mono" style="color:var(--primary)">{{ c.name }}</span>
-                <span style="color:var(--text3)">{{ c.type }}{{ c.pk ? ' PK' : '' }}{{ c.notnull ? ' NOT NULL' : '' }}</span>
+          <n-card v-if="tableInfo" size="small" title="表结构" class="db-panel">
+            <div class="db-sidebar-list">
+              <div v-for="column in tableInfo.columns" :key="column.name" class="db-schema-row">
+                <code>{{ column.name }}</code>
+                <span>{{ column.type }}{{ column.pk ? ' PK' : '' }}{{ column.notnull ? ' NOT NULL' : '' }}</span>
               </div>
             </div>
           </n-card>
         </div>
-        <div class="lg:col-span-3 space-y-3">
-          <n-card size="small" :style="{ background: 'var(--bg2)', border: '1px solid var(--border)' }">
-            <div class="db-query-row mb-2">
-              <n-input v-model:value="searchKw" placeholder="输入关键词模糊搜索全部表, 如 2218872014" class="flex-1 text-sm" clearable @keydown.enter="runSearch">
+        <div class="database-main">
+          <n-card size="small" class="db-panel db-query-panel">
+            <template #header>
+              <div class="db-query-heading">
+                <SvgIcon name="search" :size="17" />
+                <span>查询</span>
+              </div>
+            </template>
+            <template #header-extra>
+              <span v-if="currentDatabase" class="db-current-file truncate" :title="currentDatabase.name">{{ currentDatabase.name }}</span>
+            </template>
+            <div class="db-search-row">
+              <select v-model="searchTable" aria-label="选择搜索数据表" class="db-filter-select" :disabled="!dbPath" @change="searchColumn = ''">
+                <option value="">全部数据表</option>
+                <option v-for="table in tables" :key="table.name" :value="table.name">{{ table.name }}</option>
+              </select>
+              <select v-model="searchColumn" aria-label="选择搜索列" class="db-filter-select" :disabled="!searchTable">
+                <option value="">{{ searchTable ? '全部列' : '先选择数据表' }}</option>
+                <option v-for="column in searchColumnOptions" :key="column.name" :value="column.name">{{ column.name }}</option>
+              </select>
+              <n-input v-model:value="searchKw" placeholder="输入关键词" :input-props="{ 'aria-label': '搜索关键词' }" class="db-search-input" :disabled="!dbPath" clearable @keydown.enter="runSearch">
                 <template #prefix><SvgIcon name="search" :size="14" style="color:var(--text3)" /></template>
               </n-input>
-              <n-button type="primary" class="db-query-btn" @click="runSearch" :loading="searching" :disabled="!dbPath">全库搜索</n-button>
+              <n-button type="primary" class="db-query-btn" @click="runSearch" :loading="searching" :disabled="!dbPath || !searchKw.trim()">{{ searchTable ? '搜索当前表' : '全库搜索' }}</n-button>
             </div>
-            <div class="db-query-row">
-              <n-input v-model:value="sql" type="textarea" placeholder="输入 SQL 语句..." :autosize="{ minRows: 1, maxRows: 4 }" class="flex-1 font-mono text-sm" @keydown.ctrl.enter="execSql" />
-              <n-button type="primary" class="db-query-btn" @click="execSql" :loading="querying" :disabled="!dbPath">执行 SQL</n-button>
+            <div class="db-sql">
+              <div class="db-query-row">
+                <n-input v-model:value="sql" type="textarea" placeholder="输入 SQL 语句" :disabled="!dbPath" :autosize="{ minRows: 1, maxRows: 4 }" class="flex-1 font-mono text-sm" @keydown.ctrl.enter="execSql" />
+                <n-button secondary class="db-query-btn" @click="execSql" :loading="querying" :disabled="!dbPath || !sql.trim()">执行 SQL</n-button>
+              </div>
+              <div class="db-query-hint">Ctrl + Enter 执行 SQL · 查询结果最多显示 1,000 行</div>
             </div>
-            <div class="db-query-hint">Ctrl+Enter 执行 SQL · SELECT 自动限制 1000 行 · 搜索会遍历所有表的所有列</div>
           </n-card>
           <template v-if="mode === 'search'">
             <n-spin :show="searching">
               <div class="space-y-3">
-                <n-card v-for="g in searchResults" :key="g.table" size="small" :style="{ background: 'var(--bg2)', border: '1px solid var(--border)' }">
+                <n-card v-for="g in searchResults" :key="g.table" size="small" class="db-panel">
                   <template #header>
                     <span class="text-sm">{{ g.table }} <span style="color:var(--text3)">(匹配 {{ g.total }} 行{{ g.total > g.data.length ? `, 显示前 ${g.data.length} 行` : '' }})</span></span>
                   </template>
@@ -361,11 +518,11 @@ watch([rows, tables, () => tableInfo.value, () => total.value], () => nextTick(r
                     <n-data-table class="db-data-table" :columns="searchCols(g.columns)" :data="g.data" :bordered="false" :single-line="false" size="small" :max-height="360" :row-key="r => r._rowid" striped />
                   </div>
                 </n-card>
-                <n-empty v-if="!searchResults.length && !searching" description="没有找到匹配的数据" class="mt-8" />
+                <n-empty v-if="!searchResults.length && !searching" description="没有找到匹配的数据" class="ui-card db-empty" />
               </div>
             </n-spin>
           </template>
-          <n-card v-if="mode !== 'search' && (rows.length || querying)" size="small" :style="{ background: 'var(--bg2)', border: '1px solid var(--border)' }">
+          <n-card v-if="mode !== 'search' && (rows.length || querying)" size="small" class="db-panel">
             <template #header>
               <div class="flex items-center justify-between">
                 <span class="text-sm">{{ mode === 'sql' ? 'SQL 查询结果' : tableName || '数据' }} <span v-if="total > 0" style="color:var(--text3)"> ({{ total }} 行)</span></span>
@@ -385,8 +542,8 @@ watch([rows, tables, () => tableInfo.value, () => total.value], () => nextTick(r
               </div>
             </n-spin>
           </n-card>
-          <n-empty v-if="mode !== 'search' && !rows.length && !querying && dbPath" description="选择左侧的表查看数据，或输入关键词/SQL 查询" class="mt-8" />
-          <n-empty v-if="!dbPath && !loading" description="选择左侧的数据库开始浏览" class="mt-8" />
+          <n-empty v-if="mode !== 'search' && !rows.length && !querying && dbPath" :description="tableInfo ? '此表暂无数据' : '选择数据表查看记录，或使用上方的查询工具'" class="ui-card db-empty" />
+          <n-empty v-if="!dbPath && !loading" description="选择数据库文件开始浏览" class="ui-card db-empty" />
         </div>
       </div>
     </n-spin>
@@ -411,13 +568,176 @@ watch([rows, tables, () => tableInfo.value, () => total.value], () => nextTick(r
         </div>
       </n-spin>
     </n-modal>
+    <n-modal v-model:show="importModal" preset="card" title="导入数据" class="db-import-modal" :style="importModalStyle"
+      :content-style="{ minHeight: '0', overflow: 'auto' }"
+      :closable="!importing" :mask-closable="!importing" :close-on-esc="!importing">
+      <div class="db-import-shell">
+        <div class="db-import-guidance" role="note">
+          <SvgIcon name="information-circle" :size="20" />
+          <p>请前往 QQ 开放平台「运营数据」，下滑到用户与群数据导出区域，导出 CSV 后上传到这里。系统会根据 CSV 表头自动识别群或好友。</p>
+        </div>
+        <form class="db-import-form" @submit.prevent="requestImport">
+          <label>
+            导入机器人
+            <select v-model="importAppid" class="db-filter-select" :disabled="importing" required>
+              <option value="" disabled>选择写入 data.db 的机器人</option>
+              <option v-for="bot in app.bots" :key="bot.appid" :value="bot.appid">
+                {{ bot.name === bot.appid ? bot.name : `${bot.name}（${bot.appid}）` }}
+              </option>
+            </select>
+          </label>
+          <p v-if="!app.bots.length" class="db-import-note">请先在框架配置中添加机器人。</p>
+          <label class="db-import-overwrite">
+            <input v-model="importOverwrite" type="checkbox" :disabled="importing" />
+            覆盖已有群或好友数据
+          </label>
+          <div v-if="importOverwrite" class="db-import-note">保留重合记录，删除目标表中未出现在所选 CSV 里的记录。</div>
+          <label>
+            上传 CSV
+            <input class="db-import-file" type="file" accept=".csv,text/csv" multiple :disabled="importing" required
+              @change="importFiles = Array.from($event.target.files); importError = ''" />
+            <span class="db-import-note">可以同时上传群、好友 CSV 和多个分卷。</span>
+          </label>
+          <p v-if="importError" class="db-import-error" role="alert">{{ importError }}</p>
+          <div class="db-import-actions">
+            <n-button :disabled="importing" @click="importModal = false">取消</n-button>
+            <n-button attr-type="submit" type="primary" :loading="importing" :disabled="!importAppid || !importFiles.length">
+              {{ importing ? '导入中' : '导入' }}
+            </n-button>
+          </div>
+        </form>
+      </div>
+    </n-modal>
   </div>
 </template>
 
 <style scoped>
+.database-page { width: 100%; }
+.database-layout {
+  display: grid;
+  grid-template-columns: 248px minmax(0, 1fr);
+  align-items: start;
+  gap: 16px;
+}
+.database-sidebar,
+.database-main {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
 :deep(.n-card) {
   border-radius: var(--radius) !important;
   box-shadow: var(--shadow-sm);
+}
+.db-panel { background: var(--bg2); border: 1px solid var(--border); }
+.db-files-panel :deep(.n-card-header__main) { font-size: 14px; white-space: nowrap; }
+.db-file-actions { display: flex; align-items: center; gap: 4px; }
+.db-file-actions :deep(.n-button) { padding-inline: 5px; }
+.db-import-shell { display: grid; gap: 18px; }
+.db-import-guidance { display: flex; align-items: flex-start; gap: 12px; padding: 16px 18px; border: 1px solid color-mix(in srgb, var(--accent) 18%, var(--border)); border-radius: var(--radius); background: color-mix(in srgb, var(--accent) 6%, var(--bg2)); color: var(--text2); }
+.db-import-guidance .svg-icon { flex: 0 0 auto; color: var(--accent); }
+.db-import-guidance p { margin: 0; line-height: 1.7; }
+.db-import-form { display: grid; gap: 14px; }
+.db-import-form label { display: grid; gap: 6px; color: var(--text); font-size: 13px; }
+.db-import-form .db-import-overwrite { display: flex; align-items: center; gap: 7px; }
+.db-import-overwrite input { margin: 0; accent-color: var(--accent); }
+.db-import-file {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg2);
+  font: inherit;
+}
+.db-import-file::file-selector-button {
+  margin-right: 8px;
+  padding: 5px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font: inherit;
+  cursor: pointer;
+}
+.db-import-note { margin: 0; color: var(--text2); font-size: 12px; }
+.db-import-error { margin: 0; color: var(--danger); }
+.db-import-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.db-sidebar-list {
+  max-height: min(38vh, 360px);
+  overflow: auto;
+}
+:deep(.db-tree-size) {
+  color: var(--text3);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.db-table-item {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 8px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  color: var(--text2);
+  background: transparent;
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.db-table-item:hover { background: var(--bg3); }
+.db-table-item[aria-pressed="true"] { color: var(--accent); background: var(--accent-soft); }
+.db-row-count {
+  margin-left: auto;
+  color: var(--text3);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.db-schema-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 2px 8px;
+  padding: 5px 0;
+  color: var(--text3);
+  font-size: 11px;
+}
+.db-schema-row + .db-schema-row { border-top: 1px solid var(--border); }
+.db-schema-row code { color: var(--text); font-size: 12px; overflow-wrap: anywhere; }
+.db-query-heading { display: flex; align-items: center; gap: 7px; }
+.db-query-heading .svg-icon { color: var(--accent); }
+.db-current-file { max-width: min(38vw, 300px); color: var(--text3); font-size: 12px; }
+.db-query-panel { container-type: inline-size; }
+.db-search-row {
+  display: grid;
+  grid-template-columns: minmax(108px, 152px) minmax(108px, 152px) minmax(100px, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+}
+.db-filter-select {
+  width: 100%;
+  min-width: 0;
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg2);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+.db-filter-select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.db-filter-select:disabled { background: var(--bg3); color: var(--text3); cursor: default; }
+.db-search-input { min-width: 0; }
+.db-sql {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
 }
 .db-query-row {
   display: flex;
@@ -425,7 +745,7 @@ watch([rows, tables, () => tableInfo.value, () => total.value], () => nextTick(r
   gap: 8px;
 }
 .db-query-btn {
-  width: 96px;
+  width: 104px;
   flex-shrink: 0;
 }
 .db-query-hint {
@@ -433,6 +753,7 @@ watch([rows, tables, () => tableInfo.value, () => total.value], () => nextTick(r
   font-size: 12px;
   color: var(--text3);
 }
+.db-empty { padding: 32px 16px; }
 .db-cell-text {
   display: block;
   width: 100%;
@@ -502,5 +823,19 @@ watch([rows, tables, () => tableInfo.value, () => total.value], () => nextTick(r
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   word-break: break-word;
+}
+
+@media (min-width: 768px) and (max-width: 1120px) {
+  .database-layout { grid-template-columns: 216px minmax(0, 1fr); }
+  .db-files-panel :deep(.n-card-header) { padding-inline: 9px; }
+}
+
+@media (max-width: 767px) {
+  .database-layout { grid-template-columns: minmax(0, 1fr); }
+}
+
+@container (max-width: 495px) {
+  .db-search-row { grid-template-columns: minmax(0, 1fr) minmax(104px, 1fr); }
+  .db-search-row .db-query-btn { justify-self: end; }
 }
 </style>

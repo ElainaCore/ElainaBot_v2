@@ -3,6 +3,7 @@ import { ref, computed, watch, onMounted, onUnmounted, nextTick } from 'vue'
 import { useAppStore } from '../stores/app'
 import { on, off, isConnected } from '../utils/ws'
 import axios from '../utils/axios'
+import { responsePayload } from '../utils/api'
 import { parseMessageReference } from '../utils/messageReference'
 import { safeResourceUrl, parseMessageMedia } from '../utils/messageMarkdown'
 import { copyText } from '../utils/clipboard'
@@ -111,6 +112,10 @@ const addRemarkName = ref('')
 const addRemarkQq = ref('')
 const refreshingGroup = ref('')
 const refreshingPage = ref(false)
+const groupAutoRefresh = ref(null)
+const groupAutoRefreshBusy = ref(false)
+const groupAutoRefreshError = ref('')
+let groupAutoRefreshPoll = null
 const groupRefreshError = ref('')
 const historyLoading = ref(false)
 const historyError = ref('')
@@ -1199,6 +1204,47 @@ async function refreshPageGroups() {
     groupRefreshError.value = `${failed} 个群更新失败`
 }
 
+const groupAutoRefreshLabel = computed(() => {
+  const state = groupAutoRefresh.value
+  const rate = `每分钟最多 ${state?.groups_per_minute ?? 20} 个群`
+  if (!state?.enabled) return `更新全部群信息 · ${rate}`
+  if (state.running) return `更新全部群信息（${state.completed}/${state.total}）· ${rate}`
+  const hours = state.interval_seconds / 3600
+  const failed = state.failed ? ` · 上轮有 ${state.failed} 个群更新失败` : ''
+  return `自动更新已启用 · ${rate} · 每轮完成 ${hours} 小时后再次更新${failed} · 点击关闭`
+})
+
+async function loadGroupAutoRefresh() {
+  if (_unmounted || groupAutoRefreshBusy.value) return
+  try {
+    const state = responsePayload(await axios.get('/api/message/group-info/auto-refresh'))
+    if (_unmounted || groupAutoRefreshBusy.value) return
+    const previous = groupAutoRefresh.value
+    groupAutoRefresh.value = state
+    if (previous && state.last_completed && state.last_completed !== previous.last_completed) {
+      for (const key of Object.keys(_rolesCache)) delete _rolesCache[key]
+      fetchChats()
+    }
+  } catch {
+    // 按钮仍可重试，状态查询失败不打断会话浏览。
+  }
+}
+
+async function toggleGroupAutoRefresh() {
+  if (groupAutoRefreshBusy.value) return
+  groupAutoRefreshBusy.value = true
+  groupAutoRefreshError.value = ''
+  try {
+    groupAutoRefresh.value = responsePayload(await axios.post('/api/message/group-info/auto-refresh', {
+      enabled: !groupAutoRefresh.value?.enabled,
+    }))
+  } catch (error) {
+    groupAutoRefreshError.value = error.normalizedMessage || '更新全量群信息失败'
+  } finally {
+    groupAutoRefreshBusy.value = false
+  }
+}
+
 function isNearBottom() {
   const el = historyRef.value
   if (!el) return true
@@ -1536,6 +1582,8 @@ watch(
 
 onMounted(() => {
   fetchChats()
+  loadGroupAutoRefresh()
+  groupAutoRefreshPoll = setInterval(loadGroupAutoRefresh, 5000)
   on('new_log', onNewLog)
   on('open', onWsReconnect)
   on('close', onConnectionClose)
@@ -1545,6 +1593,7 @@ onMounted(() => {
 })
 onUnmounted(() => {
   _unmounted = true
+  clearInterval(groupAutoRefreshPoll)
   _selectId++
   _chatRequestId++
   off('new_log', onNewLog)
@@ -1580,7 +1629,12 @@ onUnmounted(() => {
             <h2>会话</h2>
             <span class="total-badge">{{ total }}</span>
           </div>
-          <div>
+          <div class="list-heading-actions">
+            <button type="button" class="icon-button" :class="{ selected: groupAutoRefresh?.enabled }"
+              :title="groupAutoRefreshLabel" aria-label="更新全部群信息" :aria-pressed="!!groupAutoRefresh?.enabled"
+              :disabled="groupAutoRefreshBusy" @click="toggleGroupAutoRefresh">
+              <SvgIcon name="refresh" :size="19" :class="{ spinning: groupAutoRefresh?.running }" />
+            </button>
             <button class="icon-button" title="发起对话" aria-label="发起对话" @click="openStartChat">
               <SvgIcon name="chatbubbles" :size="20" />
             </button>
@@ -1588,6 +1642,9 @@ onUnmounted(() => {
               <SvgIcon name="plus" :size="20" />
             </button>
           </div>
+        </div>
+        <div v-if="groupAutoRefreshError || groupAutoRefresh?.error" class="list-error" role="alert">
+          {{ groupAutoRefreshError || groupAutoRefresh?.error }}
         </div>
         <nav class="chat-type-tabs" aria-label="会话类型">
           <button
