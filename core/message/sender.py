@@ -2,7 +2,6 @@
 """消息发送器 — 回复、主动推送、交互、撤回"""
 
 import asyncio
-import hashlib
 import json
 import os
 import re
@@ -603,7 +602,7 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
             # 异步回调可能已退出；用摘要与原回复或其他撤回失败关联。
             details = {
                 'handler': getattr(event, '_reply_plugin_name', '') or '未知',
-                'message_id_sha256_12': hashlib.sha256(str(mid).encode('utf-8', 'surrogatepass')).hexdigest()[:12],
+                'message_id': str(mid),
             }
             if isinstance(error, dict):
                 for key in ('code', 'err_code'):
