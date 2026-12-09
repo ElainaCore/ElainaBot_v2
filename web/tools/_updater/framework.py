@@ -39,6 +39,7 @@ from web.tools._zipsafe import remove_path, safe_extractall
 
 _SHA_RE = re.compile(r'[0-9a-f]{8,40}', re.IGNORECASE)
 _SQLITE_EXTENSIONS = ('.db', '.db3', '.s3db', '.sl3', '.sqlite', '.sqlite3')
+_BACKUP_RETENTION_COUNT = 3
 _UPDATE_SLOT = threading.Lock()
 UPDATE_BUSY = '已有框架更新正在进行'
 
@@ -363,6 +364,28 @@ class FrameworkUpdater:
     # ==================== 备份 ====================
 
     @staticmethod
+    def _prune_old_backups(backup_dir):
+        backups = []
+        try:
+            for path in backup_dir.glob('backup_*.zip'):
+                try:
+                    if path.is_file():
+                        backups.append((path.stat().st_mtime_ns, path.name, path))
+                except OSError as error:
+                    log.warning(f'读取框架备份时间失败 {path}: {error}')
+        except OSError as error:
+            log.warning(f'读取框架备份目录失败 {backup_dir}: {error}')
+            return
+
+        backups.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        for _, _, path in backups[_BACKUP_RETENTION_COUNT:]:
+            try:
+                path.unlink()
+                log.info(f'已清理超出保留数量的框架备份: {path.name}')
+            except OSError as error:
+                log.warning(f'清理旧框架备份失败 {path}: {error}')
+
+    @staticmethod
     def _has_sqlite_header(path):
         if path.stat().st_size == 0:
             return False
@@ -464,6 +487,7 @@ class FrameworkUpdater:
                         else:
                             zf.write(path, arcname)
                 os.replace(temp_archive, backup_file)
+            self._prune_old_backups(backup_dir)
             return str(backup_file)
         except Exception as e:
             log.error(f'备份失败: {e}')
