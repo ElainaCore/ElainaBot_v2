@@ -120,7 +120,7 @@ async def _read_upload(request, cleanup):
             raise ValueError('仅支持上传 CSV 文件')
         if len(uploads) >= _MAX_FILE_COUNT:
             raise ValueError(f'一次最多可上传 {_MAX_FILE_COUNT} 个 CSV 文件')
-        upload = cleanup.enter_context(tempfile.TemporaryFile(mode='w+b'))
+        upload = cleanup.enter_context(_temporary_upload())
         while chunk := await field.read_chunk(_CHUNK_SIZE):
             size += len(chunk)
             if size > _MAX_UPLOAD:
@@ -129,6 +129,12 @@ async def _read_upload(request, cleanup):
         upload.seek(0)
         uploads.append((filename, upload))
     return params, uploads
+
+
+@contextmanager
+def _temporary_upload():
+    with tempfile.TemporaryFile(mode='w+b') as upload:
+        yield upload
 
 
 async def handle_import_csv(request: web.Request):
