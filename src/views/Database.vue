@@ -10,6 +10,7 @@ const msg = useMessage()
 const dialog = useDialog()
 const app = useAppStore()
 const PAGE = 50
+const FILE_SIZE_UNITS = ['B', 'KB', 'MB', 'GB', 'TB']
 const loading = ref(false)
 const querying = ref(false)
 const databases = ref([])
@@ -80,6 +81,19 @@ const cellPreview = (text) => {
   return normalized.length > 160 ? `${normalized.slice(0, 160)}...` : normalized
 }
 
+function formatFileSize(bytes) {
+  let value = Number(bytes)
+  if (!Number.isFinite(value) || value < 0) value = 0
+
+  let unitIndex = 0
+  while (value >= 1024 && unitIndex < FILE_SIZE_UNITS.length - 1) {
+    value /= 1024
+    unitIndex += 1
+  }
+
+  return `${Number(value.toFixed(2))} ${FILE_SIZE_UNITS[unitIndex]}`
+}
+
 function recomputeHeight() {
   const left = leftColRef.value
   const wrap = tableWrapRef.value
@@ -97,10 +111,9 @@ const treeData = computed(() => {
     const k = db.appid
     if (!map[k]) map[k] = { label: db.bot_name, appid: db.appid, children: [] }
     const name = db.date ? `${db.date}/${db.name}` : db.name
-    const size = (db.size / 1024).toFixed(1)
     const suffix = db.mounted
       ? () => h(NButton, { size: 'tiny', quaternary: true, type: 'error', onClick: e => { e.stopPropagation(); unmountDb(db.path) } }, { default: () => '卸载' })
-      : () => h('span', { class: 'db-tree-size' }, `${size} KB`)
+      : () => h('span', { class: 'db-tree-size' }, formatFileSize(db.size))
     map[k].children.push({ key: db.path, label: name, suffix })
   }
   const result = []
@@ -560,7 +573,7 @@ watch([rows, tables, () => tableInfo.value, () => total.value], () => nextTick(r
             @click="item.type === 'dir' && enterDir(item.name)">
             <span class="truncate">{{ item.type === 'dir' ? '📁' : '🗄️' }} {{ item.name }}</span>
             <div v-if="item.type === 'db'" class="flex items-center gap-2">
-              <n-tag size="tiny" round :bordered="false">{{ (item.size / 1024).toFixed(1) }}KB</n-tag>
+              <n-tag size="tiny" round :bordered="false">{{ formatFileSize(item.size) }}</n-tag>
               <n-button size="tiny" type="primary" secondary :loading="mounting" @click.stop="mountDb(item.path)">挂载</n-button>
             </div>
           </div>
@@ -667,6 +680,11 @@ watch([rows, tables, () => tableInfo.value, () => total.value], () => nextTick(r
 .db-sidebar-list {
   max-height: min(38vh, 360px);
   overflow: auto;
+}
+:deep(.db-sidebar-list .n-tree-node-switcher--hide) {
+  width: 0 !important;
+  min-width: 0 !important;
+  overflow: hidden;
 }
 :deep(.db-tree-size) {
   color: var(--text3);
