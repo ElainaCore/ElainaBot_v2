@@ -272,7 +272,7 @@ def _check_specs(specs, constraints=(), *, older=None):
         if not (req.extras or constraints) or str(req) in seen:
             return True
         seen.add(str(req))
-        for dep in dist.requires or ():
+        for dep in getattr(dist, 'requires', None) or ():
             child = Requirement(dep)
             if child.marker and not any(child.marker.evaluate({'extra': extra}) for extra in ('', *req.extras)):
                 continue
