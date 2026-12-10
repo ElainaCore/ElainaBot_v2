@@ -22,6 +22,7 @@ export default defineConfig({
         assetFileNames: 'assets/[name].[ext]',
         manualChunks(id) {
           if (!id.includes('node_modules')) return
+          if (id.includes('/@mathjax/') || id.includes('/mhchemparser/')) return
           if (id.includes('naive-ui')) return 'naive-ui'
           if (id.includes('chart.js') || id.includes('vue-chartjs') || id.includes('chartjs-plugin')) return 'charts'
           if (id.includes('js-yaml')) return 'js-yaml'

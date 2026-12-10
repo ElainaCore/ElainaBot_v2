@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onUnmounted } from 'vue'
+import { computed, onUnmounted, ref, watchEffect } from 'vue'
 import { renderMessageMarkdown, safeResourceUrl } from '../../utils/messageMarkdown'
 import { copyText } from '../../utils/clipboard'
 
@@ -9,7 +9,23 @@ const props = defineProps({
 })
 const emit = defineEmits(['preview-image', 'media-load'])
 const html = computed(() => renderMessageMarkdown(props.content, props.mentions))
+const contentRoot = ref(null)
 const timers = new Set()
+
+watchEffect((onCleanup) => {
+  if (!html.value.includes(' data-message-latex=')) return
+  const formulas = contentRoot.value?.querySelectorAll('[data-message-latex]')
+  if (!formulas?.length) return
+  let active = true
+  onCleanup(() => { active = false })
+  import('../../utils/messageLatex').then(({ typesetMessageLatex }) => {
+    if (!active) return
+    typesetMessageLatex(formulas)
+    emit('media-load')
+  }).catch(() => {
+    // Leave the original LaTeX visible if the renderer could not be loaded.
+  })
+}, { flush: 'post' })
 
 async function onClick(event) {
   const target = event.target instanceof Element ? event.target : null
@@ -32,6 +48,10 @@ async function onClick(event) {
     image.src = url
     image.alt = placeholder.dataset.imageAlt || '消息图片'
     image.className = 'md-image'
+    if (placeholder.dataset.imageWidth) {
+      image.width = Number(placeholder.dataset.imageWidth)
+      image.height = Number(placeholder.dataset.imageHeight)
+    }
     image.referrerPolicy = 'no-referrer'
     image.tabIndex = 0
     image.setAttribute('role', 'button')
@@ -68,6 +88,7 @@ onUnmounted(() => {
 
 <template>
   <div
+    ref="contentRoot"
     class="message-markdown"
     @click="onClick"
     @keydown="onKeydown"
@@ -308,6 +329,31 @@ onUnmounted(() => {
 }
 .message-markdown :deep(.md-image:only-child) {
   margin: 0;
+}
+.message-markdown :deep(.md-image[width][height]) {
+  max-width: min(100%, 400px);
+  max-height: min(55vh, 360px);
+}
+.message-markdown :deep(.md-latex-rendered) {
+  display: inline-block;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  vertical-align: middle;
+}
+.message-markdown :deep(.md-latex-rendered svg) {
+  overflow: visible;
+}
+.message-markdown :deep(.md-latex-display) {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  margin: 0.6em 0;
+  text-align: center;
+  white-space: pre;
+}
+.message-markdown :deep(.md-latex-error) {
+  white-space: pre-wrap;
 }
 .message-markdown :deep(.md-image-placeholder) {
   display: inline-flex;

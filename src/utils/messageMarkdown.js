@@ -1,5 +1,6 @@
 import { Marked } from 'marked'
 import DOMPurify from 'dompurify'
+import { latexExtensions } from './messageMathSyntax'
 
 const STORAGE_DOMAINS = ['myqcloud.com', 'aliyuncs.com']
 const QQ_IMAGE_DOMAINS = ['multimedia.nt.qq.com.cn', 'qqbot.ugcimg.cn', 'gchat.qpic.cn']
@@ -32,15 +33,32 @@ export function isDeferredImage(value) {
 function renderImage(href, alt = '', title = '') {
   const url = safeResourceUrl(href)
   if (!url) return escapeHtml(alt || '[图片]')
-  const size = alt.match(/#(\d+)px\s+#(\d+)px/)
+  const size = alt.match(/#([1-9]\d{0,5})px\s+#([1-9]\d{0,5})px/)
   const label = alt.replace(/#\d+px/g, '').trim() || '消息图片'
+  const scale = size ? Math.min(1, 1200 / Math.max(Number(size[1]), Number(size[2]))) : 1
+  const width = size ? Math.max(1, Math.round(Number(size[1]) * scale)) : 0
+  const height = size ? Math.max(1, Math.round(Number(size[2]) * scale)) : 0
   if (isDeferredImage(url)) {
-    return `<button type="button" class="md-image-placeholder" data-image-src="${escapeHtml(url)}" data-image-alt="${escapeHtml(label)}"><span class="md-image-symbol" aria-hidden="true">▧</span><span>点击加载图片<small>外部存储 · 按需加载</small></span></button>`
+    const dimensions = size ? ` data-image-width="${width}" data-image-height="${height}"` : ''
+    return `<button type="button" class="md-image-placeholder" data-image-src="${escapeHtml(url)}" data-image-alt="${escapeHtml(label)}"${dimensions}><span class="md-image-symbol" aria-hidden="true">▧</span><span>点击加载图片<small>外部存储 · 按需加载</small></span></button>`
   }
-  const dimensions = size
-    ? ` width="${Math.max(1, Math.min(1200, +size[1]))}" height="${Math.max(1, Math.min(1200, +size[2]))}"`
-    : ''
+  const dimensions = size ? ` width="${width}" height="${height}"` : ''
   return `<img class="md-image" src="${escapeHtml(url)}" alt="${escapeHtml(label)}"${title ? ` title="${escapeHtml(title)}"` : ''}${dimensions} loading="lazy" decoding="async" referrerpolicy="no-referrer" tabindex="0" role="button" aria-label="预览图片：${escapeHtml(label)}">`
+}
+
+const qqEscapedLayout = {
+  name: 'qqEscapedLayout',
+  level: 'block',
+  start: (source) => /(?:^|\n)(?=!\[[^\]\n]*\]\\\(|\\(?:#{1,6} |---))/.exec(source)?.index,
+  tokenizer(source) {
+    const image = /^!\[([^\]\n]*#\d+px[ \t]+#\d+px[^\]\n]*)\]\\\((https?\\?:\/\/[^\s<>\\]+)\\\)\\?[ \t]*(?:\n|$)/.exec(source)
+    if (image) return { type: 'qqEscapedLayout', raw: image[0], alt: image[1], href: image[2].replace('\\:', ':') }
+    const heading = /^\\(#{1,6})[ \t]+((?:\$|\\\()[^\n]*?)\\[ \t]*(?:\n|$)/.exec(source)
+    if (heading) return { type: 'heading', raw: heading[0], depth: heading[1].length, tokens: this.lexer.inlineTokens(heading[2]) }
+    const rule = /^\\---\\[ \t]*(?:\n|$)/.exec(source)
+    if (rule) return { type: 'hr', raw: rule[0] }
+  },
+  renderer: (token) => `<p>${renderImage(token.href, token.alt)}</p>`
 }
 
 const markdown = new Marked({
@@ -74,6 +92,8 @@ const markdown = new Marked({
     }
   },
   extensions: [
+    qqEscapedLayout,
+    ...latexExtensions(escapeHtml),
     {
       name: 'qqMention',
       level: 'inline',
