@@ -8,10 +8,11 @@ from datetime import datetime, timedelta
 from itertools import groupby
 from queue import Full
 
+from core.base.cache import ExpiringCache
 from core.base.logger import SERVICE, get_logger, now_str, on_error
 from core.base.metrics import counter
 from core.base.tasks import spawn
-from core.storage._base import _BaseLogService, _BatchQueue
+from core.storage._base import _DATE_DIR_RE, _BaseLogService, _BatchQueue
 from core.storage._schema import (
     _QUEUE_MAXSIZE,
     ALL_TYPES,
@@ -27,6 +28,23 @@ from core.storage.wakeup import WakeupMixin
 
 log = get_logger(SERVICE, '日志')
 _DATA_BATCH_SIZE = 1000  # 后台事务分批提交，让插件确认写入有机会穿插执行。
+_C2C_OPENID_QUERY = 'SELECT user_openid FROM c2c_openids WHERE union_openid=?'
+_C2C_OPENID_LOG_QUERY = """
+    WITH received AS (
+        SELECT id, CASE WHEN json_valid(raw_message) THEN raw_message END AS raw
+        FROM log
+        WHERE user_id=? AND group_id IN ('', 'c2c') AND direction='receive' AND raw_message<>''
+    )
+    SELECT openid FROM (
+        SELECT id, COALESCE(NULLIF(json_extract(raw, '$.d.author.user_openid'), ''),
+                            json_extract(raw, '$.d.author.id')) AS openid
+        FROM received
+        WHERE json_extract(raw, '$.t')='C2C_MESSAGE_CREATE'
+          AND json_extract(raw, '$.d.author.union_openid')=?
+    )
+    WHERE typeof(openid)='text' AND openid NOT IN ('', ?)
+    ORDER BY id DESC LIMIT 1
+"""
 
 
 class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
@@ -58,6 +76,7 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
         self._data_pending = []
         self._message_stats_loop = None
         self._message_stats_jobs = {}
+        self._c2c_openids = ExpiringCache(4096)
 
     async def start(self):
         """启动日志服务"""
@@ -282,6 +301,49 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
 
     async def friend_row_delete(self, user_id):
         await self.db_execute('DELETE FROM members WHERE user_id=?', (user_id,))
+
+    async def remember_c2c_openid(self, union_openid, user_openid):
+        """保存当前机器人的单聊地址，独立于原始消息日志的保留设置。"""
+        if self._c2c_openids.get(union_openid) == user_openid:
+            return
+        await self.db_execute(
+            'INSERT INTO c2c_openids (union_openid, user_openid) VALUES (?, ?) '
+            'ON CONFLICT(union_openid) DO UPDATE SET user_openid=excluded.user_openid '
+            'WHERE user_openid<>excluded.user_openid',
+            (union_openid, user_openid),
+        )
+        self._c2c_openids.put(union_openid, user_openid, 3600)
+
+    async def resolve_c2c_openid(self, user_id):
+        """解析已知的 Union ID，其他 ID 按原样发送。"""
+        cached = self._c2c_openids.get(user_id)
+        if cached is not None:
+            return cached or user_id
+        openid = await self.db_fetch_value(_C2C_OPENID_QUERY, (user_id,))
+        if not openid:
+            logged_openid = await self._run_io(self._find_logged_c2c_openid, user_id)
+            if logged_openid:
+                # 收到新消息时可能已写入更新的映射，历史记录只用于补空。
+                await self.db_execute(
+                    'INSERT OR IGNORE INTO c2c_openids (union_openid, user_openid) VALUES (?, ?)',
+                    (user_id, logged_openid),
+                )
+                openid = await self.db_fetch_value(_C2C_OPENID_QUERY, (user_id,))
+        openid = self._c2c_openids.get(user_id) or openid or ''
+        self._c2c_openids.put(user_id, openid, 3600 if openid else 30)
+        return openid or user_id
+
+    def _find_logged_c2c_openid(self, union_openid):
+        try:
+            days = sorted(os.listdir(self._base_dir), reverse=True)
+        except FileNotFoundError:
+            return None
+        for day in days:
+            if _DATE_DIR_RE.fullmatch(day):
+                rows = self.query('message', _C2C_OPENID_LOG_QUERY, (union_openid,) * 3, date=day)
+                if rows:
+                    return rows[0]['openid']
+        return None
 
     async def read_track_overflow(self, *, count=False):
         """使用已初始化的连接，区分无待办数据与读盘失败。"""

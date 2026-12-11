@@ -208,6 +208,10 @@ _SCHEMAS = {
         CREATE TABLE IF NOT EXISTS members (
             user_id TEXT PRIMARY KEY
         );
+        CREATE TABLE IF NOT EXISTS c2c_openids (
+            union_openid TEXT PRIMARY KEY,
+            user_openid TEXT NOT NULL
+        ) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS track_overflow (
             uid TEXT NOT NULL, gid TEXT NOT NULL, username TEXT NOT NULL DEFAULT '',
             role TEXT NOT NULL DEFAULT '', is_bot INTEGER NOT NULL DEFAULT 0,

@@ -432,6 +432,16 @@ class EventHandlerMixin:
                 else cfg.get_bot_setting(appid, 'identity.use_union_id_for_group', False)
             )
             if need_swap:
+                if (
+                    event.event_type == C2C_MESSAGE_CREATE
+                    and isinstance(event.union_openid, str)
+                    and event.user_openid
+                    and event.user_openid != event.union_openid
+                ):
+                    try:
+                        await bot.log_service.remember_c2c_openid(event.union_openid, event.user_openid)
+                    except Exception as e:
+                        report_error(FRAMEWORK, '记录单聊 OpenID', e, context={'appid': appid})
                 event.user_id, event.union_openid, _ = IdentityHelper.swap_ids(event.raw_user_id, event.union_openid, True)
 
         # 模块可接管或转换事件；返回 None 表示已经处理，不再进入内置分发。
