@@ -76,7 +76,7 @@ function onImageError(event) {
   const image = event.target
   const fallback = document.createElement('span')
   fallback.className = 'md-image-error'
-  fallback.textContent = `图片加载失败 · ${image.alt || '消息图片'}`
+  fallback.textContent = '[图片]加载失败，已过期'
   image.replaceWith(fallback)
   emit('media-load')
 }
