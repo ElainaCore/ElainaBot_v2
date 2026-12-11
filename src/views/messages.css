@@ -1831,6 +1831,12 @@
   color: var(--text2);
   font-size: 12px;
 }
+.group-refresh-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
 .mute-member {
   display: flex;
   align-items: center;

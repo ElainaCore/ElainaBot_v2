@@ -115,7 +115,9 @@ const refreshingPage = ref(false)
 const groupAutoRefresh = ref(null)
 const groupAutoRefreshBusy = ref(false)
 const groupAutoRefreshError = ref('')
+const groupAutoRefreshDialog = ref(false)
 let groupAutoRefreshPoll = null
+let groupAutoRefreshRequest = 0
 const groupRefreshError = ref('')
 const historyLoading = ref(false)
 const historyError = ref('')
@@ -1097,6 +1099,11 @@ function onMediaLoad() {
   if (stickToBottom.value && !loadingOlder.value) nextTick(scrollBottom)
 }
 
+function onVideoError(message) {
+  message._media.failed = true
+  onMediaLoad()
+}
+
 async function refreshMsgId() {
   if (!current.value) return
   const selection = _selectId
@@ -1208,36 +1215,68 @@ const groupAutoRefreshLabel = computed(() => {
   const state = groupAutoRefresh.value
   const rate = `每分钟最多 ${state?.groups_per_minute ?? 20} 个群`
   if (!state?.enabled) return `更新全部群信息 · ${rate}`
+  if (state.resume_pending) return '更新全部群信息 · 等待自动续跑'
   if (state.running) return `更新全部群信息（${state.completed}/${state.total}）· ${rate}`
   const hours = state.interval_seconds / 3600
   const failed = state.failed ? ` · 上轮有 ${state.failed} 个群更新失败` : ''
-  return `自动更新已启用 · ${rate} · 每轮完成 ${hours} 小时后再次更新${failed} · 点击关闭`
+  return `自动更新已启用 · ${rate} · 每轮完成 ${hours} 小时后再次更新${failed}`
 })
+
+const groupAutoRefreshUrl = '/api/message/group-info/auto-refresh'
+
+function applyGroupAutoRefreshState(state) {
+  const previous = groupAutoRefresh.value
+  groupAutoRefresh.value = state
+  if (previous && state.last_completed && state.last_completed !== previous.last_completed) {
+    for (const key of Object.keys(_rolesCache)) delete _rolesCache[key]
+    fetchChats()
+  }
+}
 
 async function loadGroupAutoRefresh() {
   if (_unmounted || groupAutoRefreshBusy.value) return
+  const request = ++groupAutoRefreshRequest
   try {
-    const state = responsePayload(await axios.get('/api/message/group-info/auto-refresh'))
-    if (_unmounted || groupAutoRefreshBusy.value) return
-    const previous = groupAutoRefresh.value
-    groupAutoRefresh.value = state
-    if (previous && state.last_completed && state.last_completed !== previous.last_completed) {
-      for (const key of Object.keys(_rolesCache)) delete _rolesCache[key]
-      fetchChats()
-    }
+    const state = responsePayload(await axios.get(groupAutoRefreshUrl))
+    if (!_unmounted && request === groupAutoRefreshRequest) applyGroupAutoRefreshState(state)
   } catch {
     // 按钮仍可重试，状态查询失败不打断会话浏览。
   }
 }
 
-async function toggleGroupAutoRefresh() {
+async function openGroupAutoRefresh() {
   if (groupAutoRefreshBusy.value) return
   groupAutoRefreshBusy.value = true
   groupAutoRefreshError.value = ''
+  groupAutoRefreshRequest++
   try {
-    groupAutoRefresh.value = responsePayload(await axios.post('/api/message/group-info/auto-refresh', {
-      enabled: !groupAutoRefresh.value?.enabled,
-    }))
+    const state = responsePayload(await axios.get(groupAutoRefreshUrl))
+    if (_unmounted) return
+    applyGroupAutoRefreshState(state)
+    if (state.has_history || state.enabled) {
+      groupAutoRefreshDialog.value = true
+    } else {
+      const started = responsePayload(await axios.post(groupAutoRefreshUrl, { enabled: true }))
+      if (!_unmounted) applyGroupAutoRefreshState(started)
+    }
+  } catch (error) {
+    groupAutoRefreshError.value = error.normalizedMessage || '读取或启动群信息更新失败'
+  } finally {
+    groupAutoRefreshBusy.value = false
+  }
+}
+
+async function updateGroupAutoRefresh(action) {
+  if (groupAutoRefreshBusy.value) return
+  groupAutoRefreshBusy.value = true
+  groupAutoRefreshError.value = ''
+  groupAutoRefreshRequest++
+  try {
+    const body = action === 'stop' ? { enabled: false } : { enabled: true, action }
+    const state = responsePayload(await axios.post(groupAutoRefreshUrl, body))
+    if (_unmounted) return
+    applyGroupAutoRefreshState(state)
+    groupAutoRefreshDialog.value = false
   } catch (error) {
     groupAutoRefreshError.value = error.normalizedMessage || '更新全量群信息失败'
   } finally {
@@ -1631,8 +1670,8 @@ onUnmounted(() => {
           </div>
           <div class="list-heading-actions">
             <button type="button" class="icon-button" :class="{ selected: groupAutoRefresh?.enabled }"
-              :title="groupAutoRefreshLabel" aria-label="更新全部群信息" :aria-pressed="!!groupAutoRefresh?.enabled"
-              :disabled="groupAutoRefreshBusy" @click="toggleGroupAutoRefresh">
+              :title="groupAutoRefreshLabel" aria-label="更新全部群信息" aria-haspopup="dialog"
+              :disabled="groupAutoRefreshBusy" @click="openGroupAutoRefresh">
               <SvgIcon name="refresh" :size="19" :class="{ spinning: groupAutoRefresh?.running }" />
             </button>
             <button class="icon-button" title="发起对话" aria-label="发起对话" @click="openStartChat">
@@ -2072,6 +2111,9 @@ onUnmounted(() => {
                                   preload="none"
                                   class="message-audio"
                                 />
+                                <span v-else-if="message._media.type === '视频' && message._media.failed">
+                                  [视频]加载失败，已过期
+                                </span>
                                 <video
                                   v-else-if="message._media.type === '视频'"
                                   :src="message._media.src"
@@ -2079,6 +2121,7 @@ onUnmounted(() => {
                                   preload="none"
                                   class="message-video"
                                   @loadedmetadata="onMediaLoad"
+                                  @error="onVideoError(message)"
                                 />
                                 <a
                                   v-else
@@ -2655,6 +2698,36 @@ onUnmounted(() => {
         <span>点击空白处或按 Esc 关闭</span>
       </div>
     </Teleport>
+
+    <n-modal
+      v-model:show="groupAutoRefreshDialog"
+      preset="dialog"
+      title="更新全部群信息"
+      aria-label="更新全部群信息"
+      :mask-closable="!groupAutoRefreshBusy"
+      :close-on-esc="!groupAutoRefreshBusy"
+      :closable="!groupAutoRefreshBusy"
+      style="width: min(440px, calc(100vw - 32px))"
+    >
+      <div class="remark-form">
+        <p v-if="groupAutoRefresh?.has_history">
+          已更新 {{ groupAutoRefresh.updated }} / {{ groupAutoRefresh.total }} 个群。
+          <span v-if="groupAutoRefresh.failed">失败 {{ groupAutoRefresh.failed }} 个。</span>
+        </p>
+        <p v-if="groupAutoRefresh?.resume_pending" role="status">框架重启后正在等待自动继续。</p>
+        <p>继续会跳过已更新的群，重新开始会从头更新所有群。</p>
+        <p v-if="groupAutoRefreshError" class="remark-error" role="alert">{{ groupAutoRefreshError }}</p>
+      </div>
+      <template #action>
+        <div class="group-refresh-actions">
+          <n-button v-if="groupAutoRefresh?.enabled" :disabled="groupAutoRefreshBusy"
+            @click="updateGroupAutoRefresh('stop')">关闭自动更新</n-button>
+          <n-button :disabled="groupAutoRefreshBusy" @click="updateGroupAutoRefresh('restart')">重新开始</n-button>
+          <n-button type="primary" :disabled="groupAutoRefreshBusy"
+            @click="updateGroupAutoRefresh('resume')">继续更新</n-button>
+        </div>
+      </template>
+    </n-modal>
 
     <n-modal
       v-model:show="remarkModalVisible"
