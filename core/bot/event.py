@@ -706,7 +706,7 @@ class EventHandlerMixin:
     async def _handle_friend_del(self, bot, event):
         uid = event.user_id or ''
         if uid:
-            await bot.log_service.db_execute('DELETE FROM members WHERE user_id=?', (uid,))
+            await bot.log_service.friend_row_delete(uid)
         self._log_lifecycle(bot, 'friend_del', {'user_id': uid}, raw_event=event.raw)
 
     async def _handle_group_msg_reject(self, bot, event):

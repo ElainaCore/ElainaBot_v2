@@ -5,7 +5,7 @@ import asyncio
 import json
 import os
 import re
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 from weakref import WeakValueDictionary
 
 from core.base.cache import ExpiringCache
@@ -20,6 +20,7 @@ from core.message._http import (
     MSG_TYPE_MEDIA,
     MSG_TYPE_TEXT,
     _HttpMixin,
+    _is_no_friend,
     _is_violation,
     _msg_seq,
     log,
@@ -44,6 +45,7 @@ from core.storage.members import merge_member_page_rows
 _ESCAPE_MAP = {'n': '\n', 't': '\t', 'r': '\r', '\\': '\\', '0': '\0', 'a': '\a', 'b': '\b', 'f': '\f', 'v': '\v'}
 _STREAM_CONTENT_TYPES = frozenset({'text', 'markdown'})
 _STREAM_INPUT_MODES = frozenset({'append', 'replace'})
+_PRIVATE_MESSAGE_ENDPOINT = re.compile(r'/v2/users/([^/?#]+)/(?:messages|stream_messages|rewarded-ad-messages)(?:\?[^#]*)?')
 _PANEL_SCOPES = frozenset({'c2c', 'group', 'channel', 'dm'})
 _PANEL_TARGET_TYPES = frozenset({'all', 'specific'})
 
@@ -135,6 +137,17 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
             self._bot_qq = bot_qq
         if media_dir:
             self._media_dir = media_dir
+
+    async def _request(self, method, endpoint, **kwargs):
+        ok, data = await super()._request(method, endpoint, **kwargs)
+        if not ok and method == 'POST' and self._log_service is not None and _is_no_friend(data):
+            target = _PRIVATE_MESSAGE_ENDPOINT.fullmatch(str(endpoint))
+            if target:
+                try:
+                    await self._log_service.friend_row_delete(unquote(target[1]))
+                except Exception:
+                    log.exception(f'[{self._appid}] 清理失效好友记录失败')
+        return ok, data
 
     # ==================== 回复 ====================
 

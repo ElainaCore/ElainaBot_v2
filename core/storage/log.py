@@ -280,6 +280,9 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
         """执行写操作, 返回 lastrowid"""
         return await self._run_write(self._resolve_db_path('data'), self._db_execute_sync, sql, params)
 
+    async def friend_row_delete(self, user_id):
+        await self.db_execute('DELETE FROM members WHERE user_id=?', (user_id,))
+
     async def read_track_overflow(self, *, count=False):
         """使用已初始化的连接，区分无待办数据与读盘失败。"""
         path = self._resolve_db_path('data')

@@ -51,6 +51,10 @@ def _is_rate_limited(data):
     )
 
 
+def _is_no_friend(data):
+    return isinstance(data, dict) and any(str(data.get(key, '')) == '40054004' for key in ('code', 'err_code'))
+
+
 def _is_violation(data):
     """判断是否消息内容违规被拦截"""
     return isinstance(data, dict) and data.get('err_code') == _VIOLATION_CODE

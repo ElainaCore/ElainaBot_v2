@@ -6,7 +6,7 @@ import json
 
 from core.base.config import cfg
 from core.base.logger import FRAMEWORK, report_error_raw
-from core.message._http import _IGNORE_ERROR_CODES, MSG_TYPE_MEDIA, _is_rate_limited, _is_violation
+from core.message._http import _IGNORE_ERROR_CODES, MSG_TYPE_MEDIA, _is_no_friend, _is_rate_limited, _is_violation
 from core.message.response import extract_message_id, extract_reference_id
 from core.message.template import tpl
 from core.module.hook import get_hook_manager as _get_hooks
@@ -201,6 +201,8 @@ class _SenderLogMixin:
                     return True  # 插件已处理且补救成功, 不发模板
             if _is_rate_limited(data):
                 return False  # 限频错误不回发报错模板 (再发模板只会加剧限频)
+            if _is_no_friend(data):
+                return False  # 失效好友无法接收报错模板
             if str(code) == '-1':
                 return False  # 网络异常已在请求层自动重试, 不再回发报错模板
             if not cfg.get_bot_setting(self._appid, 'message.send_error_response', True):
