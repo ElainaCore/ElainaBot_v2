@@ -10,6 +10,7 @@ from pathlib import Path
 from urllib.parse import parse_qs
 
 import web.tools._message.shared as shared
+from core.message.parsers.base import MessageUtils
 
 _COLS = 'id,timestamp,message_id,reference_id,user_id,group_id,content,raw_message,plugin_name,direction'
 
@@ -43,6 +44,19 @@ def _decode(value, scope):
         raise ValueError('无效的历史消息游标') from exc
 
 
+def _restore_video_content(row):
+    raw = row.get('raw_message')
+    if row.get('direction') != 'receive' or row.get('content') or not raw or not raw.lstrip().startswith('{'):
+        return
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        return
+    data = payload.get('d', payload)
+    if isinstance(data, dict):
+        row['content'] = MessageUtils.video_attachment_label(data.get('attachments')) or row['content']
+
+
 def _read(inst, kind, day, sql, params, *, include_raw=True):
     path = Path(inst.log_service._resolve_db_path(kind, day))
     if not path.is_file():
@@ -53,6 +67,7 @@ def _read(inst, kind, day, sql, params, *, include_raw=True):
         rows = []
         for entry in conn.execute(sql, params):
             row = dict(entry)
+            _restore_video_content(row)
             if not include_raw:
                 raw = row.pop('raw_message', '')
                 row['recalled'] = raw == '[recalled]'

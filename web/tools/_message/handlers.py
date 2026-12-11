@@ -688,19 +688,22 @@ async def handle_group_info_auto_refresh_status(request: web.Request):
 
 
 async def handle_group_info_auto_refresh(request: web.Request):
-    """启动或停止全量群资料更新，并立即开始一次所需的刷新。"""
+    """继续或重开一轮全量群资料更新，或关闭自动更新。"""
     body = await json_body(request)
     if body is None or not isinstance(body.get('enabled'), bool):
         return error('enabled 必须是布尔值')
+    action = body.get('action')
+    if action is not None and (not body['enabled'] or action not in ('resume', 'restart')):
+        return error('开启自动更新时，action 必须是 resume 或 restart')
     app = _shared._bot_manager
     service = getattr(app, '_group_info_refresh', None)
     if not service:
         return error('群资料更新服务尚未启动', status=503)
     try:
-        state = await service.set_enabled(body['enabled'])
+        state = await service.set_enabled(body['enabled'], action)
     except OSError as exc:
-        log.warning('保存群资料定时更新设置失败: %s', exc)
-        return error('保存自动更新设置失败', status=500)
+        log.warning('保存群资料更新设置或进度失败: %s', exc)
+        return error('保存群资料更新进度失败', status=500)
     return ok(state)
 
 

@@ -352,8 +352,11 @@ class EventHandlerMixin:
 
     def _message_content(self, event):
         content = MessageUtils.sanitize_content(event.raw_content, keep_at=True) or event.content or ''
-        if event.image_url and f'<{event.image_url}>' not in content:
-            return f'{content}<{event.image_url}>' if content else f'<{event.image_url}>'
+        if event.image_url:
+            image = f'<{event.image_url}>'
+            return content if image in content else f'{content}{image}'
+        if video := MessageUtils.video_attachment_label(event.attachments):
+            return f'{content}\n\n{video}' if content else video
         return content
 
     def _message_log_data(self, event, content):

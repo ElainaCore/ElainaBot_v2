@@ -40,6 +40,21 @@ class MessageUtils:
         return None
 
     @staticmethod
+    def video_attachment_label(attachments):
+        """取第一个可用的视频 URL，转为面板识别的媒体标记。"""
+        if not isinstance(attachments, list):
+            return ''
+        for att in attachments:
+            if not isinstance(att, dict) or not str(att.get('content_type') or '').lower().startswith('video/'):
+                continue
+            url = att.get('url')
+            if isinstance(url, str):
+                url = html.unescape(url).strip()
+                if url.startswith(('http://', 'https://')) and not any(char.isspace() for char in url):
+                    return f'[视频]{url}'
+        return ''
+
+    @staticmethod
     def extract_msg_idx(scene):
         """从 message_scene.ext 中提取可用于 message_reference 的 REFIDX"""
         if not isinstance(scene, dict):
