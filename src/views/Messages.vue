@@ -11,6 +11,7 @@ import { createMessageBuffer, useTimelineWindow } from '../utils/messageTimeline
 import SvgIcon from '../components/SvgIcon.vue'
 import MessageAvatar from '../components/messages/MessageAvatar.vue'
 import MessageContent from '../components/messages/MessageContent.vue'
+import MessageVideo from '../components/messages/MessageVideo.vue'
 import GroupStatus from '../components/messages/GroupStatus.vue'
 
 const app = useAppStore()
@@ -2114,13 +2115,10 @@ onUnmounted(() => {
                                 <span v-else-if="message._media.type === '视频' && message._media.failed">
                                   [视频]加载失败，已过期
                                 </span>
-                                <video
+                                <MessageVideo
                                   v-else-if="message._media.type === '视频'"
                                   :src="message._media.src"
-                                  controls
-                                  preload="none"
-                                  class="message-video"
-                                  @loadedmetadata="onMediaLoad"
+                                  @media-load="onMediaLoad"
                                   @error="onVideoError(message)"
                                 />
                                 <a

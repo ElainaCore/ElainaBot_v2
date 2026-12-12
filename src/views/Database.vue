@@ -308,22 +308,35 @@ async function openImport() {
   importAppid.value = preferredBot?.appid || (app.bots.length === 1 ? app.bots[0].appid : '')
 }
 
+function selectImportFiles(event) {
+  const input = event.target
+  const files = Array.from(input.files)
+  importError.value = ''
+  if (files.some(file => !/\.(csv|zip)$/i.test(file.name))) {
+    importFiles.value = []
+    input.value = ''
+    importError.value = '请选择扩展名为 .csv 或 .zip 的文件。'
+    return
+  }
+  importFiles.value = files
+}
+
 function requestImport() {
   if (!importAppid.value || !importFiles.value.length || importing.value) return
   if (!importOverwrite.value) {
-    uploadCsv()
+    uploadImportFiles()
     return
   }
   dialog.warning({
     title: '确认覆盖导入',
-    content: '上传的每类数据都会覆盖该类列表，移除这次 CSV 中缺少的记录。请确认已选齐对应的所有分卷。',
+    content: '覆盖后会删除该类列表中未出现在本次导入文件里的记录。请确认已选齐对应的所有分卷。',
     positiveText: '覆盖导入',
     negativeText: '返回',
-    onPositiveClick: uploadCsv,
+    onPositiveClick: uploadImportFiles,
   })
 }
 
-async function uploadCsv() {
+async function uploadImportFiles() {
   if (importing.value) return
   const appid = importAppid.value
   if (!appid) return
@@ -587,7 +600,7 @@ watch([rows, tables, () => tableInfo.value, () => total.value], () => nextTick(r
       <div class="db-import-shell">
         <div class="db-import-guidance" role="note">
           <SvgIcon name="information-circle" :size="20" />
-          <p>请前往 QQ 开放平台「运营数据」，下滑到用户与群数据导出区域，导出 CSV 后上传到这里。系统会根据 CSV 表头自动识别群或好友。</p>
+          <p>在 QQ 开放平台「运营数据」导出用户或群数据后，可直接上传 ZIP，也可以上传 CSV。系统会根据 CSV 表头识别群或好友。</p>
         </div>
         <form class="db-import-form" @submit.prevent="requestImport">
           <label>
@@ -604,12 +617,11 @@ watch([rows, tables, () => tableInfo.value, () => total.value], () => nextTick(r
             <input v-model="importOverwrite" type="checkbox" :disabled="importing" />
             覆盖已有群或好友数据
           </label>
-          <div v-if="importOverwrite" class="db-import-note">保留重合记录，删除目标表中未出现在所选 CSV 里的记录。</div>
+          <div v-if="importOverwrite" class="db-import-note">保留重合记录，删除目标表中未出现在本次导入文件里的记录。</div>
           <label>
-            上传 CSV
-            <input class="db-import-file" type="file" accept=".csv,text/csv" multiple :disabled="importing" required
-              @change="importFiles = Array.from($event.target.files); importError = ''" />
-            <span class="db-import-note">可以同时上传群、好友 CSV 和多个分卷。</span>
+            上传 CSV 或 ZIP
+            <input class="db-import-file" type="file" multiple :disabled="importing" required @change="selectImportFiles" />
+            <span class="db-import-note">可以一次上传群和好友数据，也可以选择多个分卷。</span>
           </label>
           <p v-if="importError" class="db-import-error" role="alert">{{ importError }}</p>
           <div class="db-import-actions">
