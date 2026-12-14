@@ -218,6 +218,4 @@ async def handle_import_csv(request: web.Request):
         except (OSError, sqlite3.Error) as exc:
             log.warning('导入 OpenID 失败: %s', exc)
             return error('无法写入目标数据库，请检查数据库是否可写', status=500)
-    if 'group' in result:
-        message_state._invalidate_full_access_cache()
     return ok(result)

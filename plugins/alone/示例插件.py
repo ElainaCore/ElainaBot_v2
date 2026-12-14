@@ -387,7 +387,7 @@ async def query_group_record(event, match):
 
 
 # ==================== 群管理 ====================
-# 查询接口每分钟最多调用 30 次，修改接口每分钟最多调用 60 次
+# 群基本信息和群公告各限每秒 30 次，机器人群内状态限每分钟 30 次。
 
 
 @handler(r'^刷新群信息$', name='刷新群信息', desc='更新当前群资料', owner_only=True, group_only=True)
@@ -405,6 +405,19 @@ async def refresh_group_info(event, match):
         f'群人数：{info.get("group_member_num", "未获取")}\n'
         f'机器人身份：{state.get("member_role", "未获取")}'
     )
+
+
+@handler(r'^查询群公告$', name='查询群公告', desc='查看当前群最近的公告和入群须知', owner_only=True, group_only=True)
+async def query_group_announces(event, match):
+    page, error = await event.sender.get_group_announces(event.group_id, limit=5, return_error=True)
+    if page is None:
+        return await event.reply(f'查询群公告失败，错误码 {error.get("code") or error.get("err_code") or "未知"}')
+    lines = []
+    for item in page['announces']:
+        label = '入群须知' if item.get('type') == 'instruction' else '置顶公告' if item.get('pinned') else '群公告'
+        text = (item.get('content') or '').strip()
+        lines.append(f'【{label}】{text[:120] or "[图片]"}')
+    await event.reply('\n'.join(lines) or '暂无群公告或入群须知')
 
 
 @handler(r'^拒绝并拉黑\s+(\S+)\s+(\S+)$', name='拒绝并拉黑', desc='拒绝并拉黑申请人', owner_only=True, group_only=True)

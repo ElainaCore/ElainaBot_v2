@@ -10,13 +10,21 @@ from dataclasses import dataclass
 from uuid import uuid4
 
 from core.base.tasks import spawn
-from core.message.event import GROUP_JOIN_REQUEST, GROUP_MSG_RECEIVE, GROUP_MSG_REJECT, GROUP_TYPES, INTERACTION_CREATE, SUBSCRIBE_MESSAGE_STATUS
+from core.message.event import (
+    GROUP_JOIN_REQUEST,
+    GROUP_MSG_RECEIVE,
+    GROUP_MSG_REJECT,
+    GROUP_STATE_TYPES,
+    GROUP_TYPES,
+    INTERACTION_CREATE,
+    SUBSCRIBE_MESSAGE_STATUS,
+)
 from core.module.connection_status import ConnectionContext
 from core.plugin.bot_scope import bot_is_visible, current_allowed_bots, current_plugin_scope, use_plugin_scope
 
 GROUP_LIFECYCLE_API_VERSION = 1
 GROUP_LIFECYCLE_TYPES = frozenset({'GROUP_MEMBER_ADD', 'GROUP_MEMBER_REMOVE', 'GROUP_ADD_ROBOT', 'GROUP_DEL_ROBOT'})
-_GROUP_EVENT_TYPES = GROUP_LIFECYCLE_TYPES | GROUP_TYPES | {GROUP_JOIN_REQUEST, GROUP_MSG_RECEIVE, GROUP_MSG_REJECT}
+_GROUP_EVENT_TYPES = GROUP_LIFECYCLE_TYPES | GROUP_TYPES | GROUP_STATE_TYPES | {GROUP_JOIN_REQUEST, GROUP_MSG_RECEIVE, GROUP_MSG_REJECT}
 
 
 def _native_id(value):

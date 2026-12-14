@@ -16,7 +16,7 @@ from urllib.parse import quote
 from aiohttp import BodyPartReader, web
 
 import web.tools._message.shared as _shared
-from core.storage.group_profile import group_profile_fields
+from core.storage.group_profile import GROUP_RECORD_COLUMNS, group_bot_fields, group_profile_fields
 from web.response import error, json_body, ok
 from web.tools._bots import iter_bots
 from web.tools._message.history import compact_reference, query_page, query_raw, query_reply_id
@@ -35,8 +35,6 @@ from web.tools._message.shared import (
     _batch_get_nicknames,
     _get_bot,
     _get_nickname,
-    _get_proactive_group_ids,
-    _invalidate_full_access_cache,
 )
 
 log = logging.getLogger('ElainaBot.web.message')
@@ -106,6 +104,7 @@ def _enrich_group_chat(chat, remarks, metadata, full_access_ids):
         'group_name': group_name,
         'group_member_num': int(meta.get('group_member_num') or 0),
         **group_profile_fields(meta),
+        **group_bot_fields(meta),
         'in_group': bool(meta.get('in_group', True)),
         'remark': remark,
         'group_qq': _remark_qq(remark_value),
@@ -136,8 +135,7 @@ def _build_chat_page(chat_type, appid_filter, search, page, page_size):
             placeholders = ','.join('?' for _ in ids)
             try:
                 rows = bot.log_service.query_data(
-                    'SELECT group_id,group_name,group_member_num,in_group,is_full_access,allow_proactive_msg,'
-                    f'group_finger_memo,group_class_text,group_tags FROM groups_users WHERE group_id IN ({placeholders})',
+                    f'SELECT {GROUP_RECORD_COLUMNS} FROM groups_users WHERE group_id IN ({placeholders})',
                     tuple(ids),
                 )
             except Exception as exc:
@@ -392,8 +390,10 @@ async def handle_send_message(request: web.Request):
         elif send_mode == 'custom_event_id':
             msg_id = ''
             event_id = custom_id
-        elif send_mode != 'passive' and chat_type == 'group' and chat_id in _get_proactive_group_ids():
-            # 全量群默认只用主动消息, 不需要被动消息 msg_id, 引用走 message_reference
+        elif send_mode != 'passive' and chat_type == 'group' and msg_id and await bot.log_service.db_fetch_value(
+            'SELECT 1 FROM groups_users WHERE group_id=? AND in_group=1 AND is_full_access=1 AND allow_proactive_msg=1', (chat_id,)
+        ):
+            # 按当前机器人和群读取最新开关，避免沿用其他机器人或变更前的授权。
             msg_id = ''
 
         # 根据消息类型发送
@@ -663,7 +663,6 @@ async def handle_refresh_group_info(request: web.Request):
         return web.json_response({'success': False, 'message': str(e)}, status=502)
     group_info = result.get('group_info')
     bot_state = result.get('bot_state')
-    _invalidate_full_access_cache()
     if group_info is None and bot_state is None:
         return web.json_response(
             {
@@ -676,6 +675,30 @@ async def handle_refresh_group_info(request: web.Request):
             status=502,
         )
     return web.json_response({'success': True, 'message': '群信息已更新', 'data': result})
+
+
+async def handle_get_group_announces(request: web.Request):
+    """按需查询群公告，不把公告内容写入本地群资料。"""
+    body = await json_body(request)
+    if not body or not isinstance(body.get('group_id'), str) or not body['group_id'].strip():
+        return error('缺少 group_id')
+    appid = body.get('appid', '')
+    cursor = body.get('cursor', '')
+    if not isinstance(appid, str) or not isinstance(cursor, str):
+        return error('appid 和 cursor 必须为字符串')
+    bot = _get_bot(appid)
+    if not bot:
+        return _bot_unavailable(appid)
+    page, failure = await bot.sender.get_group_announces(
+        body['group_id'].strip(), cursor=cursor, limit=body.get('limit', 10), return_error=True,
+    )
+    if page is None:
+        failure = failure or {}
+        code = failure.get('code') or failure.get('err_code')
+        if str(code) == '11253':
+            return error('当前机器人未获群公告查询权限（11253）', status=403, code=11253)
+        return error(failure.get('message') or '查询群公告失败', status=502, code=code)
+    return ok(page)
 
 
 async def handle_group_info_auto_refresh_status(request: web.Request):
@@ -707,31 +730,16 @@ async def handle_group_info_auto_refresh(request: web.Request):
     return ok(state)
 
 
-# ==================== 群成员权限 (带缓存) ====================
-
-_roles_cache: dict[tuple[str, str], tuple[float, dict[str, dict]]] = {}
-_ROLES_CACHE_TTL = 120
-
-
-def _prune_roles_cache(now):
-    for key in [key for key, (ts, _) in _roles_cache.items() if now - ts >= _ROLES_CACHE_TTL]:
-        _roles_cache.pop(key, None)
+# ==================== 群成员权限 ====================
 
 
 def _get_group_members_sync(group_id, appid='', user_ids=None):
     """读取群成员角色信息 {user_id: {role, is_bot}} (存储细节由框架接口封装)"""
-    now = time.time()
-    cache_key = (str(appid or ''), str(group_id))
-    cached = _roles_cache.get(cache_key)
-    if cached and now - cached[0] < _ROLES_CACHE_TTL:
-        return {uid: cached[1][uid] for uid in user_ids if uid in cached[1]} if user_ids is not None else cached[1]
-    _prune_roles_cache(now)
-    if not _shared._bot_manager:
-        return {}
-    members: dict[str, dict] = {}
     bot = _get_bot(appid)
+    if not bot:
+        return {}
     if user_ids is not None:
-        if not bot or not user_ids:
+        if not user_ids:
             return {}
         placeholders = ','.join('?' for _ in user_ids)
         rows = bot.log_service.query_data(
@@ -741,16 +749,11 @@ def _get_group_members_sync(group_id, appid='', user_ids=None):
             (group_id, *user_ids),
         )
         return {row['user_id']: {'role': row.get('member_role') or '', 'is_bot': bool(row.get('is_bot'))} for row in rows}
-    instances = [bot] if bot else []
-    for inst in instances:
-        try:
-            members = inst.log_service.group_member_roles_sync(group_id) or {}
-            if members:
-                break
-        except Exception as e:
-            log.debug(f'获取群成员角色失败: {e}')
-    _roles_cache[cache_key] = (now, members)
-    return members
+    try:
+        return bot.log_service.group_member_roles_sync(group_id) or {}
+    except Exception as e:
+        log.debug(f'获取群成员角色失败: {e}')
+        return {}
 
 
 async def handle_get_group_roles(request: web.Request):

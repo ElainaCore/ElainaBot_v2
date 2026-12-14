@@ -39,6 +39,7 @@
   - [6.5 群成员管理](#65-群成员管理)
   - [6.6 群禁言](#66-群禁言)
   - [6.7 返回值与错误处理](#67-返回值与错误处理)
+  - [6.8 群公告与机器人状态事件](#68-群公告与机器人状态事件)
 - [7. Web 面板扩展](#7-web-面板扩展)
 - [8. Image Hosting 模块](#8-image-hosting-模块)
 - [9. 模块群生命周期订阅](#9-模块群生命周期订阅)
@@ -346,6 +347,10 @@ async def on_join_request(event, match):
 | 群生命周期 | `GROUP_MEMBER_ADD` / `GROUP_MEMBER_REMOVE` | 用户加入或退出群 |
 | 群管理 | `GROUP_JOIN_REQUEST` | 用户提交入群申请 |
 | 群状态 | `GROUP_MSG_REJECT` / `GROUP_MSG_RECEIVE` | 群拒绝或恢复接收消息 |
+| 群状态 | `GROUP_BOT_PROACTIVE_MSG_CHANGE` | 机器人主动消息开关变更 |
+| 群状态 | `GROUP_BOT_RECV_SCOPE_CHANGE` | 机器人接收消息范围变更 |
+| 群状态 | `GROUP_MEMBER_ROLE_CHANGE` | 机器人自身群角色变更 |
+| 群状态 | `GROUP_BOT_PERMISSION_CHANGE` | 一项或多项管理员权限变更 |
 | 好友 | `FRIEND_ADD` / `FRIEND_DEL` | 添加或删除机器人好友 |
 | 订阅 | `SUBSCRIBE_MESSAGE_STATUS` | 用户开启或关闭消息订阅 |
 
@@ -384,7 +389,7 @@ async def on_join_request(event, match):
 | `event.msg_elements` | `list` | 平台原始消息元素 |
 | `event.parallel_message` | `dict` | 复合消息数据，子消息位于 `msg_nodes`；无数据时为空字典 |
 | `event.member_role` | `str` | 发送者群身份，如 `admin`、`owner` |
-| `event.bot_member_role` | `str` | mentions 中解析出的机器人群身份 |
+| `event.bot_member_role` | `str` | 从 mentions 或群角色变更事件中解析出的机器人群身份 |
 | `event.message_reference_id` | `str` | 当前消息可引用的 REFIDX |
 | `event.interaction_data` | `dict 或 None` | 交互回调数据 |
 | `event.subscribe_results` | `list` | 订阅状态变化结果 |
@@ -1095,8 +1100,9 @@ if not ok:
 | 方法 | 用途 | 返回值 |
 | --- | --- | --- |
 | `get_group_record(group_id)` | 读取本地完整群记录，不调用平台接口 | 字典或 `None` |
-| `get_group_info(group_id, return_error=False)` | 查询群基本信息并保存群名称、人数、简介、分类和标签 | 数据、`None` 或错误元组 |
-| `get_group_bot_state(group_id, return_error=False)` | 获取机器人群身份与消息权限并保存 | 数据、`None` 或错误元组 |
+| `get_group_info(group_id, return_error=False)` | 保存群名称、人数、简介、分类、标签和群主标识 | 数据、`None` 或错误元组 |
+| `get_group_announces(group_id, cursor='', limit=10, return_error=False)` | 分页查询群公告和入群须知 | 分页数据、`None` 或错误元组 |
+| `get_group_bot_state(group_id, return_error=False)` | 保存机器人群身份、消息设置和管理员权限快照 | 数据、`None` 或错误元组 |
 | `refresh_group_info(group_id)` | 并发刷新群资料和机器人状态 | 汇总字典 |
 | `get_group_members(group_id, cursor='', return_error=False)` | 分页获取群成员列表（每页最多 30 条） | 分页数据、`None` 或错误元组 |
 | `get_group_member(group_id, member_id)` | 获取指定群成员信息（也可用关键字 `member_openid`） | 字典或 `None` |
@@ -1108,7 +1114,7 @@ if not ok:
 | `get_group_restrict_chat_setting(group_id, return_error=False)` | 查询全员和成员禁言状态 | 数据、`None` 或错误元组 |
 | `set_group_member_mute(group_id, members)` | 批量设置或解除成员禁言 | `(ok, response)` |
 
-平台接口有调用频率限制。
+[群基本信息](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_info.get.html)按 AppID 每秒最多 30 次，[群公告](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_announces.get.html)每秒最多 30 次，[机器人群内状态](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_bot_state.get.html)每分钟最多 30 次。这三个接口需要白名单授权，错误码 `11253` 表示应用没有该接口的访问权限。调用 `refresh_group_info()` 会同时使用群基本信息和机器人状态两个接口的额度。
 
 ### 6.2 群资料与本地记录
 
@@ -1128,6 +1134,10 @@ if group:
 | `users` / `group_member_num` | 已保存的成员列表和群人数 |
 | `group_finger_memo` / `group_class_text` | 已保存的群简介和群分类，缺失时为空字符串 |
 | `group_tags` | 已保存的群标签列表，缺失时为空列表 |
+| `owner_openid` / `owner_union_openid` | 群主 OpenID 和可选的群主统一标识，缺失时为空字符串 |
+| `bot_member_role` | 机器人角色，取值为 `member`、`admin` 或 `owner`，未同步时为空字符串 |
+| `recv_msg_setting` | 接收范围，取值为 `all`、`only_mention` 或 `mention_and_context`，未同步时为空字符串 |
+| `admin_permissions` | 已知权限列表，每项包含 `permission` 和布尔值 `group_authorized` |
 | `is_admin` | 机器人是否为群主或管理员 |
 | `is_full_access` | 是否接收群全量消息 |
 | `allow_proactive_msg` | 是否允许主动推送 |
@@ -1353,6 +1363,45 @@ ok, response = await event.sender.set_group_member_mute(event.group_id, members)
 if not ok:
     ctx.log.warning('设置禁言失败：%s', response)
 ~~~
+
+### 6.8 群公告与机器人状态事件
+
+`event.sender.get_group_announces()` 也可写成 `get_group_announcements()`。首页省略 `cursor`，每页默认 10 条，最多 50 条。按原顺序读取 `announces`，首页开头可能有一条入群须知。翻页时原样传回 `next_cursor`，空字符串表示已到末页。
+
+~~~python
+page, error = await event.sender.get_group_announces(event.group_id, return_error=True)
+if page is not None:
+    for item in page['announces']:
+        kind = '入群须知' if item['type'] == 'instruction' else '公告'
+        print(kind, item['content'], item.get('images', []))
+    if cursor := page['next_cursor']:
+        next_page = await event.sender.get_group_announces(event.group_id, cursor=cursor)
+~~~
+
+公告保留发布人、发布时间、置顶状态、已读人数和图片 URL。面板可从「消息记录 → 会话详情 → 查看群公告」按需加载，刷新群资料不会拉取公告。
+
+以下事件使用 `GROUP_AND_C2C_EVENT`（`1 << 25`）。WebSocket 和 Webhook 共用同一套字段。插件可通过 `event.group_id`、`event.op_member_openid` 和 `event.timestamp` 读取群、操作人和 Unix 秒时间戳。
+
+| 事件 | 关键字段 |
+| --- | --- |
+| [主动消息开关](https://bot.q.qq.com/wiki/develop/api-v2/autogen/event/group_bot_proactive_msg_change.html) | `previous_allow_proactive_msg`、`allow_proactive_msg`，未提供时为 `None`，关闭时为 `False` |
+| [消息接收范围](https://bot.q.qq.com/wiki/develop/api-v2/autogen/event/group_bot_recv_scope_change.html) | `previous_recv_msg_setting`、`recv_msg_setting` |
+| [机器人角色](https://bot.q.qq.com/wiki/develop/api-v2/autogen/event/group_member_role_change.html) | `member_openid`、`previous_member_role`、`member_role`、`admin_permissions` |
+| [管理员权限](https://bot.q.qq.com/wiki/develop/api-v2/autogen/event/group_bot_permission_change.html) | `changes` 列表，每项包含 `permission` 和布尔值 `enabled` |
+
+角色事件的 `event.user_id` 指向角色变更的成员。其余三个事件使用 `event.bot_openid` 标识机器人，`event.user_id` 指向操作人。框架在分发前更新本地群记录，角色变更会替换权限快照，普通成员的管理员权限会清空。权限变更仅合并本次变动项。未收到快照或查询失败时，列表可能为空或只含已知项。
+
+~~~python
+from core.message.event import GROUP_BOT_PERMISSION_CHANGE
+from core.plugin.decorators import handler
+
+@handler(r'.*', event_types=[GROUP_BOT_PERMISSION_CHANGE], group_only=True)
+async def on_permission_change(event, match):
+    for item in event.changes:
+        print(event.group_id, item['permission'], item['enabled'])
+~~~
+
+权限项包括 `remove_member`（移除成员）、`recall_others_message`（撤回他人消息）和 `at_all_members`（@全体成员）。`is_admin` 只表示角色，判断具体权限时请读取对应的 `group_authorized`。
 
 ---
 

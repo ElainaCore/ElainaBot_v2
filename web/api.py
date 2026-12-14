@@ -111,6 +111,7 @@ def get_routes() -> list:
         web.post('/api/message/remarks', _(message_handler.handle_set_remark)),
         web.post('/api/message/remarks/delete', _(message_handler.handle_delete_remark)),
         web.post('/api/message/group-info/refresh', _(message_handler.handle_refresh_group_info)),
+        web.post('/api/message/group-announces', _(message_handler.handle_get_group_announces)),
         web.get('/api/message/group-info/auto-refresh', _(message_handler.handle_group_info_auto_refresh_status)),
         web.post('/api/message/group-info/auto-refresh', _(message_handler.handle_group_info_auto_refresh)),
         web.post('/api/message/group-roles', _(message_handler.handle_get_group_roles)),

@@ -6,6 +6,19 @@ import json
 from core.message.parsers.base import MessageParser
 
 
+def _text(value):
+    return value if isinstance(value, str) else ''
+
+
+def _permission_items(items, flag):
+    if not isinstance(items, list):
+        return []
+    return [
+        dict(item) for item in items
+        if isinstance(item, dict) and _text(item.get('permission')) and isinstance(item.get(flag), bool)
+    ]
+
+
 class LifecycleParser(MessageParser):
     """生命周期事件解析器基类"""
 
@@ -16,6 +29,9 @@ class LifecycleParser(MessageParser):
             d.get(uid_key) or d.get('user_openid') or d.get('user_id') or ''
         )
         event.group_id = d.get('group_openid') or d.get('group_id') or ''
+        event.op_member_openid = _text(d.get('op_member_openid'))
+        event.member_openid = _text(d.get('member_openid'))
+        event.bot_openid = _text(d.get('bot_openid'))
         event.is_group = bool(event.group_id)
         event.timestamp = d.get('timestamp', '')
         event.message_id = d.get('id', '')
@@ -53,6 +69,41 @@ class GroupMemberRemoveParser(LifecycleParser):
         user_openid = d.get('user_openid')
         event.user_openid = user_openid if isinstance(user_openid, str) else ''
         event.content = f'用户 {event.user_id} 退出群聊 {event.group_id}'
+
+
+class GroupMemberRoleChangeParser(LifecycleParser):
+    """平台在机器人自身的群角色变化时下发权限快照。"""
+
+    def parse(self, event, d):
+        self._parse_base(event, d, 'member_openid')
+        event.member_role = event.bot_member_role = _text(d.get('member_role'))
+        event.previous_member_role = _text(d.get('previous_member_role'))
+        event.admin_permissions = _permission_items(d.get('admin_permissions'), 'group_authorized')
+        event.content = f'群 {event.group_id} 机器人角色变更 {event.previous_member_role} → {event.member_role}'
+
+
+class GroupBotPermissionChangeParser(LifecycleParser):
+    def parse(self, event, d):
+        self._parse_base(event, d, 'op_member_openid')
+        event.changes = _permission_items(d.get('changes'), 'enabled')
+        event.content = f'群 {event.group_id} 机器人管理员权限变更'
+
+
+class GroupBotProactiveMsgChangeParser(LifecycleParser):
+    def parse(self, event, d):
+        self._parse_base(event, d, 'op_member_openid')
+        for key in ('allow_proactive_msg', 'previous_allow_proactive_msg'):
+            if isinstance(d.get(key), bool):
+                setattr(event, key, d[key])
+        event.content = f'群 {event.group_id} 机器人主动消息开关变更'
+
+
+class GroupBotRecvScopeChangeParser(LifecycleParser):
+    def parse(self, event, d):
+        self._parse_base(event, d, 'op_member_openid')
+        event.recv_msg_setting = _text(d.get('recv_msg_setting'))
+        event.previous_recv_msg_setting = _text(d.get('previous_recv_msg_setting'))
+        event.content = f'群 {event.group_id} 机器人接收消息范围变更 {event.previous_recv_msg_setting} → {event.recv_msg_setting}'
 
 
 class GroupJoinRequestParser(LifecycleParser):

@@ -17,10 +17,14 @@ from core.message.event import (
     FRIEND_ADD,
     FRIEND_DEL,
     GROUP_ADD_ROBOT,
+    GROUP_BOT_PERMISSION_CHANGE,
+    GROUP_BOT_PROACTIVE_MSG_CHANGE,
+    GROUP_BOT_RECV_SCOPE_CHANGE,
     GROUP_DEL_ROBOT,
     GROUP_JOIN_REQUEST,
     GROUP_MEMBER_ADD,
     GROUP_MEMBER_REMOVE,
+    GROUP_MEMBER_ROLE_CHANGE,
     GROUP_MESSAGE_CREATE,
     GROUP_MSG_RECEIVE,
     GROUP_MSG_REJECT,
@@ -562,7 +566,8 @@ class EventHandlerMixin:
         self._full_access_cache[cache_key] = now + _FULL_ACCESS_CACHE_TTL
         bot.log_service.db_queue(
             'INSERT INTO groups_users (group_id, is_full_access, in_group) VALUES (?, 1, 1) '
-            'ON CONFLICT(group_id) DO UPDATE SET is_full_access=1, in_group=1',
+            'ON CONFLICT(group_id) DO UPDATE SET is_full_access=1 '
+            "WHERE in_group=1 AND recv_msg_setting IN ('', 'all')",
             (group_id,),
         )
 
@@ -570,7 +575,8 @@ class EventHandlerMixin:
         """记录机器人在该群为管理员"""
         bot.log_service.db_queue(
             'INSERT INTO groups_users (group_id, is_admin, in_group) VALUES (?, 1, 1) '
-            'ON CONFLICT(group_id) DO UPDATE SET is_admin=1, in_group=1',
+            'ON CONFLICT(group_id) DO UPDATE SET is_admin=1 '
+            "WHERE in_group=1 AND bot_member_role IN ('', 'admin', 'owner')",
             (group_id,),
         )
 
@@ -621,12 +627,13 @@ class EventHandlerMixin:
             should_refresh = False
             async with self._group_lock(gid):
                 existing = await bot.log_service.db_fetch_one(
-                    'SELECT 1 FROM groups_users WHERE group_id=?', (gid,))
+                    'SELECT in_group FROM groups_users WHERE group_id=?', (gid,))
                 if existing:
-                    bot.log_service.db_queue(
+                    await bot.log_service.db_execute(
                         'UPDATE groups_users SET in_group=1 WHERE group_id=?',
                         (gid,),
                     )
+                    should_refresh = not existing['in_group']
                 else:
                     # 先占位，避免同一新群的重复事件并发触发受限接口。
                     await bot.log_service.db_execute(
@@ -634,6 +641,7 @@ class EventHandlerMixin:
                         (gid,),
                     )
                     should_refresh = True
+            bot.sender._forget_group_record(gid)
             if should_refresh:
                 spawn(bot.sender.refresh_group_info(gid))
         self._log_lifecycle(
@@ -652,8 +660,8 @@ class EventHandlerMixin:
 
     async def _handle_group_del(self, bot, event):
         if event.group_id:
-            bot.log_service.db_queue(
-                'UPDATE groups_users SET in_group=0 WHERE group_id=?', (event.group_id,))
+            await bot.sender._mark_group_left(event.group_id)
+            self._full_access_cache.pop((bot.appid, event.group_id), None)
         self._log_lifecycle(
             bot,
             'group_del',
@@ -685,6 +693,34 @@ class EventHandlerMixin:
                 f'UPDATE groups_users SET group_member_num={member_num} WHERE group_id=?',
                 (group_id,),
             )
+
+    async def _handle_group_state_change(self, bot, event):
+        """先提交变更，再通知面板和插件。无需额外调用受限的 bot_state 接口。"""
+        gid = event.group_id
+        et = event.event_type
+        state = {}
+        if gid:
+            try:
+                if et == GROUP_MEMBER_ROLE_CHANGE and event.member_openid and event.member_role in ('owner', 'admin', 'member'):
+                    snapshot = await bot.log_service.group_bot_role_change(gid, event.member_openid, event.member_role, event.admin_permissions)
+                    state = {'bot_member_role': event.member_role, 'is_admin': event.member_role in ('admin', 'owner'), 'admin_permissions': snapshot}
+                elif et == GROUP_BOT_PERMISSION_CHANGE and event.changes:
+                    state = {'admin_permissions': await bot.log_service.group_bot_permission_change(gid, event.changes)}
+                elif et == GROUP_BOT_PROACTIVE_MSG_CHANGE and event.allow_proactive_msg is not None:
+                    state = {'allow_proactive_msg': event.allow_proactive_msg}
+                elif et == GROUP_BOT_RECV_SCOPE_CHANGE and event.recv_msg_setting:
+                    state = {'recv_msg_setting': event.recv_msg_setting, 'is_full_access': event.recv_msg_setting == 'all'}
+                    self._full_access_cache.pop((bot.appid, gid), None)
+                if state and et in (GROUP_BOT_PROACTIVE_MSG_CHANGE, GROUP_BOT_RECV_SCOPE_CHANGE):
+                    await bot.log_service.db_upsert('groups_users', {'group_id': gid, **state}, ('group_id',))
+                if state:
+                    bot.sender._forget_group_record(gid)
+            except Exception as exc:
+                state = {}
+                report_error(FRAMEWORK, '群状态同步', exc, context={'appid': bot.appid, 'group_id': gid, 'event_type': et})
+        self._log_lifecycle(bot, et.lower(), {
+            'group_id': gid or '', 'user_id': event.user_id or '', 'group_state': state,
+        }, raw_event=event.raw)
 
     async def _handle_group_join_request(self, bot, event):
         self._log_lifecycle(bot, 'group_join_request', {
@@ -762,6 +798,10 @@ class EventHandlerMixin:
         GROUP_DEL_ROBOT: _handle_group_del,
         GROUP_MEMBER_ADD: _handle_group_member_add,
         GROUP_MEMBER_REMOVE: _handle_group_member_remove,
+        GROUP_MEMBER_ROLE_CHANGE: _handle_group_state_change,
+        GROUP_BOT_PERMISSION_CHANGE: _handle_group_state_change,
+        GROUP_BOT_PROACTIVE_MSG_CHANGE: _handle_group_state_change,
+        GROUP_BOT_RECV_SCOPE_CHANGE: _handle_group_state_change,
         GROUP_JOIN_REQUEST: _handle_group_join_request,
         FRIEND_ADD: _handle_friend_add,
         FRIEND_DEL: _handle_friend_del,

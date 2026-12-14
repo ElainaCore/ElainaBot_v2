@@ -39,7 +39,7 @@ from core.message.keyboard import (
 from core.message.media import CHUNK_THRESHOLD, _resolve_upload_ep, upload_local_file, upload_media_bytes, upload_media_via_url
 from core.message.media import get_image_size as _get_image_size
 from core.message.template import tpl
-from core.storage.group_profile import group_profile_fields
+from core.storage.group_profile import GROUP_RECORD_COLUMNS, admin_permissions, group_bot_fields, group_profile_fields
 from core.storage.members import merge_member_page_rows
 
 _ESCAPE_MAP = {'n': '\n', 't': '\t', 'r': '\r', '\\': '\\', '0': '\0', 'a': '\a', 'b': '\b', 'f': '\f', 'v': '\v'}
@@ -110,6 +110,7 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
         '_log_service',
         '_group_member_sync_locks',
         '_group_record_cache',
+        '_group_record_revision',
         '_reply_log_cb',
         '_reply_plugin_name',
     )
@@ -126,6 +127,7 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
         # 群记录读缓存: 插件可能在每条消息上调用 get_group_record, 用短 TTL
         # 有界缓存吸收重复读, 不持有长期状态
         self._group_record_cache = ExpiringCache(4096, max_entries=512)
+        self._group_record_revision = 0
         self._reply_log_cb = None
         self._reply_plugin_name = ''
         self._media_dir = ''
@@ -1027,22 +1029,25 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
         return_error=False,
     ):
         """分页查询群黑名单，limit 范围为 1 到 100。"""
+        return await self._get_group_page(group_id, 'member_blacklist', 'users', cursor, limit, return_error, default=20, maximum=100)
+
+    async def _get_group_page(self, group_id, endpoint, items_key, cursor, limit, return_error, *, default, maximum):
         try:
-            limit = max(1, min(int(limit), 100))
-        except (TypeError, ValueError):
-            limit = 20
+            limit = max(1, min(int(limit), maximum))
+        except (TypeError, ValueError, OverflowError):
+            limit = default
         params = {'limit': limit}
         if cursor:
             params['cursor'] = str(cursor)
         success, data = await self._request_group(
             group_id,
-            'member_blacklist',
+            endpoint,
             params=params,
             handle_error=not return_error,
         )
         if not success:
             return (None, data) if return_error else None
-        data.setdefault('users', [])
+        data.setdefault(items_key, [])
         data.setdefault('next_cursor', '')
         return (data, None) if return_error else data
 
@@ -1087,11 +1092,9 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
             counter('group_record_cache_hit')
             return cached
         counter('group_record_cache_miss')
+        revision = self._group_record_revision
         row = await self._log_service.db_fetch_one(
-            'SELECT group_id, group_name, group_member_num, is_admin, '
-            'is_full_access, allow_proactive_msg, in_group, '
-            'group_finger_memo, group_class_text, group_tags '
-            'FROM groups_users WHERE group_id=?',
+            f'SELECT {GROUP_RECORD_COLUMNS} FROM groups_users WHERE group_id=?',
             (group_id,),
         )
         if not row:
@@ -1101,17 +1104,29 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
             'group_name': str(row.get('group_name') or ''),
             'users': await self._log_service.group_member_entries(group_id),
             'group_member_num': int(row.get('group_member_num') or 0),
-            'is_admin': bool(row.get('is_admin')),
+            **group_bot_fields(row),
             'is_full_access': bool(row.get('is_full_access')),
             'allow_proactive_msg': bool(row.get('allow_proactive_msg')),
             'in_group': bool(row.get('in_group')),
             **group_profile_fields(row),
         }
-        self._group_record_cache.put(group_id, record, self._GROUP_RECORD_TTL, 1 + len(record['users']))
+        # 成员读取期间可能已经收到权限变更，不能把失效的快照重新写回缓存。
+        if revision == self._group_record_revision:
+            self._group_record_cache.put(group_id, record, self._GROUP_RECORD_TTL, 1 + len(record['users']))
         return record
 
     def _forget_group_record(self, group_id):
+        self._group_record_revision += 1
         self._group_record_cache.discard(str(group_id))
+
+    async def _mark_group_left(self, group_id):
+        await self._log_service.db_execute(
+            'INSERT INTO groups_users (group_id, in_group) VALUES (?, 0) '
+            'ON CONFLICT(group_id) DO UPDATE SET is_admin=0, is_full_access=0, allow_proactive_msg=0, '
+            "in_group=0, bot_member_role='', recv_msg_setting='', admin_permissions='[]'",
+            (group_id,),
+        )
+        self._forget_group_record(group_id)
 
     async def _handle_group_error(self, group_id, error):
         state = _group_error_state(error)
@@ -1120,16 +1135,10 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
         group_id = str(group_id)
         if state == 'removed':
             await self._log_service.group_row_delete(group_id)
+            self._forget_group_record(group_id)
         else:
-            await self._log_service.db_execute(
-                'INSERT INTO groups_users '
-                '(group_id, is_admin, is_full_access, allow_proactive_msg, in_group) '
-                'VALUES (?, 0, 0, 0, 0) ON CONFLICT(group_id) DO UPDATE SET '
-                'is_admin=0, is_full_access=0, allow_proactive_msg=0, in_group=0',
-                (group_id,),
-            )
+            await self._mark_group_left(group_id)
         action = '已清理群成员和全量群记录' if state == 'removed' else '已标记退群并移出全量群'
-        self._forget_group_record(group_id)
         log.info(f'[{self._appid}] 群 {group_id} {action}')
 
     async def _request_group(
@@ -1168,25 +1177,34 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
                 """
                 INSERT INTO groups_users (
                     group_name, group_id, group_member_num, in_group,
-                    group_finger_memo, group_class_text, group_tags
+                    group_finger_memo, group_class_text, group_tags, owner_openid, owner_union_openid
                 )
-                VALUES (?, ?, ?, 1, ?, ?, ?)
+                VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?)
                 ON CONFLICT(group_id) DO UPDATE SET
                     group_name=excluded.group_name,
                     group_member_num=excluded.group_member_num,
                     in_group=1,
                     group_finger_memo=excluded.group_finger_memo,
                     group_class_text=excluded.group_class_text,
-                    group_tags=excluded.group_tags
+                    group_tags=excluded.group_tags,
+                    owner_openid=excluded.owner_openid,
+                    owner_union_openid=excluded.owner_union_openid
                 """,
                 (
                     group_name, str(group_id), member_num,
                     profile['group_finger_memo'],
                     profile['group_class_text'], json.dumps(profile['group_tags'], ensure_ascii=False),
+                    profile['owner_openid'], profile['owner_union_openid'],
                 ),
             )
         self._forget_group_record(group_id)
         return (data, None) if return_error else data
+
+    async def get_group_announces(self, group_id, *, cursor='', limit=10, return_error=False):
+        """按平台顺序查询群公告和首页入群须知，每页最多 50 条。"""
+        return await self._get_group_page(group_id, 'announces', 'announces', cursor, limit, return_error, default=10, maximum=50)
+
+    get_group_announcements = get_group_announces
 
     async def get_group_bot_state(self, group_id, *, return_error=False):
         """获取机器人群状态，并同步 data.db 中的群权限字段。"""
@@ -1197,23 +1215,29 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
         if self._log_service is not None:
             group_id = str(group_id)
             role = str(data.get('member_role') or '')
-            is_full_access = data.get('recv_msg_setting') == 'all'
+            scope = str(data.get('recv_msg_setting') or '')
+            permissions = admin_permissions(data.get('admin_permissions'))
             await self._log_service.db_execute(
                 """
                 INSERT INTO groups_users (
-                    group_id, is_admin, is_full_access, allow_proactive_msg, in_group
-                ) VALUES (?, ?, ?, ?, 1)
+                    group_id, is_admin, is_full_access, allow_proactive_msg, in_group,
+                    bot_member_role, recv_msg_setting, admin_permissions
+                ) VALUES (?, ?, ?, ?, 1, ?, ?, ?)
                 ON CONFLICT(group_id) DO UPDATE SET
                     is_admin=excluded.is_admin,
                     is_full_access=excluded.is_full_access,
                     allow_proactive_msg=excluded.allow_proactive_msg,
+                    bot_member_role=excluded.bot_member_role,
+                    recv_msg_setting=excluded.recv_msg_setting,
+                    admin_permissions=excluded.admin_permissions,
                     in_group=1
                 """,
                 (
                     group_id,
                     1 if role in ('admin', 'owner') else 0,
-                    1 if is_full_access else 0,
+                    1 if scope == 'all' else 0,
                     1 if data.get('allow_proactive_msg') else 0,
+                    role, scope, json.dumps(permissions, ensure_ascii=False),
                 ),
             )
         self._forget_group_record(group_id)
@@ -1253,24 +1277,7 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
 
     async def get_group_join_requests(self, group_id, *, cursor='', limit=20, return_error=False):
         """分页获取入群申请；成功返回接口数据，失败返回 None。"""
-        try:
-            limit = max(1, min(int(limit), 50))
-        except (TypeError, ValueError):
-            limit = 20
-        params = {'limit': limit}
-        if cursor:
-            params['cursor'] = str(cursor)
-        success, data = await self._request_group(
-            group_id,
-            'join_request_list',
-            params=params,
-            handle_error=not return_error,
-        )
-        if not success:
-            return (None, data) if return_error else None
-        data.setdefault('list', [])
-        data.setdefault('next_cursor', '')
-        return (data, None) if return_error else data
+        return await self._get_group_page(group_id, 'join_request_list', 'list', cursor, limit, return_error, default=20, maximum=50)
 
     async def review_group_join_request(
         self,

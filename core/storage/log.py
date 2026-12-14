@@ -2,6 +2,7 @@
 """SQLite 日志 + 数据服务 — LogService / SharedLogService"""
 
 import asyncio
+import json
 import os
 import sqlite3
 from datetime import datetime, timedelta
@@ -20,6 +21,7 @@ from core.storage._schema import (
     _json_field,
 )
 from core.storage.chat_index_cleanup import clean_chat_indexes
+from core.storage.group_profile import admin_permissions
 from core.storage.members import build_member_entry, merge_member_page_rows
 from core.storage.message_stats import backfill_message_stats, empty_message_stats, read_message_stats
 from core.storage.share import ShareMixin
@@ -622,6 +624,36 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
         if not user_id:
             return
         await self.db_execute(self._BOT_MARK_SQL, (user_id, now_str()))
+
+    async def group_bot_role_change(self, group_id, member_openid, role, permissions):
+        """角色变更替换权限快照，同步机器人角色但不改变活跃日期和群人数。"""
+        is_admin = role in ('admin', 'owner')
+        snapshot = admin_permissions(permissions) if is_admin else []
+        await self.db_execute_ops((
+            ('INSERT INTO groups_users (group_id, is_admin, bot_member_role, admin_permissions) VALUES (?, ?, ?, ?) '
+             'ON CONFLICT(group_id) DO UPDATE SET is_admin=excluded.is_admin, '
+             'bot_member_role=excluded.bot_member_role, admin_permissions=excluded.admin_permissions',
+             (group_id, int(is_admin), role, json.dumps(snapshot, ensure_ascii=False))),
+            ('INSERT INTO group_members (group_id, user_id, member_role) VALUES (?, ?, ?) '
+             'ON CONFLICT(group_id, user_id) DO UPDATE SET member_role=excluded.member_role',
+             (group_id, member_openid, role)),
+            (self._BOT_MARK_SQL, (member_openid, now_str())),
+        ))
+        return snapshot
+
+    async def group_bot_permission_change(self, group_id, changes):
+        """在同一个写事务中合并增量，避免并发的不同权限变更互相覆盖。"""
+        path = self._resolve_db_path('data')
+
+        def merge():
+            with self._transaction(path, 'data') as conn:
+                conn.execute(self._GROUP_ENSURE_SQL, (group_id,))
+                row = conn.execute('SELECT admin_permissions FROM groups_users WHERE group_id=?', (group_id,)).fetchone()
+                snapshot = admin_permissions(row[0], changes)
+                conn.execute('UPDATE groups_users SET admin_permissions=? WHERE group_id=?', (json.dumps(snapshot, ensure_ascii=False), group_id))
+                return snapshot
+
+        return await self._run_write(path, merge)
 
     # ---- 读取接口 ----
     # 每个接口都提供同步实现 (插件在工作线程中直接调用) 与异步包装 (框架内部用),

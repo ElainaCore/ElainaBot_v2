@@ -72,6 +72,11 @@ _GROUP_PROFILE_DEFAULTS = {
     'group_finger_memo': "''",
     'group_class_text': "''",
     'group_tags': "'[]'",
+    'owner_openid': "''",
+    'owner_union_openid': "''",
+    'bot_member_role': "''",
+    'recv_msg_setting': "''",
+    'admin_permissions': "'[]'",
 }
 _GROUP_PROFILE_COLUMNS = {
     name: f'TEXT DEFAULT {default}' for name, default in _GROUP_PROFILE_DEFAULTS.items()

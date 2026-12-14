@@ -1,10 +1,10 @@
 """消息管理 — 全局状态, 昵称缓存"""
 
 import logging
-import time
 from typing import Any
 
 from core.base.cache import ExpiringCache
+from core.storage.group_profile import GROUP_RECORD_COLUMNS
 
 log = logging.getLogger('ElainaBot.web.message')
 
@@ -88,41 +88,6 @@ def _get_bot(appid=''):
     return next(iter(bots.values()), None)
 
 
-_fa_rows_cache: list | None = None
-_fa_cache_ts: float = 0
-_FA_CACHE_TTL = 120
-
-
-def _get_full_access_group_rows():
-    """返回所有全量群记录 [{group_id, appid, allow_proactive_msg}] (带 120s 内存缓存)"""
-    global _fa_rows_cache, _fa_cache_ts
-    now = time.time()
-    if _fa_rows_cache is not None and now - _fa_cache_ts < _FA_CACHE_TTL:
-        return _fa_rows_cache
-    if not _bot_manager:
-        return []
-    try:
-        _fa_rows_cache = _bot_manager.get_full_access_groups()
-    except Exception:
-        _fa_rows_cache = []
-    _fa_cache_ts = now
-    return _fa_rows_cache
-
-
-def _get_full_access_group_ids():
-    """返回所有全量群 group_id 集合"""
-    return {r['group_id'] for r in _get_full_access_group_rows() if r.get('group_id')}
-
-
-def _get_proactive_group_ids():
-    """返回允许机器人主动推送的全量群 group_id 集合。"""
-    return {
-        r['group_id']
-        for r in _get_full_access_group_rows()
-        if r.get('group_id') and r.get('allow_proactive_msg')
-    }
-
-
 def _get_group_metadata(appid_filter=''):
     """批量返回群名称、人数、在群状态和功能开关。"""
     if not _bot_manager:
@@ -132,11 +97,7 @@ def _get_group_metadata(appid_filter=''):
         if appid_filter and appid != appid_filter:
             continue
         try:
-            rows = inst.log_service.query_data(
-                'SELECT group_id, group_name, group_member_num, in_group, '
-                'is_full_access, allow_proactive_msg, '
-                'group_finger_memo, group_class_text, group_tags FROM groups_users'
-            )
+            rows = inst.log_service.query_data(f'SELECT {GROUP_RECORD_COLUMNS} FROM groups_users')
         except Exception as e:
             log.debug(f'查询群资料失败 {appid}: {e}')
             continue
@@ -145,8 +106,3 @@ def _get_group_metadata(appid_filter=''):
             if gid:
                 result[(appid, gid)] = row
     return result
-
-
-def _invalidate_full_access_cache():
-    global _fa_rows_cache
-    _fa_rows_cache = None

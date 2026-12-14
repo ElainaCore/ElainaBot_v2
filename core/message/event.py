@@ -14,10 +14,14 @@ from core.message.parsers.lifecycle import (
     FriendAddParser,
     FriendDelParser,
     GroupAddRobotParser,
+    GroupBotPermissionChangeParser,
+    GroupBotProactiveMsgChangeParser,
+    GroupBotRecvScopeChangeParser,
     GroupDelRobotParser,
     GroupJoinRequestParser,
     GroupMemberAddParser,
     GroupMemberRemoveParser,
+    GroupMemberRoleChangeParser,
     GroupMsgReceiveParser,
     GroupMsgRejectParser,
     SubscribeStatusParser,
@@ -46,10 +50,14 @@ GROUP_ADD_ROBOT = 'GROUP_ADD_ROBOT'
 GROUP_DEL_ROBOT = 'GROUP_DEL_ROBOT'
 GROUP_MSG_REJECT = 'GROUP_MSG_REJECT'
 GROUP_MSG_RECEIVE = 'GROUP_MSG_RECEIVE'
+GROUP_BOT_PERMISSION_CHANGE = 'GROUP_BOT_PERMISSION_CHANGE'
+GROUP_BOT_PROACTIVE_MSG_CHANGE = 'GROUP_BOT_PROACTIVE_MSG_CHANGE'
+GROUP_BOT_RECV_SCOPE_CHANGE = 'GROUP_BOT_RECV_SCOPE_CHANGE'
 
-# 群成员 (用户入群/退群)
+# 群成员
 GROUP_MEMBER_ADD = 'GROUP_MEMBER_ADD'
 GROUP_MEMBER_REMOVE = 'GROUP_MEMBER_REMOVE'
+GROUP_MEMBER_ROLE_CHANGE = 'GROUP_MEMBER_ROLE_CHANGE'
 GROUP_JOIN_REQUEST = 'GROUP_JOIN_REQUEST'
 
 # 订阅消息 (用户允许/拒绝订阅)
@@ -80,8 +88,13 @@ MESSAGE_TYPES = frozenset(
 GROUP_TYPES = frozenset({GROUP_AT_MESSAGE_CREATE, GROUP_MESSAGE_CREATE})
 DIRECT_TYPES = frozenset({C2C_MESSAGE_CREATE, DIRECT_MESSAGE_CREATE})
 CHANNEL_TYPES = frozenset({AT_MESSAGE_CREATE, DIRECT_MESSAGE_CREATE, MESSAGE_CREATE})
+GROUP_STATE_TYPES = frozenset({
+    GROUP_BOT_PERMISSION_CHANGE, GROUP_BOT_PROACTIVE_MSG_CHANGE,
+    GROUP_BOT_RECV_SCOPE_CHANGE, GROUP_MEMBER_ROLE_CHANGE,
+})
 LIFECYCLE_TYPES = frozenset(
     {
+        *GROUP_STATE_TYPES,
         FRIEND_ADD,
         FRIEND_DEL,
         GROUP_ADD_ROBOT,
@@ -150,6 +163,10 @@ _PARSERS = {
     GROUP_DEL_ROBOT: _GROUP_DEL_PARSER,
     GROUP_MEMBER_ADD: _GROUP_MEMBER_ADD_PARSER,
     GROUP_MEMBER_REMOVE: _GROUP_MEMBER_REMOVE_PARSER,
+    GROUP_MEMBER_ROLE_CHANGE: GroupMemberRoleChangeParser(),
+    GROUP_BOT_PERMISSION_CHANGE: GroupBotPermissionChangeParser(),
+    GROUP_BOT_PROACTIVE_MSG_CHANGE: GroupBotProactiveMsgChangeParser(),
+    GROUP_BOT_RECV_SCOPE_CHANGE: GroupBotRecvScopeChangeParser(),
     GROUP_JOIN_REQUEST: _GROUP_JOIN_REQUEST_PARSER,
     FRIEND_ADD: _FRIEND_ADD_PARSER,
     FRIEND_DEL: _FRIEND_DEL_PARSER,
@@ -231,6 +248,16 @@ class Event:
         'subscribe_results',
         'mentions',
         'bot_member_role',
+        'bot_openid',
+        'member_openid',
+        'op_member_openid',
+        'previous_member_role',
+        'admin_permissions',
+        'changes',
+        'allow_proactive_msg',
+        'previous_allow_proactive_msg',
+        'recv_msg_setting',
+        'previous_recv_msg_setting',
         'join_request_id',
         'apply_at',
         'apply_source',
@@ -301,6 +328,16 @@ class Event:
         self.subscribe_results = []
         self.mentions = []
         self.bot_member_role = ''
+        self.bot_openid = ''
+        self.member_openid = ''
+        self.op_member_openid = ''
+        self.previous_member_role = ''
+        self.admin_permissions = []
+        self.changes = []
+        self.allow_proactive_msg = None
+        self.previous_allow_proactive_msg = None
+        self.recv_msg_setting = ''
+        self.previous_recv_msg_setting = ''
         self.join_request_id = ''
         self.apply_at = ''
         self.apply_source = ''
