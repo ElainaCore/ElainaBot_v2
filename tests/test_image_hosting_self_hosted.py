@@ -15,8 +15,6 @@ from web.api import handle_ext_route
 _PNG = b'\x89PNG\r\n\x1a\n' + b'test-image-data'
 _EXPECTED_ORDER = [
     'chatglm',
-    'xingye',
-    'nature',
     'qq_file',
     'cnb',
     'cos',
@@ -51,6 +49,8 @@ def test_existing_config_is_reordered_and_retired_beds_are_removed():
     current = {name: {'enabled': False} for name in reversed(_EXPECTED_ORDER)}
     current['qiniu'] = {'enabled': True}
     current['xinyew'] = {'enabled': True}
+    current['xingye'] = {'enabled': True}
+    current['nature'] = {'enabled': True}
     current['custom_bed'] = {'token': 'preserved'}
 
     ordered = _order_bed_config(current, beds)
