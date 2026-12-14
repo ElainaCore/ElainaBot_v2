@@ -12,6 +12,7 @@ import SvgIcon from '../components/SvgIcon.vue'
 import MessageAvatar from '../components/messages/MessageAvatar.vue'
 import MessageContent from '../components/messages/MessageContent.vue'
 import MessageVideo from '../components/messages/MessageVideo.vue'
+import GroupAnnouncements from '../components/messages/GroupAnnouncements.vue'
 import GroupStatus from '../components/messages/GroupStatus.vue'
 
 const app = useAppStore()
@@ -86,6 +87,10 @@ const apiChatType = computed(() =>
 )
 const groupRoles = ref({})
 const botIsGroupAdmin = ref(false)
+const announcementsVisible = ref(false)
+const roleNames = { owner: '群主', admin: '管理员', member: '群成员' }
+const receiveScopes = { all: '全部消息', only_mention: '仅 @ 机器人', mention_and_context: '@ 机器人及上下文' }
+const permissionNames = { remove_member: '移除成员', recall_others_message: '撤回他人消息', at_all_members: '@全体成员' }
 const currentGroupMembers = computed(() => {
   const count = Number(current.value?.group_member_num)
   return Number.isFinite(count) && count > 0 ? `${count.toLocaleString()} 人` : '人数未知'
@@ -739,6 +744,7 @@ async function fetchGroupRoles(groupId, appid = '') {
   }
   try {
     const res = await axios.post('/api/message/group-roles', { group_id: groupId, appid, user_ids: missing.slice(0, 500) })
+    if (_rolesCache[cacheKey] !== cached) return
     const data = res.data?.data || {}
     const botIsAdmin = res.data?.bot_is_admin === true
     Object.assign(cached.data, data)
@@ -750,7 +756,7 @@ async function fetchGroupRoles(groupId, appid = '') {
       botIsGroupAdmin.value = botIsAdmin
     }
   } catch {
-    if (current.value?.chat_id === groupId && currentAppid() === String(appid)) {
+    if (_rolesCache[cacheKey] === cached && current.value?.chat_id === groupId && currentAppid() === String(appid)) {
       groupRoles.value = {}
       botIsGroupAdmin.value = false
     }
@@ -841,6 +847,7 @@ function fetchChatsDebounced() {
 }
 
 function resetConversation() {
+  announcementsVisible.value = false
   inbox.clear()
   _historyRevision++
   _recoverOlder = false
@@ -1443,6 +1450,22 @@ function onNewLog(data) {
 }
 
 function onLifecycleLog(data) {
+  if (data.group_state && data.group_id) {
+    const state = data.group_state
+    if (state.bot_member_role) delete _rolesCache[`${data.appid}:${data.group_id}`]
+    if (apiChatType.value !== 'group') return
+    const chat = chats.value.find(c => c.chat_id === data.group_id && c.appid === data.appid)
+    if (chat) Object.assign(chat, state)
+    if (matchesCurrentLog(data)) {
+      Object.assign(current.value, state)
+      if (state.bot_member_role) {
+        botIsGroupAdmin.value = state.is_admin
+        if (data.user_id) groupRoles.value[data.user_id] = { role: state.bot_member_role, is_bot: true }
+      }
+    }
+    if (state.recv_msg_setting && chatType.value === 'full_access') fetchChatsDebounced()
+    return
+  }
   if (document.visibilityState !== 'visible') return
   if (apiChatType.value !== 'group' || !matchesCurrentLog(data)) return
   if (!['group_member_add', 'group_member_del'].includes(data.type)) return
@@ -2527,9 +2550,10 @@ onUnmounted(() => {
                 <strong>{{ chatDisplayName(current) }}</strong>
                 <span>{{ apiChatType === 'group' ? '群聊会话' : '私聊会话' }}</span>
               </div>
-              <button v-if="apiChatType === 'group'" class="secondary-button" @click="openGroupMembers()">
-                查看该群用户
-              </button>
+              <div v-if="apiChatType === 'group'" class="details-actions">
+                <button class="secondary-button" @click="openGroupMembers()">查看该群用户</button>
+                <button class="secondary-button" @click="announcementsVisible = true">查看群公告</button>
+              </div>
               <button v-if="apiChatType === 'user'" class="secondary-button"
                 @click="openUserGroups({ user_id: current.chat_id, nickname: chatDisplayName(current), appid: current.appid })">
                 查看该用户所在群聊
@@ -2565,6 +2589,24 @@ onUnmounted(() => {
                   </dt>
                   <dd>{{ current.union_group_openid }}</dd>
                 </div>
+                <div v-if="apiChatType === 'group' && current.owner_openid">
+                  <dt>
+                    群主 OpenID
+                    <button class="icon-button" aria-label="复制群主 OpenID" @click="copyValue(current.owner_openid)">
+                      <SvgIcon name="copy" :size="13" />
+                    </button>
+                  </dt>
+                  <dd>{{ current.owner_openid }}</dd>
+                </div>
+                <div v-if="apiChatType === 'group' && current.owner_union_openid">
+                  <dt>
+                    群主统一标识
+                    <button class="icon-button" aria-label="复制群主统一标识" @click="copyValue(current.owner_union_openid)">
+                      <SvgIcon name="copy" :size="13" />
+                    </button>
+                  </dt>
+                  <dd>{{ current.owner_union_openid }}</dd>
+                </div>
                 <div v-if="apiChatType === 'group' && current.group_finger_memo">
                   <dt>群简介</dt>
                   <dd>{{ current.group_finger_memo }}</dd>
@@ -2583,7 +2625,18 @@ onUnmounted(() => {
                 </div>
                 <div v-if="apiChatType === 'group'">
                   <dt>机器人身份</dt>
-                  <dd>{{ botIsGroupAdmin ? '管理员' : '群成员' }}</dd>
+                  <dd>{{ roleNames[current.bot_member_role] || (botIsGroupAdmin ? '管理员' : '群成员') }}</dd>
+                </div>
+                <div v-if="apiChatType === 'group' && current.recv_msg_setting">
+                  <dt>接收消息范围</dt>
+                  <dd>{{ receiveScopes[current.recv_msg_setting] || current.recv_msg_setting }}</dd>
+                </div>
+                <div v-if="apiChatType === 'group' && current.admin_permissions?.length">
+                  <dt>群主授权</dt>
+                  <dd v-for="item in current.admin_permissions" :key="item.permission" class="permission-row">
+                    <span>{{ permissionNames[item.permission] || item.permission }}</span>
+                    <span>{{ item.group_authorized ? '已授权' : '未授权' }}</span>
+                  </dd>
                 </div>
                 <div v-if="apiChatType === 'group'">
                   <dt>接入状态</dt>
@@ -2755,6 +2808,8 @@ onUnmounted(() => {
         </label>
       </div>
     </n-modal>
+    <GroupAnnouncements v-if="announcementsVisible && current" :group-id="current.chat_id"
+      :appid="currentAppid()" :name="chatDisplayName(current)" @close="announcementsVisible = false" />
     <n-modal v-model:show="groupMembersVisible" preset="card" title="该群用户"
       style="width: min(640px, calc(100vw - 32px))">
       <div class="remark-form">
