@@ -6,7 +6,7 @@ import pkgutil
 from ._common import log
 
 # 覆盖安装可能留下已下线的文件，发现阶段就跳过，避免导入旧实现。
-RETIRED_BEDS = frozenset({'qiniu', 'xinyew', 'nature', 'xingye'})
+RETIRED_BEDS = frozenset({'qiniu', 'xinyew', 'nature', 'xingye', 'chatglm'})
 
 
 def discover_beds():

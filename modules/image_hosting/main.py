@@ -13,7 +13,6 @@
         url = await hosting.upload_bilibili(image_bytes)
         url = await hosting.upload_qq(image_bytes)
         result = await hosting.upload_qq_file(file_bytes, file_type=1)  # {'url', 'ttl', ...}
-        url = await hosting.upload_chatglm(image_bytes)
         url = await hosting.upload_self_hosted(image_bytes, "test.png")
         url = await hosting.upload_cnb(image_bytes, "test.png")
         records = await hosting.list_cnb_assets(limit=10)
@@ -26,8 +25,8 @@
 
 __module_meta__ = {
     'name': '图床服务',
-    'description': '统一图床上传 (CNB / ChatGLM / QQ分片 / COS / B站 / QQ频道 / 自身图床)',
-    'version': '2.4.0',
+    'description': '统一图床上传 (QQ分片 / CNB / COS / B站 / QQ频道 / 自身图床)',
+    'version': '2.4.1',
     'author': 'ElainaBot',
 }
 

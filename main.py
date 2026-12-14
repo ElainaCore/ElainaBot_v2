@@ -31,17 +31,22 @@ ssl.create_default_context = _no_verify
 
 
 def _migrate_deprecated_files(root):
-    """每版清单只迁移一次，只清理与最后发布版本内容一致的文件。"""
+    """每版清单只迁移一次，只清理与已知版本内容一致的文件。"""
     root = pathlib.Path(root).resolve()
     manifest = root / 'web' / 'deprecated_files.json'
-    marker = root / 'data' / 'migrations' / 'deprecated-files-v2'
+    marker = root / 'data' / 'migrations' / 'deprecated-files-v3'
     logger = logging.getLogger('ElainaBot.migration')
     try:
         if marker.exists() or not manifest.is_file():
             return
         entries = json.loads(manifest.read_text(encoding='utf-8'))
-        if not isinstance(entries, dict) or not all(isinstance(d, str) and len(d) == 64 for d in entries.values()):
+        if not isinstance(entries, dict):
             raise ValueError('预期文件路径与 SHA-256 对照表')
+        for name, value in entries.items():
+            hashes = value if isinstance(value, list) else [value]
+            if not hashes or not all(isinstance(d, str) and len(d) == 64 for d in hashes):
+                raise ValueError(f'无效的文件 SHA-256 清单: {name}')
+            entries[name] = hashes
         marker.parent.mkdir(parents=True, exist_ok=True)
     except (OSError, ValueError) as exc:
         logger.warning('跳过废弃文件迁移 %s: %s', manifest, exc)
@@ -54,7 +59,7 @@ def _migrate_deprecated_files(root):
             if path.resolve() != path or not path.is_relative_to(root) or not path.is_file():
                 continue
             content = path.read_bytes().replace(b'\r\n', b'\n')
-            if hashlib.sha256(content).hexdigest() == expected:
+            if hashlib.sha256(content).hexdigest() in expected:
                 path.unlink()
         except FileNotFoundError:
             continue
