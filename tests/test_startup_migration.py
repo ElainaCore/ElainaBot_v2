@@ -31,6 +31,22 @@ def test_startup_removes_only_known_files_once(tmp_path, migrate):
     assert old.read_bytes() == known
 
 
+@pytest.mark.parametrize('content', [b'original', b'updated', b'custom'])
+def test_migration_accepts_known_versions_after_v2(tmp_path, migrate, content):
+    marker = tmp_path / 'data/migrations/deprecated-files-v2'
+    marker.parent.mkdir(parents=True)
+    marker.touch()
+    old = tmp_path / 'modules/image_hosting/beds/chatglm.py'
+    old.parent.mkdir(parents=True)
+    old.write_bytes(content)
+    hashes = [hashlib.sha256(value).hexdigest() for value in (b'original', b'updated')]
+    manifest = {old.relative_to(tmp_path).as_posix(): hashes}
+    (tmp_path / 'web').mkdir()
+    (tmp_path / 'web/deprecated_files.json').write_text(json.dumps(manifest))
+    migrate(tmp_path)
+    assert old.exists() == (content == b'custom')
+
+
 def test_damaged_manifest_returns_to_startup(tmp_path, migrate, caplog):
     (tmp_path / 'web').mkdir()
     (tmp_path / 'web/deprecated_files.json').write_text('{')
