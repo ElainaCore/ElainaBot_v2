@@ -34,7 +34,7 @@ def _migrate_deprecated_files(root):
     """每版清单只迁移一次，只清理与最后发布版本内容一致的文件。"""
     root = pathlib.Path(root).resolve()
     manifest = root / 'web' / 'deprecated_files.json'
-    marker = root / 'data' / 'migrations' / 'deprecated-files-v1'
+    marker = root / 'data' / 'migrations' / 'deprecated-files-v2'
     logger = logging.getLogger('ElainaBot.migration')
     try:
         if marker.exists() or not manifest.is_file():

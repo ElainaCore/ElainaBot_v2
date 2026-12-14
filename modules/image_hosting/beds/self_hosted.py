@@ -9,20 +9,10 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from urllib.request import urlopen
 
-from ._common import BaseBed, log, run_sync
+from ._common import IMAGE_EXTENSIONS, BaseBed, detect_image_extension, log, run_sync
 
 _DEFAULT_ROUTE = '/api/ext/image-hosting'
 _PUBLIC_IP_URL = 'https://api.ipify.org'
-_IMAGE_FORMATS = (
-    (lambda data: data.startswith(b'\x89PNG\r\n\x1a\n'), 'png'),
-    (lambda data: data.startswith(b'\xff\xd8\xff'), 'jpg'),
-    (lambda data: data.startswith((b'GIF87a', b'GIF89a')), 'gif'),
-    (lambda data: len(data) >= 12 and data[:4] == b'RIFF' and data[8:12] == b'WEBP', 'webp'),
-    (lambda data: data.startswith(b'BM'), 'bmp'),
-    (lambda data: data.startswith((b'II*\x00', b'MM\x00*')), 'tiff'),
-    (lambda data: len(data) >= 12 and data[4:12] in (b'ftypavif', b'ftypavis'), 'avif'),
-)
-_ALLOWED_EXTENSIONS = frozenset(item[1] for item in _IMAGE_FORMATS)
 
 
 class Bed(BaseBed):
@@ -87,7 +77,7 @@ class Bed(BaseBed):
             if max_size <= 0 or len(image_bytes) > max_size:
                 return (False, f'图片过大: {len(image_bytes)} bytes')
 
-            extension = _detect_extension(image_bytes)
+            extension = detect_image_extension(image_bytes)
             if extension is None:
                 return (False, '不支持的图片格式，仅支持 PNG/JPG/GIF/WebP/BMP/TIFF/AVIF')
 
@@ -108,7 +98,7 @@ class Bed(BaseBed):
         name, extension = os.path.splitext(filename)
         if len(name) != 64 or any(char not in '0123456789abcdef' for char in name):
             return None
-        if extension.removeprefix('.').lower() not in _ALLOWED_EXTENSIONS:
+        if extension.removeprefix('.').lower() not in IMAGE_EXTENSIONS:
             return None
         path = os.path.realpath(os.path.join(self._storage_dir, filename))
         root = os.path.realpath(self._storage_dir)
@@ -124,13 +114,6 @@ class Bed(BaseBed):
             'Access-Control-Allow-Origin': '*',
             'X-Content-Type-Options': 'nosniff',
         }
-
-
-def _detect_extension(data):
-    for matches, extension in _IMAGE_FORMATS:
-        if matches(data):
-            return extension
-    return None
 
 
 def _resolve_storage_dir(value):

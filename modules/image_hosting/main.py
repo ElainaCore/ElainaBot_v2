@@ -14,8 +14,6 @@
         url = await hosting.upload_qq(image_bytes)
         result = await hosting.upload_qq_file(file_bytes, file_type=1)  # {'url', 'ttl', ...}
         url = await hosting.upload_chatglm(image_bytes)
-        url = await hosting.upload_xingye(image_bytes)
-        url = await hosting.upload_nature(image_bytes)
         url = await hosting.upload_self_hosted(image_bytes, "test.png")
         url = await hosting.upload_cnb(image_bytes, "test.png")
         records = await hosting.list_cnb_assets(limit=10)
@@ -28,8 +26,8 @@
 
 __module_meta__ = {
     'name': '图床服务',
-    'description': '统一图床上传 (CNB / ChatGLM / 星野 / Nature / QQ分片 / COS / B站 / QQ频道 / 自身图床)',
-    'version': '2.3.0',
+    'description': '统一图床上传 (CNB / ChatGLM / QQ分片 / COS / B站 / QQ频道 / 自身图床)',
+    'version': '2.4.0',
     'author': 'ElainaBot',
 }
 
@@ -38,7 +36,7 @@ import inspect
 from core.base.logger import EXTENSION, get_logger
 
 from . import public_server
-from .beds import discover_beds
+from .beds import RETIRED_BEDS, discover_beds
 from .beds._common import init_executor, parse_dimensions_from_filename, shutdown_executor  # noqa: F401
 
 log = get_logger(EXTENSION, "图床服务")
@@ -239,8 +237,7 @@ def _order_bed_config(cfg, bed_classes):
         for cls in sorted(bed_classes,
                           key=lambda c: (_section_priority(cfg.get(c.name) or {}, c.priority), c.name))
     }
-    retired = {'qiniu', 'xinyew'}
-    ordered.update((name, value) for name, value in cfg.items() if name not in ordered and name not in retired)
+    ordered.update((name, value) for name, value in cfg.items() if name not in ordered and name not in RETIRED_BEDS)
     return ordered
 
 

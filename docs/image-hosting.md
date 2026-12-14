@@ -53,9 +53,7 @@ if url:
 
 | 优先级 | name | 默认启用 | 主要配置 | 上传签名与限制 |
 | ---: | --- | :---: | --- | --- |
-| 10 | chatglm | 否 | enabled | upload(data) 返回 URL 或失败元组；要求 bytes，最大 20 MB |
-| 20 | xingye | 否 | enabled | upload(data) 返回 URL 或失败元组；要求 bytes，最大 20 MB |
-| 30 | nature | 是 | enabled | 仅 PNG/JPG/WebP/GIF，最大 100 MB；密钥内置，适合临时图片 |
+| 10 | chatglm | 否 | enabled | 上传接口目前返回 404，建议保持关闭。要求 bytes，最大 20 MB |
 | 40 | qq_file | 是 | enabled、target_type、target_id | 分片上传；返回结果字典；upload_url() 只取直链 |
 | 45 | cnb | 否 | enabled、repo、token、max_file_size、verify_public_url、timeout | 公开仓库资源附件，默认最大 100 MB |
 | 50 | cos | 否 | enabled、region、secret_id、secret_key、bucket_name、domain、upload_path_prefix、max_file_size | COS 结果字典，默认最大 100 MB |
@@ -66,6 +64,12 @@ if url:
 直接调用指定图床时必须检查返回值：成功可能是 URL，也可能是包含 URL 的字典；需要统一 URL 时优先使用 `upload_any()` 或对应的 `upload_<name>_url()`。
 
 ## 各图床用法与配置
+
+### 智谱（chatglm）
+
+2026-12-14 用 PNG 实测旧上传接口返回 HTTP 404，建议保持默认关闭。启用后，上传失败会记录原因，`upload_any()` 继续尝试下一项。收到 HTTP 404 或 410 后，当前模块实例会跳过智谱 10 分钟，期间 `status()["chatglm"]` 为 `False`。到期后下次上传再试，不会修改配置。
+
+直接调用 `await hosting.upload_chatglm(image_bytes)` 成功时返回图片 URL，失败时返回 `(False, 原因)`。
 
 ### QQ 分片文件（qq_file）
 
@@ -194,7 +198,7 @@ http://<public_base_url>/api/ext/image-hosting?filename=<sha256>.<ext>
 
 ~~~python
 status = hosting.status()
-# {'chatglm': False, 'xingye': False, 'nature': True, ...}
+# {'chatglm': False, 'qq_file': True, 'cnb': False, ...}
 
 if status.get("cos"):
     result = await hosting.upload_cos_url(image_bytes, "photo.png")

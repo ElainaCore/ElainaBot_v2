@@ -13,6 +13,8 @@
   "docker-compose.yml": "281ea58801c3ff98e1138e751cd47bb65ad55f5d9f268e8eb19fefa58c46f6e5",
   "install.sh": "5154f0600a52f79dd04eb47c9506748ee4ff71d7a00027cfa33320c802325f0a",
   "modules/image_hosting/README.md": "90f539eaf6642f04a11cc82fb5ef8bfe0f22ff95ef407ab6690b532365528ec9",
+  "modules/image_hosting/beds/nature.py": "bce00889d50441aeb38833f2648ef1ba8dd3448ac2a2647a18f9df5fd9b09143",
+  "modules/image_hosting/beds/xingye.py": "aa7ec9fd8a8ab8d4f06d82c3a77b8004c9970ec1f970ee8ffc03a8d00d7c1887",
   "plugins/system/app/examples.py": "63c6f5e7097717f733790ea1f83e8b40a25c01210ed1a5e5eb8ce9146654eee6",
   "plugins/system/app/web_pages.py": "183859d4b603d3c67084823e5dfb7a876ada24349dd2e7c526dc9800bef89cc5",
   "web/default_config/bot.yaml": "d103790ffc38c68156a7bec8abfb66f809310c9d46cefdfc84cb449f65049a7c",

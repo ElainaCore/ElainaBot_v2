@@ -63,8 +63,31 @@ def get_image_dimensions(file_bytes):
         return None
 
 
+_IMAGE_FORMATS = (
+    (lambda data: data.startswith(b'\x89PNG\r\n\x1a\n'), 'png'),
+    (lambda data: data.startswith(b'\xff\xd8\xff'), 'jpg'),
+    (lambda data: data.startswith((b'GIF87a', b'GIF89a')), 'gif'),
+    (lambda data: data.startswith(b'RIFF') and data[8:12] == b'WEBP', 'webp'),
+    (lambda data: data.startswith(b'BM'), 'bmp'),
+    (lambda data: data.startswith((b'II*\x00', b'MM\x00*')), 'tiff'),
+    (lambda data: data[4:12] in (b'ftypavif', b'ftypavis'), 'avif'),
+)
+IMAGE_EXTENSIONS = frozenset(ext for _, ext in _IMAGE_FORMATS)
+
+
+def detect_image_extension(data):
+    """先按文件头识别常用图片，避免依赖系统的 libmagic。"""
+    for matches, extension in _IMAGE_FORMATS:
+        if matches(data):
+            return extension
+    return None
+
+
 def detect_mime(data):
     """检测图片 MIME 类型"""
+    extension = detect_image_extension(data)
+    if extension:
+        return 'image/jpeg' if extension == 'jpg' else f'image/{extension}'
     try:
         import magic
         return magic.Magic(mime=True).from_buffer(data)
