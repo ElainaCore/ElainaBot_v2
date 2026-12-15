@@ -75,6 +75,9 @@ const markdown = new Marked({
       return `<div class="md-code-block"><div class="md-code-header"><span>${escapeHtml(language)}</span><button type="button" data-copy-code aria-label="复制代码">复制代码</button></div><pre><code>${escapeHtml(text)}</code></pre></div>\n`
     },
     image({ href, text, title }) {
+      if (this.options.draftImageSrc && href === this.options.draftImageSrc) {
+        return '<img class="pasted-preview" alt="粘贴的图片">'
+      }
       return renderImage(href, text, title)
     },
     link({ href, title, tokens }) {
@@ -333,20 +336,28 @@ function renderMergedForward(value) {
   return { before, html: forward }
 }
 
-export function renderMessageMarkdown(value, mentions = {}) {
+export function renderMessageMarkdown(value, mentions = {}, draftImage = null) {
   const content = String(value ?? '').replace(/\r\n?/g, '\n')
   if (!content) return ''
   const { text, rows } = splitKeyboard(content)
-  const forwarded = renderMergedForward(text)
-  const renderedText = forwarded
-    ? `${forwarded.before ? markdown.parse(forwarded.before) : ''}${forwarded.html}`
-    : markdown.parse(text)
+  let renderedText
+  if (draftImage?.marker && draftImage.src.startsWith('blob:')) {
+    const preview = text.replace(draftImage.marker, `![粘贴的图片](${draftImage.src})`)
+    renderedText = markdown.parse(preview, { draftImageSrc: draftImage.src })
+  } else {
+    const forwarded = renderMergedForward(text)
+    renderedText = forwarded
+      ? `${forwarded.before ? markdown.parse(forwarded.before) : ''}${forwarded.html}`
+      : markdown.parse(text)
+  }
   const fragment = DOMPurify.sanitize(renderedText + renderKeyboard(rows), {
     RETURN_DOM_FRAGMENT: true,
     ADD_ATTR: ['target', 'loading', 'decoding', 'referrerpolicy', 'tabindex'],
     FORBID_TAGS: ['style', 'svg', 'math', 'form', 'iframe', 'object', 'embed'],
     FORBID_ATTR: ['style', 'id', 'name']
   })
+  // 只为当前草稿的本地预览设置对象 URL，历史消息仍只允许 HTTP(S) 图片。
+  if (draftImage) fragment.querySelector('img.pasted-preview')?.setAttribute('src', draftImage.src)
   fragment.querySelectorAll('[data-mention]').forEach((element) => {
     const id = element.dataset.mention
     element.textContent = `@${Object.hasOwn(mentions, id) ? mentions[id] : id}`

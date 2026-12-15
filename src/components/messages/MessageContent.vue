@@ -5,10 +5,11 @@ import { copyText } from '../../utils/clipboard'
 
 const props = defineProps({
   content: { type: String, default: '' },
-  mentions: { type: Object, default: () => ({}) }
+  mentions: { type: Object, default: () => ({}) },
+  draftImage: { type: Object, default: null }
 })
 const emit = defineEmits(['preview-image', 'media-load'])
-const html = computed(() => renderMessageMarkdown(props.content, props.mentions))
+const html = computed(() => renderMessageMarkdown(props.content, props.mentions, props.draftImage))
 const contentRoot = ref(null)
 const timers = new Set()
 

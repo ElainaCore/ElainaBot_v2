@@ -37,7 +37,7 @@ const msgType = ref('markdown')
 const msgText = ref('')
 const imgFile = ref(null)
 const mediaFile = ref(null)
-const pastedImage = ref(false)
+const pastedImage = ref(null)
 const markdownImageAvailable = ref(false)
 const imageThumb = ref(null)
 const sending = ref(false)
@@ -299,9 +299,16 @@ const timelineWindow = timeline.window
 const inbox = createMessageBuffer(messageKey)
 const shownKeys = computed(() => new Set(history.value.map(messageKey)))
 const isFiltering = computed(() => !!messageSearch.value.trim() || messageDirection.value !== 'all')
+const markerError = computed(() => {
+  const marker = pastedImage.value?.marker
+  if (!marker) return ''
+  const first = msgText.value.indexOf(marker)
+  if (first < 0) return '缺少图片标记'
+  return first === msgText.value.lastIndexOf(marker) ? '' : '图片标记重复'
+})
 const canSend = computed(() => {
   if (!current.value || sending.value) return false
-  if (pastedImage.value) return canSendPastedImage(msgType.value)
+  if (pastedImage.value) return !markerError.value && canSendPastedImage(msgType.value)
   if (msgType.value === 'ark') return buildArkKv().length > 0
   if (msgType.value === 'card') return Object.keys(buildCardContent()).length > 0
   return (
@@ -362,6 +369,10 @@ function canSendPastedImage(value) {
   return value === 'media' || (value === 'markdown' && markdownImageAvailable.value)
 }
 function selectMsgType(value) {
+  if (pastedImage.value && value !== msgType.value) {
+    if (value === 'media') removeImageMarker()
+    if (value === 'markdown') insertImageMarker(pastedImage.value.offset)
+  }
   msgType.value = value
   showPreview.value = false
   sendErr.value = ''
@@ -1509,11 +1520,66 @@ function onAuditLog(data) {
   }
 }
 
-function setImage(file, pasted = false) {
+// 切换到普通媒体时只保留配文，切回 Markdown 时恢复图片位置。
+function removeImageMarker() {
+  const image = pastedImage.value
+  if (!image?.marker) return
+  const index = msgText.value.indexOf(image.marker)
+  if (index >= 0) image.offset = index
+  msgText.value = msgText.value.replaceAll(image.marker, '')
+  image.marker = ''
+}
+
+// 光标可能落在旧标记内部，先换算为移除旧标记后的文本位置。
+function offsetWithoutMarker(position) {
+  const marker = pastedImage.value?.marker
+  if (!marker) return position
+  let offset = position
+  for (let i = msgText.value.indexOf(marker); i >= 0 && i < position; i = msgText.value.indexOf(marker, i + marker.length)) {
+    offset -= Math.min(marker.length, position - i)
+  }
+  return offset
+}
+
+function insertImageMarker(start, end = start) {
+  const image = pastedImage.value
+  let number = 1
+  while (msgText.value.includes(`【图片${number}】`)) number++
+  image.marker = `【图片${number}】`
+  image.offset = Math.min(start, msgText.value.length)
+  msgText.value = msgText.value.slice(0, image.offset) + image.marker + msgText.value.slice(end)
+  const caret = image.offset + image.marker.length
+  nextTick(() => {
+    editorRef.value?.focus()
+    editorRef.value?.setSelectionRange(caret, caret)
+  })
+}
+
+function moveImageMarker() {
+  const start = offsetWithoutMarker(editorRef.value.selectionStart)
+  removeImageMarker()
+  insertImageMarker(start)
+}
+
+// 退格或 Delete 碰到标记时整段删除，仍可通过附件栏重新放置图片。
+function selectMarkerForDeletion({ target, inputType, isComposing }) {
+  const marker = pastedImage.value?.marker
+  if (!marker || isComposing || !['deleteContentBackward', 'deleteContentForward'].includes(inputType)) return
+  const start = target.selectionStart
+  const end = target.selectionEnd
+  const at = target.value.indexOf(marker)
+  if (at < 0) return
+  const from = start === end && inputType === 'deleteContentBackward' ? start - 1 : start
+  const to = start === end && inputType === 'deleteContentForward' ? end + 1 : end
+  if (from < at + marker.length && to > at) {
+    target.setSelectionRange(Math.min(start, at), Math.max(end, at + marker.length))
+  }
+}
+
+function setImage(file) {
   clearImg()
   imgFile.value = file
   imgPreview.value = URL.createObjectURL(file)
-  pastedImage.value = pasted
   sendErr.value = ''
 }
 function onPaste(event) {
@@ -1526,10 +1592,14 @@ function onPaste(event) {
       ?.getAsFile()
   if (!file) return
   event.preventDefault()
+  const start = offsetWithoutMarker(event.target.selectionStart)
+  const end = offsetWithoutMarker(event.target.selectionEnd)
   if (!canSendPastedImage(msgType.value)) selectMsgType('media')
   mediaFileType.value = '1'
   clearMediaFile()
-  setImage(file, true)
+  setImage(file)
+  pastedImage.value = { offset: start, marker: '', src: imgPreview.value }
+  if (msgType.value === 'markdown') insertImageMarker(start, end)
 }
 function onImgSelect(e) {
   const file = e.target.files?.[0]
@@ -1537,11 +1607,12 @@ function onImgSelect(e) {
   e.target.value = ''
 }
 function clearImg() {
+  removeImageMarker()
   if (imgPreview.value) URL.revokeObjectURL(imgPreview.value)
   if (pastedImage.value) sendErr.value = ''
   imgFile.value = null
   imgPreview.value = ''
-  pastedImage.value = false
+  pastedImage.value = null
 }
 function onMediaSelect(e) {
   const f = e.target.files?.[0]
@@ -1614,6 +1685,7 @@ async function sendMsg() {
         if (_unmounted || selection !== _selectId) return
       }
       fd.append('image', imgFile.value)
+      fd.append('image_marker', pastedImage.value.marker)
       if (thumb?.naturalWidth) {
         fd.append('image_width', thumb.naturalWidth)
         fd.append('image_height', thumb.naturalHeight)
@@ -2345,6 +2417,7 @@ onUnmounted(() => {
                         :class="{ active: showPreview }"
                         type="button"
                         :aria-pressed="showPreview"
+                        :disabled="!!markerError"
                         @click="showPreview = !showPreview"
                       >
                         <SvgIcon :name="showPreview ? 'edit' : 'eye'" :size="14" />
@@ -2440,10 +2513,10 @@ onUnmounted(() => {
                         v-if="msgText.trim()"
                         :content="msgText"
                         :mentions="mentionNicks"
+                        :draft-image="pastedImage"
                         @preview-image="previewImg"
                       />
-                      <img v-if="pastedImage" class="pasted-preview" :src="imgPreview" alt="粘贴的图片" />
-                      <div v-if="!msgText.trim() && !pastedImage" class="preview-empty">
+                      <div v-else class="preview-empty">
                         <SvgIcon name="eye" :size="20" />
                         <span>输入内容后，在这里查看排版效果</span>
                       </div>
@@ -2463,6 +2536,7 @@ onUnmounted(() => {
                       "
                       :placeholder="placeholder"
                       rows="1"
+                      @beforeinput="selectMarkerForDeletion"
                       @paste="onPaste"
                       @keydown="onKeydown"
                     />
@@ -2470,7 +2544,13 @@ onUnmounted(() => {
                   <div v-if="imgFile || mediaFile" v-show="!showPreview" class="attachment-row">
                     <div v-if="imgFile" class="attachment-chip">
                       <img ref="imageThumb" :key="imgPreview" :src="imgPreview" alt="待发送的图片" />
-                      <span v-if="pastedImage && !markdownImageAvailable" role="status">QQ 分片图床不可用，仅支持媒体发送</span>
+                      <template v-if="pastedImage?.marker">
+                        <span role="status" :class="{ 'marker-error': markerError }">{{ markerError || pastedImage.marker }}</span>
+                        <button type="button" class="move-marker" :disabled="sending" @mousedown.prevent @click="moveImageMarker">
+                          {{ markerError ? '在光标处重设标记' : '移到光标处' }}
+                        </button>
+                      </template>
+                      <span v-else-if="pastedImage && !markdownImageAvailable" role="status">QQ 分片图床不可用，仅支持媒体发送</span>
                       <span v-else>{{ imgFile.name }}</span>
                       <button type="button" class="icon-button" :disabled="sending" aria-label="移除待发送图片" @click="clearImg">
                         <SvgIcon name="x" :size="14" />
