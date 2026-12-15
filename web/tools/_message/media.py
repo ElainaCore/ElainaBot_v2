@@ -2,7 +2,43 @@
 
 import base64
 import json
+import logging
 import random
+
+from core.message import media
+from web.tools._message import shared
+
+log = logging.getLogger('ElainaBot.web.message')
+
+
+def _markdown_image_uploader():
+    """每次查询当前实例，允许面板运行期间卸载或重载图床模块。"""
+    manager = getattr(shared._bot_manager, 'module_manager', None)
+    hosting = manager.get('image_hosting') if manager else None
+    available = getattr(hosting, 'is_qq_file_available', None)
+    upload = getattr(hosting, 'upload_qq_file', None)
+    return upload if callable(upload) and callable(available) and available() else None
+
+
+async def _upload_markdown_image(upload, sender, image, filename, chat_type, chat_id, fields):
+    """只使用当前机器人和会话的 QQ 分片直链，不回退到其他图床。"""
+    # 浏览器预览能提供尺寸，框架精简安装时可能没有 Pillow。
+    width, height = fields.get('image_width', ''), fields.get('image_height', '')
+    if all(len(n) <= 6 and n.isdecimal() and int(n) > 0 for n in (width, height)):
+        size = f'#{int(width)}px #{int(height)}px'
+    else:
+        info = await sender.get_image_size(image)
+        size = info['px'] if info else ''
+    try:
+        result = await upload(image, file_type=1, file_name=filename, sender=sender, target_type=chat_type, target_id=chat_id)
+    except Exception:
+        log.exception('消息图片分片上传失败')
+        return None
+    url = result.get('url') if isinstance(result, dict) and result.get('success') else None
+    if not isinstance(url, str) or not url.startswith(('https://', 'http://')):
+        return None
+    return f'![图片 {size}]({url})' if size else f'![图片]({url})'
+
 
 # ==================== 辅助: 富媒体 ====================
 
@@ -62,52 +98,31 @@ async def _send_media_url(sender, url, *, file_type=1, group_id=None, user_id=No
     return ok, data, payload
 
 
-async def _send_media_bytes(sender, file_bytes, *, file_type=1, file_name='', group_id=None, user_id=None, msg_id='', event_id='', message_reference_id=''):
+async def _send_media_bytes(sender, file_bytes, *, file_type=1, file_name='', content='', group_id=None, user_id=None, msg_id='', event_id='', message_reference_id=''):
     """上传文件 bytes 并发送富媒体"""
     if not file_bytes:
         return False, {'message': '文件数据为空'}, {}
     upload_ep, _ = _media_endpoints(group_id, user_id)
-    upload_payload = {
-        'srv_send_msg': False,
-        'file_type': file_type,
-        'file_data': base64.b64encode(file_bytes).decode(),
-    }
-    if file_name:
-        upload_payload['file_name'] = file_name
-    ok, resp = await sender.post_json(upload_ep, upload_payload)
-    if not ok:
-        return False, resp, upload_payload
-    file_info = resp.get('file_info')
-    if not file_info:
-        return False, {'message': '上传失败: 无 file_info'}, upload_payload
+    if file_type == 1 and len(file_bytes) > media.CHUNK_THRESHOLD:
+        # 大截图也只取普通媒体的 file_info，不依赖图床模块。
+        file_info = await media.upload_media_bytes(sender, bytes(file_bytes), file_type, upload_ep, file_name=file_name)
+        if not file_info:
+            return False, {'message': '图片分片上传失败'}, {}
+    else:
+        upload_payload = {
+            'srv_send_msg': False,
+            'file_type': file_type,
+            'file_data': base64.b64encode(file_bytes).decode(),
+        }
+        if file_name:
+            upload_payload['file_name'] = file_name
+        ok, resp = await sender.post_json(upload_ep, upload_payload)
+        if not ok:
+            return False, resp, upload_payload
+        file_info = resp.get('file_info')
+        if not file_info:
+            return False, {'message': '上传失败: 无 file_info'}, upload_payload
     return await _web_send_media(
-        sender,
-        file_info=file_info,
-        group_id=group_id,
-        user_id=user_id,
-        msg_id=msg_id,
-        event_id=event_id,
-        message_reference_id=message_reference_id,
-    )
-
-
-async def _send_text_with_image(sender, content, image_bytes, *, group_id=None, user_id=None, msg_id='', event_id='', message_reference_id=''):
-    """上传图片 bytes 并发送"""
-    if not image_bytes:
-        return False, {'message': '图片数据为空'}, {}
-    upload_ep, _ = _media_endpoints(group_id, user_id)
-    upload_payload = {
-        'srv_send_msg': False,
-        'file_type': 1,
-        'file_data': base64.b64encode(image_bytes).decode(),
-    }
-    ok, resp = await sender.post_json(upload_ep, upload_payload)
-    if not ok:
-        return False, resp, upload_payload
-    file_info = resp.get('file_info')
-    if not file_info:
-        return False, {'message': '上传失败: 无 file_info'}, upload_payload
-    ok, data, payload = await _web_send_media(
         sender,
         file_info=file_info,
         content=content,
@@ -117,7 +132,6 @@ async def _send_text_with_image(sender, content, image_bytes, *, group_id=None, 
         event_id=event_id,
         message_reference_id=message_reference_id,
     )
-    return ok, data, payload
 
 
 # ==================== 辅助: ARK / 卡片 ====================

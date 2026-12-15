@@ -11,6 +11,8 @@ log = logging.getLogger('ElainaBot.web.message')
 
 def _build_display(msg_type, content, image_data, media_file_type, ark_template_id, media_label='', card_type='tuwen'):
     """构建日志显示内容"""
+    if media_label and (image_data or msg_type == 'media'):
+        return f'{content}\n{media_label}' if content else media_label
     if msg_type == 'media':
         type_names = {1: '图片', 2: '视频', 3: '语音', 4: '文件'}
         return f'[{type_names.get(media_file_type, "?")}] {content}'
@@ -20,8 +22,6 @@ def _build_display(msg_type, content, image_data, media_file_type, ark_template_
         return f'[卡片:{card_type}] {content[:200]}'
     if msg_type == 'markdown':
         return f'[Markdown] {content[:200]}'
-    if image_data and media_label:
-        return f'{content[:200]}\n{media_label}' if content else media_label
     return content[:200]
 
 

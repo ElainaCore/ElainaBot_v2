@@ -24,7 +24,14 @@ from web.tools._message.log_utils import (
     _build_display,
     _log_sent_message,
 )
-from web.tools._message.media import _send_ark, _send_card, _send_media_bytes, _send_media_url, _send_text_with_image
+from web.tools._message.media import (
+    _markdown_image_uploader,
+    _send_ark,
+    _send_card,
+    _send_media_bytes,
+    _send_media_url,
+    _upload_markdown_image,
+)
 from web.tools._message.query import (
     _fill_chat_previews_sync,
     query_chats_page,
@@ -184,6 +191,7 @@ async def handle_get_chats(request: web.Request):
                 'page': page,
                 'page_size': page_size,
                 'indexing': indexing,
+                'markdown_image_available': _markdown_image_uploader() is not None,
             },
         }
     )
@@ -325,19 +333,19 @@ async def handle_send_message(request: web.Request):
 
     try:
         # 支持 multipart/form-data 和 JSON
+        image_data = media_data = None
+        image_name = media_name = ''
         if request.content_type and 'multipart' in request.content_type:
             reader = await request.multipart()
             fields = {}
-            image_data = None
-            media_data = None
-            media_name = ''
             while True:
                 part = cast(BodyPartReader, await reader.next())
                 if part is None:
                     break
                 name = part.name
                 if name == 'image':
-                    image_data = await part.read()
+                    image_data = bytes(await part.read())
+                    image_name = part.filename or 'image.png'
                 elif name == 'media':
                     media_data = await part.read()
                     media_name = part.filename or ''
@@ -345,9 +353,6 @@ async def handle_send_message(request: web.Request):
                     fields[name] = (await part.read()).decode('utf-8', errors='replace')
         else:
             fields = await request.json()
-            image_data = None
-            media_data = None
-            media_name = ''
 
         chat_type = fields.get('chat_type', '')
         chat_id = fields.get('chat_id', '')
@@ -365,6 +370,12 @@ async def handle_send_message(request: web.Request):
 
         if not chat_type or not chat_id:
             return web.json_response({'success': False, 'message': '缺少 chat_type/chat_id'}, status=400)
+        if image_data is not None and not image_data:
+            return error('图片数据为空')
+        if media_data is not None and not media_data:
+            return error('媒体文件为空')
+        if (image_data and msg_type not in ('text', 'markdown')) or (media_data and msg_type != 'media'):
+            return error('附件与消息类型不匹配')
         if not content and not image_data and not media_data and msg_type != 'ark':
             return web.json_response({'success': False, 'message': '消息内容为空'}, status=400)
 
@@ -400,15 +411,27 @@ async def handle_send_message(request: web.Request):
         gid = chat_id if is_group else None
         uid = chat_id if not is_group else None
 
+        if msg_type == 'markdown' and image_data:
+            upload = _markdown_image_uploader()
+            if upload is None:
+                return error('QQ 分片图床不可用，请使用媒体发送图片', data={'markdown_image_available': False})
+            image_md = await _upload_markdown_image(upload, sender, image_data, image_name, chat_type, chat_id, fields)
+            if not image_md:
+                return error('图片分片上传失败，请重试或切换到媒体发送', status=502)
+            content = f'{content}\n{image_md}' if content else image_md
+
         # 发送 — sender.send_to_* 内部已记录日志, 其余路径需手动记录
         need_log = True
         send_payload = {}
         if msg_type == 'media' and media_data:
+            # 旧版面板随文件把配文放在 content，只有未上传文件时 content 才是媒体 URL。
+            content = fields.get('caption', content).strip()
             ok, data, send_payload = await _send_media_bytes(
                 sender,
                 media_data,
                 file_type=media_file_type,
                 file_name=media_name,
+                content=content,
                 group_id=gid,
                 user_id=uid,
                 msg_id=msg_id,
@@ -449,10 +472,10 @@ async def handle_send_message(request: web.Request):
                 message_reference_id=message_reference_id,
             )
         elif msg_type == 'text' and image_data:
-            ok, data, send_payload = await _send_text_with_image(
+            ok, data, send_payload = await _send_media_bytes(
                 sender,
-                content,
                 image_data,
+                content=content,
                 group_id=gid,
                 user_id=uid,
                 msg_id=msg_id,
@@ -482,7 +505,7 @@ async def handle_send_message(request: web.Request):
                     media_label = await sender._save_media(media_data, media_file_type)
                 display = _build_display(
                     msg_type,
-                    content or media_label or media_name,
+                    content,
                     image_data,
                     media_file_type,
                     ark_template_id,
