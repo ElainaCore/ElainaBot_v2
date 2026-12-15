@@ -359,6 +359,7 @@ async def handle_send_message(request: web.Request):
         appid = fields.get('appid', '')
         msg_type = fields.get('msg_type', 'text')
         content = fields.get('content', '').strip()
+        image_marker = fields.get('image_marker')
         msg_id = fields.get('msg_id', '')
         send_mode = fields.get('send_mode', 'default') or 'default'
         custom_id = fields.get('custom_id', '').strip()
@@ -376,6 +377,11 @@ async def handle_send_message(request: web.Request):
             return error('媒体文件为空')
         if (image_data and msg_type not in ('text', 'markdown')) or (media_data and msg_type != 'media'):
             return error('附件与消息类型不匹配')
+        if image_marker is not None:
+            if msg_type != 'markdown' or not image_data:
+                return error('图片标记需要对应的 Markdown 图片附件')
+            if not image_marker or content.count(image_marker) != 1:
+                return error('请在正文中保留一个图片标记')
         if not content and not image_data and not media_data and msg_type != 'ark':
             return web.json_response({'success': False, 'message': '消息内容为空'}, status=400)
 
@@ -418,7 +424,13 @@ async def handle_send_message(request: web.Request):
             image_md = await _upload_markdown_image(upload, sender, image_data, image_name, chat_type, chat_id, fields)
             if not image_md:
                 return error('图片分片上传失败，请重试或切换到媒体发送', status=502)
-            content = f'{content}\n{image_md}' if content else image_md
+            if image_marker:
+                content = content.replace(image_marker, image_md, 1)
+            elif content:
+                # 兼容未传入图片标记的旧版面板。
+                content += f'\n{image_md}'
+            else:
+                content = image_md
 
         # 发送 — sender.send_to_* 内部已记录日志, 其余路径需手动记录
         need_log = True
