@@ -4,7 +4,6 @@ import json
 import logging
 
 import web.ws as _ws
-from core.base.logger import FRAMEWORK, report_error, report_error_raw
 from core.message.response import extract_message_id, extract_reference_id
 
 log = logging.getLogger('ElainaBot.web.message')
@@ -77,31 +76,3 @@ def _log_sent_message(bot, chat_type, chat_id, display, bot_appid, bot_name, bot
         )
     except Exception as e:
         log.debug(f'面板日志推送失败: {e}')
-
-
-def _log_send_error(bot, msg_type, chat_type, chat_id, send_payload, api_resp, bot_appid, msg_id=''):
-    """发送失败写报错数据库 (content=原始消息, traceback=API 响应, context=载荷)"""
-    report_error_raw(
-        FRAMEWORK,
-        'Web消息发送',
-        content=f'[WebPanel] chat_type={chat_type} chat_id={chat_id} msg_id={msg_id}',
-        tb=json.dumps(api_resp, ensure_ascii=False, default=str)[:2000] if api_resp else '',
-        context=json.dumps(send_payload, ensure_ascii=False, default=str)[:2000] if send_payload else '',
-        appid=bot_appid,
-    )
-
-
-def _log_upload_error(sender, endpoint, resp_data, detail=''):
-    """上传失败 → 写报错数据库"""
-    err_msg = resp_data.get('message', '') if isinstance(resp_data, dict) else str(resp_data)
-    err_code = resp_data.get('code', '') if isinstance(resp_data, dict) else ''
-    report_error(
-        FRAMEWORK,
-        'Web媒体上传',
-        f'上传失败 {detail} → {err_code}: {err_msg}',
-        context={
-            'appid': getattr(sender, '_appid', ''),
-            'endpoint': endpoint,
-            'api_response': json.dumps(resp_data, ensure_ascii=False, default=str)[:1000] if resp_data else '',
-        },
-    )

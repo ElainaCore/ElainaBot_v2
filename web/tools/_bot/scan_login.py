@@ -10,12 +10,12 @@ import socket
 import time
 from collections.abc import Sequence
 from http.cookies import BaseCookie, CookieError, Morsel, SimpleCookie
-from typing import Any, cast
 from urllib.parse import quote
 
 import aiohttp
 from yarl import URL
 
+from core.network.api_errors import is_api_error, report_api_error
 from web.tools._bot.qq_http import _TIMEOUT, dashboard_credentials_ready, decode_body
 
 _PT_APPID = '1600001541'
@@ -32,6 +32,25 @@ _PT_JS_VERSION = 'b515fdc3'
 _PTUICB_RE = re.compile(r"ptuiCB\((.*)\)", re.S)
 _PTUI_VERSION_RE = re.compile(r'ptui_version:encodeURIComponent\("([^"]+)"\)')
 _PT_JS_VERSION_RE = re.compile(r'/monorepo/([^/"]+)')
+
+
+async def _login_json(response) -> dict:
+    """登录接口只有顶层错误码表示失败，data.code 还包含等待扫码等正常状态。"""
+    status = getattr(response, 'status', None)
+
+    def record(error):
+        report_api_error(getattr(response, 'method', ''), getattr(response, 'url', '扫码登录'), error, status=status, module='QQ 开放平台')
+
+    try:
+        data = json.loads(decode_body(await response.read()))
+        if not isinstance(data, dict):
+            raise ValueError('登录接口响应必须为 JSON 对象')
+    except ValueError:
+        record({'message': '登录接口响应不是有效的 JSON 对象'})
+        raise
+    if (status is not None and status >= 400) or is_api_error(data):
+        record(data)
+    return data
 
 
 def _pt_hash33(s: str) -> int:
@@ -227,7 +246,7 @@ class QQScanLogin:
             f'{_LITE_BASE}/lite/create_session',
             headers={'Referer': 'https://q.qq.com/'},
         ) as r:
-            j = json.loads(decode_body(await r.read()))
+            j = await _login_json(r)
         self.session_id = (j.get('data') or {}).get('session_id', '')
         if not self.session_id:
             self.status = 'failed'
@@ -294,7 +313,7 @@ class QQScanLogin:
             params={'session_id': self.session_id},
             headers={'Referer': f'{_LITE_BASE}/'},
         ) as r:
-            return cast(dict[Any, Any], json.loads(decode_body(await r.read())))
+            return await _login_json(r)
 
     async def _poll_mobile(self) -> dict:
         if time.time() - self.created >= self.TTL:
@@ -369,6 +388,7 @@ class QQScanLogin:
                 elif code == '68':
                     self.status = 'rejected'
                 else:
+                    report_api_error('GET', f'{_PT_SSL}/ptqrlogin', {'code': code, 'msg': pt['msg']}, status=getattr(r, 'status', None), module='QQ 开放平台')
                     self.status = 'waiting'
         except Exception as e:
             self.status = 'failed'
@@ -406,7 +426,7 @@ class QQScanLogin:
                 json={'session_id': self.session_id, 'developer_id': '', 'login_status': 1},
                 headers=qhdr,
             ) as r:
-                confirming = json.loads(decode_body(await r.read()))
+                confirming = await _login_json(r)
             if confirming.get('retcode') != 0:
                 self.status = 'failed'
                 self.error = confirming.get('msg') or '更新登录状态失败'
@@ -416,7 +436,7 @@ class QQScanLogin:
                 json={},
                 headers=qhdr,
             ) as r:
-                dj = json.loads(decode_body(await r.read()))
+                dj = await _login_json(r)
             if dj.get('retcode') != 0:
                 self.status = 'failed'
                 self.error = dj.get('msg') or '获取开发者主体失败'
@@ -446,7 +466,7 @@ class QQScanLogin:
                 json={'session_id': self.session_id, 'developer_id': developer_id, 'login_status': 2},
                 headers=qhdr,
             ) as r:
-                wr = json.loads(decode_body(await r.read()))
+                wr = await _login_json(r)
             if wr.get('retcode') != 0:
                 self.status = 'failed'
                 self.error = wr.get('msg') or '选择开发者主体失败'

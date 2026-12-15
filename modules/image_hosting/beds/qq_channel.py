@@ -2,6 +2,8 @@
 
 import hashlib
 
+from core.network.api_errors import read_qq_json, report_http_error
+
 from ._common import BaseBed, detect_mime, run_sync
 
 
@@ -43,23 +45,25 @@ class Bed(BaseBed):
         if not access_token:
             return (False, '获取 access_token 失败')
 
-        return await run_sync(self._upload_sync, image_data, channel_id, access_token, token_manager.api_base)
+        return await run_sync(self._upload_sync, image_data, channel_id, access_token, token_manager.api_base, getattr(token_manager, 'appid', ''))
 
-    def _upload_sync(self, image_data, channel_id, access_token, api_base):
+    def _upload_sync(self, image_data, channel_id, access_token, api_base, appid=''):
         try:
             import httpx
 
             mime_type = detect_mime(image_data)
             ext = mime_type.split('/')[-1] if '/' in mime_type else 'jpg'
+            endpoint = f'/channels/{channel_id}/messages'
             response = httpx.post(
-                f'{api_base}/channels/{channel_id}/messages',
+                f'{api_base}{endpoint}',
                 files={'file_image': (f'image.{ext}', image_data, mime_type)},
                 data={'msg_id': '1'},
                 headers={'Authorization': f'QQBot {access_token}'},
                 timeout=30)
             if not 200 <= response.status_code < 300:
+                report_http_error(response, 'POST', endpoint, appid)
                 return (False, f'QQ频道上传失败 (HTTP {response.status_code})')
-            result = response.json()
+            result = read_qq_json(response, 'POST', endpoint, appid, required='id')
             if not isinstance(result, dict):
                 return (False, 'QQ频道上传响应格式错误')
             for key in ('code', 'err_code'):

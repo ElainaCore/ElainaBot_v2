@@ -1,7 +1,9 @@
 """HTTP 服务器管理 — aiohttp 启动/关闭/Web面板挂载"""
 
 import asyncio
+import contextlib
 import errno
+import json
 import logging
 import os
 import socket
@@ -14,8 +16,51 @@ from aiohttp.web import AppRunner, TCPSite
 
 from core.base.config import cfg
 from core.base.restart import RESTART_RECOVERY_ENV
+from core.network.api_errors import collect_api_errors, error_message, is_api_error, report_api_error
 
 log = logging.getLogger('ElainaBot.http_server')
+
+
+def _record_response_error(request, response, seen):
+    status = response.status
+    body = getattr(response, 'body', None)
+    is_json = response.content_type == 'application/json' or response.content_type.endswith('+json')
+    # 正常 Webhook 中的 code 是交互应答。文件和显式成功的面板响应无需再次解码。
+    if status < 400 and (
+        request.path == '/' or not is_json or not isinstance(body, bytes)
+        or body.startswith(b'{"success": true')
+    ):
+        return
+    data = None
+    if is_json and isinstance(body, bytes):
+        with contextlib.suppress(ValueError, RecursionError):
+            data = json.loads(body)
+    if status < 400 and not is_api_error(data):
+        return
+    if data is None:
+        text = body[:4096].decode(errors='replace') if isinstance(body, bytes) and response.content_type.startswith('text/') else ''
+        data = {'message': text or response.reason}
+    if error_message(data) in seen:
+        return
+    appid = request.headers.get('X-Bot-Appid') or request.query.get('appid', '')
+    report_api_error(request.method, request.path, data, appid=appid, status=status, module='Webhook' if request.path == '/' else 'Web 接口')
+
+
+@web.middleware
+async def _api_error_middleware(request, handler):
+    if request.path not in ('/', '/health', '/ws/panel') and not request.path.startswith('/api/'):
+        return await handler(request)
+    with collect_api_errors() as seen:
+        try:
+            response = await handler(request)
+        except web.HTTPException as exc:
+            _record_response_error(request, exc, seen)
+            raise
+        except Exception as exc:
+            report_api_error(request.method, request.path, {'message': str(exc) or type(exc).__name__}, status=500, module='Web 接口')
+            raise
+    _record_response_error(request, response, seen)
+    return response
 
 
 def _panel_hosts(host: str) -> list[str]:
@@ -85,7 +130,7 @@ class HttpServer:
 
     def init_app(self) -> web.Application:
         """初始化 aiohttp Application (仅注册核心路由, Web 面板需在 bot_registry 就绪后调用 mount_web_panel)"""
-        self._app = web.Application(client_max_size=20 * 1024 * 1024)
+        self._app = web.Application(client_max_size=20 * 1024 * 1024, middlewares=[_api_error_middleware])
         assert self._app is not None
         self._app.router.add_post('/', self._bot_manager._handle_webhook)
         self._app.router.add_get('/health', self._bot_manager._handle_health)

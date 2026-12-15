@@ -18,6 +18,7 @@ from core.base.tasks import spawn
 from core.message.event import Event
 from core.module.connection_status import ConnectionCapabilities, ConnectionStatusManager
 from core.network._ws_overflow import WSOverflow
+from core.network.api_errors import read_qq_json
 
 log = get_logger(SERVICE, 'WebSocket')
 
@@ -723,7 +724,7 @@ class WSClient:
         token = await self._tm.get_token()
         client = await self._tm.get_client()
         resp = await client.get(url, headers={'Authorization': f'QQBot {token}'})
-        data = resp.json()
+        data = read_qq_json(resp, 'GET', url, self._appid, required='url')
         self._gateway_url = data.get('url', '')
         if not self._gateway_url:
             raise RuntimeError(f'获取网关失败: {data}')

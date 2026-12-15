@@ -10,7 +10,6 @@ from weakref import WeakValueDictionary
 
 from core.base.cache import ExpiringCache
 from core.base.config import cfg
-from core.base.logger import FRAMEWORK, report_error_raw
 from core.base.metrics import counter
 from core.message import bot_openid
 from core.message._http import (
@@ -21,8 +20,8 @@ from core.message._http import (
     MSG_TYPE_TEXT,
     _HttpMixin,
     _is_no_friend,
-    _is_violation,
     _msg_seq,
+    _send_log_context,
     log,
 )
 from core.message._material import _MaterialMixin
@@ -322,11 +321,9 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
                 _set_msg_or_event_id(payload, event)
             if is_wakeup:
                 payload['is_wakeup'] = True
-            ok, data = await self.post_json(endpoint, payload)
+            with _send_log_context('私聊流式消息', payload):
+                ok, data = await self.post_json(endpoint, payload)
             if not ok:
-                self._report_send_error(
-                    f'私聊流式消息发送失败: {endpoint}', data, payload,
-                )
                 raise RuntimeError(
                     data.get('message', '私聊流式消息发送失败')
                     if isinstance(data, dict) else str(data)
@@ -527,22 +524,12 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
             skip_suffix=skip_suffix,
             **kwargs,
         )
-        ok, data = await self.post_json(endpoint, payload)
+        with _send_log_context('主动消息', payload):
+            ok, data = await self.post_json(endpoint, payload)
         if ok:
             self._log_push(endpoint, payload, content, data)
         else:
-            # 违规拦截: 先给插件机会重发其他内容, 补救成功则不写报错日志
-            remedied = await self._handle_send_failure(endpoint, data)
-            if not (_is_violation(data) and remedied):
-                err_code = data.get('code', '') if isinstance(data, dict) else ''
-                err_msg = data.get('message', str(data)) if isinstance(data, dict) else str(data)
-                report_error_raw(
-                    FRAMEWORK,
-                    '主动消息',
-                    content=f'主动消息发送失败 [{err_code}] {err_msg}',
-                    tb=f'endpoint: {endpoint}\npayload: {json.dumps(payload, ensure_ascii=False, default=str)[:500]}',
-                    appid=self._appid,
-                )
+            await self._handle_send_failure(endpoint, data)
         return ok, data, payload
 
     async def send_to_channel(self, channel_id, content=None, *, msg_id=None, buttons=None, **kwargs):
@@ -626,19 +613,9 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
         template = event.recall_endpoint
         if not template:
             return False
-        success, error = await self.delete(template.format(message_id=mid))
-        if not success:
-            # 异步回调可能已退出；用摘要与原回复或其他撤回失败关联。
-            details = {
-                'handler': getattr(event, '_reply_plugin_name', '') or '未知',
-                'message_id': str(mid),
-            }
-            if isinstance(error, dict):
-                for key in ('code', 'err_code'):
-                    value = error.get(key)
-                    if isinstance(value, (str, int)) and re.fullmatch(r'-?[0-9]{1,10}', str(value)):
-                        details[key] = value
-            report_error_raw(FRAMEWORK, '消息撤回', content='消息撤回失败', context=details, appid=self._appid)
+        details = {'handler': getattr(event, '_reply_plugin_name', '') or '未知', 'message_id': str(mid)}
+        with _send_log_context('消息撤回', details):
+            success, _ = await self.delete(template.format(message_id=mid))
         return success
 
     # ==================== 工具 ====================
@@ -1345,7 +1322,7 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
 
     async def get_image_size(self, image_input):
         client = await self._ensure_client()
-        return await _get_image_size(client, image_input)
+        return await _get_image_size(client, image_input, appid=self._appid)
 
     async def upload_media(self, event, file_bytes, file_type, *, file_name=None):
         endpoint = event.media_upload_endpoint

@@ -116,11 +116,8 @@ class BotInstance:
     async def _fetch_bot_name(self):
         """通过 GET /users/@me 获取机器人昵称"""
         try:
-            token = await self.token_manager.get_token()
-            client = await self.token_manager.get_client()
-            resp = await client.get('/users/@me', headers={'Authorization': f'QQBot {token}'})
-            if resp.status_code == 200:
-                data = resp.json()
+            data = await self.token_manager.get_bot_profile()
+            if data:
                 name = data.get('username', '')
                 self.bot_id = data.get('id', '')
                 self.avatar_url = data.get('avatar', '')

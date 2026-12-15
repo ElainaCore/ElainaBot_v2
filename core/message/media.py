@@ -12,6 +12,7 @@ from pathlib import Path
 
 from core.base.logger import FRAMEWORK, get_logger
 from core.base.tasks import finish_in_thread
+from core.network.api_errors import report_http_error
 
 log = get_logger(FRAMEWORK, '媒体上传')
 
@@ -275,6 +276,7 @@ async def chunked_upload(sender, file_path, file_type, endpoint, *, file_name=No
                     timeout=300.0,
                 )
                 if resp.status_code >= 400:
+                    report_http_error(resp, 'PUT', '媒体分片上传', sender._appid)
                     raise Exception(f'PUT {resp.status_code}')
                 break
             except Exception:
@@ -348,7 +350,7 @@ def _img_size(img):
     return {'width': w, 'height': h, 'px': f'#{w}px #{h}px'}
 
 
-async def get_image_size(client, image_input):
+async def get_image_size(client, image_input, *, appid=''):
     """获取图片尺寸 (支持 bytes/URL/路径)"""
     try:
         import io
@@ -364,6 +366,8 @@ async def get_image_size(client, image_input):
         # URL → 下载头部
         if isinstance(image_input, str):
             resp = await client.get(image_input, headers={'Range': 'bytes=0-65535'})
+            if resp.status_code >= 400:
+                report_http_error(resp, 'GET', image_input, appid)
             image_input = resp.content
         # bytes → 解析
         if isinstance(image_input, bytes):

@@ -13,7 +13,7 @@ from web.tools._market.shared import (
     _ranked_mirror_urls,
 )
 from web.tools._updater.mirror import get_fast_mirrors
-from web.tools._updater.shared import _build_mirror_url
+from web.tools._updater.shared import _build_mirror_url, report_download_error
 
 log = logging.getLogger('ElainaBot.web.market')
 
@@ -31,6 +31,8 @@ async def _try_fetch_json(session, urls, headers, timeout):
                     body = await resp.read()
                     if body[:1] in (b'[', b'{'):
                         return json.loads(body)
+                else:
+                    await report_download_error(resp, url, '插件市场')
         except Exception as e:
             log.debug(f'镜像请求失败 {url}: {e}')
             continue
@@ -98,6 +100,7 @@ async def _fetch_once(session, url, timeout):
         ) as resp:
             if resp.status == 200:
                 return await resp.read()
+            await report_download_error(resp, url, '插件市场')
     except Exception as e:
         log.debug(f'下载失败 {url}: {e}')
     return None

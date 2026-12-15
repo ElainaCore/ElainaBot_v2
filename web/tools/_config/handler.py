@@ -228,11 +228,7 @@ async def _fetch_bot_profile(appid: str, secret: str) -> dict:
     profile = {'name': '', 'robot_qq': ''}
     manager = TokenManager(appid, secret)
     try:
-        await manager.ensure_token()
-        response = await (await manager.get_client()).get(
-            '/users/@me', headers={'Authorization': manager.authorization}
-        )
-        data = response.json() if response.status_code == 200 else {}
+        data = await manager.get_bot_profile()
     finally:
         await manager.close()
     if not isinstance(data, dict):

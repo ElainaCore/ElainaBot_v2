@@ -22,7 +22,6 @@ from web.tools._bots import iter_bots
 from web.tools._message.history import compact_reference, query_page, query_raw, query_reply_id
 from web.tools._message.log_utils import (
     _build_display,
-    _log_send_error,
     _log_sent_message,
 )
 from web.tools._message.media import _send_ark, _send_card, _send_media_bytes, _send_media_url, _send_text_with_image
@@ -493,7 +492,6 @@ async def handle_send_message(request: web.Request):
                 _log_sent_message(bot, chat_type, chat_id, display, bot_appid, bot_name, bot_qq, send_payload, data)
             return web.json_response({'success': True, 'message': '发送成功'})
         err_msg = data.get('message', '发送失败') if isinstance(data, dict) else str(data)
-        _log_send_error(bot, msg_type, chat_type, chat_id, send_payload, data, bot_appid, msg_id)
         return web.json_response({'success': False, 'message': err_msg})
 
     except Exception as e:

@@ -8,6 +8,7 @@ from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 from core.message._http import _describe_exception
+from core.network.api_errors import report_api_error, report_http_error
 
 MAX_IMAGE_SIZE = 10 * 1024 * 1024
 MAX_MEDIA_IMAGES = 100
@@ -162,8 +163,11 @@ class _MaterialMixin:
             # COS 接收二进制并可能返回空正文；直传不经过附加 QQBot 鉴权和解析 JSON 的 _request。
             response = await client.put(url, content=image, headers={'Content-Type': content_type}, timeout=60)
         except Exception as exc:
-            return None, _describe_exception(exc, 'PUT', '素材图片直传')
+            error = _describe_exception(exc, 'PUT', '素材图片直传')
+            report_api_error('PUT', '素材图片直传', error, appid=self._appid)
+            return None, error
         if not 200 <= response.status_code < 300:
+            report_http_error(response, 'PUT', '素材图片直传', self._appid)
             return None, {'code': response.status_code, 'message': f'素材图片直传失败 (HTTP {response.status_code})'}
         etag = response.headers.get('ETag', response.headers.get('etag', ''))
         if etag and str(etag).strip('"').lower() != md5:

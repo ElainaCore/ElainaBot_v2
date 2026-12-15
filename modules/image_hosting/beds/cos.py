@@ -4,6 +4,8 @@ import os
 from datetime import datetime
 from io import BytesIO
 
+from core.network.api_errors import report_api_error
+
 from ._common import (
     DIM_PATTERN,
     BaseBed,
@@ -116,6 +118,7 @@ class Bed(BaseBed):
                 'px': f'#{dim[0]}px #{dim[1]}px',
             }
         except Exception as e:
+            report_api_error('PUT', '上传对象', {'message': str(e)}, module='COS 图床')
             log.error(f"COS 上传失败: {e}")
             return (False, str(e))
 
@@ -130,6 +133,7 @@ class Bed(BaseBed):
                 Bucket=self._cfg['bucket_name'], Key=cos_key)
             return True
         except Exception as e:
+            report_api_error('DELETE', '删除对象', {'message': str(e)}, module='COS 图床')
             log.warning(f"COS 删除失败 [{cos_key}]: {e}")
             return False
 

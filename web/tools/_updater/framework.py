@@ -34,6 +34,7 @@ from web.tools._updater.shared import (
     _build_mirror_url,
     _load_mirror_cache,
     log,
+    report_download_error,
 )
 from web.tools._zipsafe import remove_path, safe_extractall
 
@@ -201,6 +202,8 @@ class FrameworkUpdater:
             _aiohttp.ClientSession(timeout=_aiohttp.ClientTimeout(total=20)) as session,
             session.get(url, ssl=tls, allow_redirects=False, **proxy) as resp,
         ):
+            if resp.status != 200:
+                await report_download_error(resp, url, '框架更新')
             if resp.status in (403, 429) and (resp.status == 429 or resp.headers.get('Retry-After') or resp.headers.get('X-RateLimit-Remaining') == '0'):
                 reset = resp.headers.get('X-RateLimit-Reset', '')
                 wait = resp.headers.get('Retry-After', '')
@@ -293,6 +296,7 @@ class FrameworkUpdater:
                         proxy = await _proxy_settings(url)
                         async with session.get(url, headers=headers, timeout=timeout, allow_redirects=True, **proxy) as resp:
                             if resp.status != 200:
+                                await report_download_error(resp, url, '框架更新')
                                 raise RuntimeError(f'HTTP {resp.status}')
                             total = int(resp.headers.get('content-length', 0))
                             downloaded = 0

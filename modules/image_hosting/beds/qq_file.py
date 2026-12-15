@@ -5,6 +5,8 @@ import hashlib
 import os
 import tempfile
 
+from core.network.api_errors import report_http_error
+
 from ._common import BaseBed, get_any_sender, log, run_sync
 
 
@@ -83,6 +85,7 @@ class Bed(BaseBed):
                     part['presigned_url'], content=chunk,
                     headers={'Content-Length': str(len(chunk))}, timeout=300.0)
                 if resp.status_code >= 400:
+                    report_http_error(resp, 'PUT', '图床分片上传', sender._appid)
                     return (False, f'第{idx}片上传失败 (HTTP {resp.status_code})')
                 await sender.post_json(f'{scope}/upload_part_finish', {
                     'upload_id': upload_id,

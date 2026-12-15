@@ -4,6 +4,8 @@ import contextlib
 import os
 import tempfile
 
+from core.network.api_errors import report_api_error, report_http_error
+
 from ._common import BaseBed, detect_mime, run_sync
 
 
@@ -56,8 +58,9 @@ class Bed(BaseBed):
             import httpx
             with open(temp_path, 'rb') as fp:
                 files = {'file': (filename, fp, mime_type)}
+                endpoint = 'https://api.bilibili.com/x/upload/web/image'
                 resp = httpx.post(
-                    'https://api.bilibili.com/x/upload/web/image',
+                    endpoint,
                     files=files,
                     data={'bucket': self._cfg.get('bucket', 'openplatform'), 'csrf': csrf_token},
                     headers={
@@ -69,11 +72,15 @@ class Bed(BaseBed):
             if resp.status_code == 200:
                 data = resp.json()
                 if data.get('code') == 0:
-                    url = data.get('data', {}).get('location', '')
+                    url = (data.get('data') or {}).get('location', '')
                     if url:
                         return url.replace('http://', 'https://') if url.startswith('http://') else url
-                    return (False, 'B站返回成功但 location 为空')
-                return (False, f"B站业务错误: code={data.get('code')} msg={data.get('message', '')}")
+                    reason = 'B站返回成功但 location 为空'
+                else:
+                    reason = f"B站业务错误: code={data.get('code')} msg={data.get('message', '')}"
+                report_api_error('POST', endpoint, data, status=resp.status_code, module='B站图床')
+                return (False, reason)
+            report_http_error(resp, 'POST', endpoint, module='B站图床')
             return (False, f'B站上传失败 (HTTP {resp.status_code})')
         except Exception as e:
             return (False, str(e))

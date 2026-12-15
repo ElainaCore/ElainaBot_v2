@@ -6,10 +6,11 @@ import json
 
 from core.base.config import cfg
 from core.base.logger import FRAMEWORK, report_error_raw
-from core.message._http import _IGNORE_ERROR_CODES, MSG_TYPE_MEDIA, _is_no_friend, _is_rate_limited, _is_violation
+from core.message._http import _IGNORE_ERROR_CODES, MSG_TYPE_MEDIA, _is_no_friend, _is_rate_limited, _send_log_context
 from core.message.response import extract_message_id, extract_reference_id
 from core.message.template import tpl
 from core.module.hook import get_hook_manager as _get_hooks
+from core.network.api_errors import clean_for_log
 
 # 发送失败处理上下文: None=不在链路内, 否则 {'failed': bool} 记录链路内是否再失败 (切断递归)
 _failure_ctx = contextvars.ContextVar('_failure_ctx', default=None)
@@ -25,14 +26,11 @@ class _SenderLogMixin:
         return cfg.get('settings', 'logging.record_raw_message', True)
 
     def _report_send_error(self, content, data=None, payload=None):
-        """发送链路统一错误写入入口 (错误数据库): 发送失败/限频补发/网络重试共用"""
+        """本地媒体处理失败时保留原始上传错误，便于排查回退失败原因。"""
         report_error_raw(
-            FRAMEWORK,
-            '消息发送',
-            content=content,
-            tb=json.dumps(data, ensure_ascii=False, default=str) if data else '',
-            context=json.dumps(payload, ensure_ascii=False, default=str) if payload is not None else '',
-            appid=self._appid,
+            FRAMEWORK, '消息发送', content=content,
+            tb=json.dumps(clean_for_log(data), ensure_ascii=False, default=str) if data else '',
+            context=clean_for_log(payload) if payload else '', appid=self._appid,
         )
 
     def _log_push(self, endpoint, payload, content, resp_data=None):
@@ -148,20 +146,15 @@ class _SenderLogMixin:
             payload = hook_data.get('payload', payload)
             content = hook_data.get('content', content)
 
-        success, data = await self.post_json(endpoint, payload)
+        source = getattr(event, 'raw', None) or getattr(event, 'content', '')
+        with _send_log_context('消息发送', payload, source):
+            success, data = await self.post_json(endpoint, payload)
         if not success:
+            # 请求层已记录响应，忽略码只影响回调和返回值。
             code = data.get('code') if isinstance(data, dict) else None
             if code in _IGNORE_ERROR_CODES:
                 return False, None
-            # 违规拦截: 先给插件机会重发其他内容, 补救成功则不写报错日志
-            remedied = await self._handle_send_failure(endpoint, data, event)
-            if not (_is_violation(data) and remedied):
-                raw_event = getattr(event, 'raw', None)
-                self._report_send_error(
-                    json.dumps(raw_event, ensure_ascii=False, default=str) if raw_event else (getattr(event, 'content', '') or ''),
-                    data,
-                    payload,
-                )
+            await self._handle_send_failure(endpoint, data, event)
             return False, data
 
         self._log_sent(payload, event, content, media_label, data)

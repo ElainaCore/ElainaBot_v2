@@ -4,8 +4,6 @@ import base64
 import json
 import random
 
-from web.tools._message.log_utils import _log_upload_error
-
 # ==================== 辅助: 富媒体 ====================
 
 
@@ -48,11 +46,9 @@ async def _send_media_url(sender, url, *, file_type=1, group_id=None, user_id=No
     upload_payload = {'srv_send_msg': False, 'file_type': file_type, 'url': url}
     ok, resp = await sender.post_json(upload_ep, upload_payload)
     if not ok:
-        _log_upload_error(sender, upload_ep, resp, f'URL上传 file_type={file_type}')
         return False, resp, upload_payload
     file_info = resp.get('file_info')
     if not file_info:
-        _log_upload_error(sender, upload_ep, resp, 'URL上传返回无file_info')
         return False, {'message': '上传失败: 无 file_info'}, upload_payload
     ok, data, payload = await _web_send_media(
         sender,
@@ -80,11 +76,9 @@ async def _send_media_bytes(sender, file_bytes, *, file_type=1, file_name='', gr
         upload_payload['file_name'] = file_name
     ok, resp = await sender.post_json(upload_ep, upload_payload)
     if not ok:
-        _log_upload_error(sender, upload_ep, resp, f'文件上传 file_type={file_type}')
         return False, resp, upload_payload
     file_info = resp.get('file_info')
     if not file_info:
-        _log_upload_error(sender, upload_ep, resp, '文件上传返回无file_info')
         return False, {'message': '上传失败: 无 file_info'}, upload_payload
     return await _web_send_media(
         sender,

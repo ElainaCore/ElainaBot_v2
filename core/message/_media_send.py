@@ -19,6 +19,7 @@ from core.message.media import CHUNK_THRESHOLD, _resolve_upload_ep, upload_local
 from core.message.response import extract_message_id
 from core.message.silk import convert_to_silk, local_silk_file, voice_input
 from core.message.voice import split_voice
+from core.network.api_errors import report_http_error
 from core.network.http_compat import ResponseTooLargeError
 
 log = get_logger(FRAMEWORK, '消息发送')
@@ -45,6 +46,8 @@ class _MediaSendMixin:
         try:
             client = await self._ensure_client()
             resp = await client.get(url, max_response_bytes=_MAX_MEDIA_DOWNLOAD)
+            if resp.status_code >= 400:
+                report_http_error(resp, 'GET', url, self._appid)
             return resp.content
         except ResponseTooLargeError as e:
             if not silent:

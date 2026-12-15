@@ -52,8 +52,6 @@ _C2C_OPENID_LOG_QUERY = """
 class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
     """SQLite 日志服务 (每个 bot 一个实例, 异步)"""
 
-    _global_callbacks_registered = False
-
     def __init__(
         self,
         base_dir,
@@ -83,9 +81,6 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
     async def start(self):
         """启动日志服务"""
         self._message_stats_loop = asyncio.get_running_loop()
-        if not LogService._global_callbacks_registered:
-            LogService._global_callbacks_registered = True
-            on_error(LogService._global_error_dispatch)
         await self._run_io(self._ensure_today_message_schema)
         # 昨日库结构/索引后台预热, 避免首次统计查询时现场建索引
         spawn(self._run_io(self._warm_yesterday_message_schema))
@@ -777,11 +772,6 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
         ))
 
     @staticmethod
-    def _global_error_dispatch(error_data):
-        if SharedLogService._instance:
-            SharedLogService._instance.add_sync('error', error_data)
-
-    @staticmethod
     def _global_framework_dispatch(log_data):
         if SharedLogService._instance:
             SharedLogService._instance.add_sync('framework', log_data)
@@ -793,7 +783,8 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
 class SharedLogService(_BaseLogService):
     """通用日志服务 — framework.db / error.db, 不分机器人"""
 
-    _instance = None  # 单例, 供 LogService 回调桥接使用
+    _instance = None
+    _error_registered = False
 
     def __init__(self, base_dir, wal_mode=True, insert_interval=2, retention_days=5, *, chat_index_dir=None):
         super().__init__(
@@ -807,8 +798,17 @@ class SharedLogService(_BaseLogService):
         self._log_tag = '通用日志'
         self._chat_index_dir = chat_index_dir
 
+    @staticmethod
+    def _record_error(error_data):
+        if SharedLogService._instance:
+            SharedLogService._instance.add_sync('error', error_data)
+
     async def start(self):
         SharedLogService._instance = self
+        # 令牌请求早于首个机器人的 LogService.start，面板也允许在零机器人时使用。
+        if not SharedLogService._error_registered:
+            on_error(SharedLogService._record_error)
+            SharedLogService._error_registered = True
         await self._start_tasks()
         if self._chat_index_dir:
             self._tasks.append(asyncio.create_task(clean_chat_indexes(self._chat_index_dir, self._stop, self._run_io)))

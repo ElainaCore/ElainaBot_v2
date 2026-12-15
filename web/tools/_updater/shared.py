@@ -1,10 +1,30 @@
 """框架更新 — 常量, GitHub URL, 镜像列表, 缓存读写"""
 
+import asyncio
 import json
 import logging
 import os
 
+from core.network.api_errors import report_api_error
+
 log = logging.getLogger('ElainaBot.web.updater')
+
+
+async def report_download_error(response, url, module):
+    """下载失败时只读一小段错误正文，避免影响镜像回退。"""
+    detail = {'message': getattr(response, 'reason', '')}
+    try:
+        async with asyncio.timeout(1):
+            raw = await response.content.read(4096)
+    except Exception:
+        raw = b''
+    if raw:
+        try:
+            detail = json.loads(raw)
+        except ValueError:
+            detail = {'message': raw.decode(errors='replace')}
+    report_api_error('GET', url, detail, status=response.status, module=module)
+
 
 GITHUB_REPO = 'ElainaCore/ElainaBot_v2'
 GITHUB_API_URL = f'https://api.github.com/repos/{GITHUB_REPO}'

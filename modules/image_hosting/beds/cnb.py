@@ -8,6 +8,8 @@ from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 
+from core.network.api_errors import report_http_error
+
 from ._common import BaseBed, guess_content_type, log
 
 _API_BASE = 'https://api.cnb.cool'
@@ -101,6 +103,7 @@ class Bed(BaseBed):
                 if self._cfg.get('verify_public_url', False):
                     check = await client.get(asset_url, headers={'Range': 'bytes=0-0'})
                     if check.status_code not in (200, 206):
+                        report_http_error(check, 'GET', asset_url, module='CNB 图床')
                         raise RuntimeError(f'公开资源校验失败 (HTTP {check.status_code})')
                     verification = {'status': check.status_code, 'content_type': check.headers.get('content-type', '')}
 
@@ -341,6 +344,7 @@ def _raise_for_status(response, operation, permission=None):
     )
     request_suffix = f'，request_id={request_id}' if request_id else ''
     request = response.request
+    report_http_error(response, request.method if request else '', request.url if request else operation, module='CNB 图床')
     request_context = f'{request.method} {request.url}' if request else '未知请求'
     raise RuntimeError(
         f'{operation}失败 (HTTP {response.status_code}, {request_context}): '

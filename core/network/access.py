@@ -5,6 +5,7 @@ import asyncio
 import logging
 import time
 
+from core.network.api_errors import clean_for_log, read_qq_json, report_http_error
 from core.network.http_compat import AsyncHttpClient
 
 logger = logging.getLogger('ElainaBot.access')
@@ -104,6 +105,16 @@ class TokenManager:
 
     _ensure_client = get_client  # 内部兼容
 
+    async def get_bot_profile(self):
+        """启动和面板绑定共用的机器人资料请求。"""
+        token = await self.get_token()
+        client = await self.get_client()
+        response = await client.get('/users/@me', headers={'Authorization': f'QQBot {token}'})
+        if response.status_code != 200:
+            report_http_error(response, 'GET', '/users/@me', self.appid)
+            return {}
+        return read_qq_json(response, 'GET', '/users/@me', self.appid, required='username')
+
     async def _refresh(self):
         payload = {'appId': self.appid, 'clientSecret': self.secret}
         client = await self._ensure_client()
@@ -111,13 +122,13 @@ class TokenManager:
         for i in range(_MAX_RETRIES):
             try:
                 resp = await client.post(self._access_token_url, json=payload, timeout=10)
-                data = resp.json()
+                data = read_qq_json(resp, 'POST', self._access_token_url, self.appid, required='access_token')
                 if resp.status_code == 200 and 'access_token' in data:
                     self._token = data['access_token']
                     self._expires_at = time.time() + int(data.get('expires_in', 7200))
                     logger.info(f'[{self.appid}] Token 已刷新, 有效期 {data.get("expires_in", "?")}s')
                     return
-                last_error = f'HTTP {resp.status_code}: {data}'
+                last_error = f'HTTP {resp.status_code}: {clean_for_log(data)}'
             except Exception as e:
                 last_error = str(e)
             if i < _MAX_RETRIES - 1:

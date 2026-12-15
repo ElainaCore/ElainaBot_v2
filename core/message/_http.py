@@ -3,9 +3,12 @@
 import asyncio
 import random
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 from core.base.logger import FRAMEWORK, get_logger
 from core.message.response import loads_raw_response
+from core.network.api_errors import is_api_error, report_api_error
 from core.network.http_compat import HAS_HTTPX, failed_before_connect
 
 log = get_logger(FRAMEWORK, '消息发送')
@@ -36,7 +39,17 @@ _NET_MAX_RETRIES = 2
 _NET_RETRY_DELAY = 0.5  # 秒, 按次数线性递增
 _MESSAGE_ENDPOINT = re.compile(r'/v2/(?:groups|users)/[^/?#]+/messages')
 _RATE_LIMIT_CODES = frozenset({'40023001', '40034100'})
-_VIOLATION_CODE = 40034006  # 消息内容违规
+_error_details = ContextVar('sender_error_details', default=None)
+
+
+@contextmanager
+def _send_log_context(module, payload, source=None):
+    """保留调用方的失败上下文，兼容重写 post_json / delete 的发送器。"""
+    token = _error_details.set({'module': module, 'payload': payload, 'source': source})
+    try:
+        yield
+    finally:
+        _error_details.reset(token)
 
 
 def _msg_seq():
@@ -53,11 +66,6 @@ def _is_rate_limited(data):
 
 def _is_no_friend(data):
     return isinstance(data, dict) and any(str(data.get(key, '')) == '40054004' for key in ('code', 'err_code'))
-
-
-def _is_violation(data):
-    """判断是否消息内容违规被拦截"""
-    return isinstance(data, dict) and data.get('err_code') == _VIOLATION_CODE
 
 
 def _is_retryable(e):
@@ -84,7 +92,8 @@ def _can_repeat(method, endpoint, payload):
 def _describe_exception(e, method, endpoint):
     """将网络层异常转为带原因的错误响应 (框架侧, code=-1)"""
     name = type(e).__name__
-    detail = str(e)
+    path = endpoint.partition('?')[0].partition('#')[0]
+    detail = str(e).replace(endpoint, path)
     lowered = f'{name} {detail}'.lower()
     if 'timeout' in lowered:
         reason = '请求超时'
@@ -97,7 +106,7 @@ def _describe_exception(e, method, endpoint):
     msg = f'框架网络层{reason} ({name}'
     if detail:
         msg += f': {detail}'
-    msg += f') {method} {endpoint}'
+    msg += f') {method} {path}'
     return {'message': msg, 'code': -1}
 
 
@@ -115,10 +124,18 @@ class _HttpMixin:
         self._client = None
 
     async def _request(self, method, endpoint, **kwargs):
+        def record(error, status=None):
+            details = _error_details.get() or {}
+            if not details and endpoint.partition('?')[0].endswith('/messages'):
+                details = {'module': '消息发送', 'payload': kwargs.get('json')}
+            report_api_error(method, endpoint, error, appid=self._appid, status=status, **details)
+
         try:
             client = await self._ensure_client()
         except Exception as e:
-            return False, _describe_exception(e, method, endpoint)
+            error = _describe_exception(e, method, endpoint)
+            record(error)
+            return False, error
         extra_headers = kwargs.pop('headers', None)
         token_retried = False
         net_retries = 0
@@ -133,39 +150,43 @@ class _HttpMixin:
                 body = resp.content
                 status = resp.status_code
                 del resp  # 立即释放 HttpResponse 引用
+                try:
+                    result = loads_raw_response(body) if body else {}
+                except ValueError as exc:
+                    if status < 400:
+                        error = _describe_exception(exc, method, endpoint)
+                        record({**error, 'response': body[:4096].decode(errors='replace')}, status)
+                        return False, error
+                    result = {'message': body.decode(errors='replace'), 'code': status}
                 if status >= 400:
-                    try:
-                        err = loads_raw_response(body)
-                    except Exception:
-                        err = {
-                            'message': body.decode(errors='replace'),
-                            'code': status,
-                        }
-                    del body
-                    if err.get('code') == _TOKEN_EXPIRED_CODE and not token_retried:
+                    if not body or not isinstance(result, dict):
+                        result = {'message': body.decode(errors='replace'), 'code': status}
+                    record(result, status)
+                    if result.get('code') == _TOKEN_EXPIRED_CODE and not token_retried:
                         token_retried = True
                         await self._token_mgr.refresh_token()
                         await asyncio.sleep(0.1)
                         continue
-                    return False, err
-                if body:
-                    result = loads_raw_response(body)
-                    del body
-                    return True, result
-                return True, {}
+                    return False, result
+                # 部分接口以 2xx 返回业务错误。仅补记日志，保留现有 HTTP 返回约定。
+                if is_api_error(result):
+                    record(result, status)
+                return True, result
             except Exception as e:
                 if net_retries < _NET_MAX_RETRIES and (
                     failed_before_connect(e) or (_is_retryable(e) and _can_repeat(method, endpoint, kwargs.get('json')))
                 ):
                     net_retries += 1
-                    log_endpoint = '消息撤回接口' if method == 'DELETE' and '/messages/' in endpoint else endpoint
+                    log_endpoint = '消息撤回接口' if method == 'DELETE' and '/messages/' in endpoint else endpoint.partition('?')[0]
                     log.warning(
                         f'[{self._appid}] 网络异常自动重试 {net_retries}/{_NET_MAX_RETRIES}: '
                         f'{type(e).__name__} {method} {log_endpoint}'
                     )
                     await asyncio.sleep(_NET_RETRY_DELAY * net_retries)
                     continue
-                return False, _describe_exception(e, method, endpoint)
+                error = _describe_exception(e, method, endpoint)
+                record(error)
+                return False, error
 
     async def get_json(self, endpoint, **kwargs):
         return await self._request('GET', endpoint, **kwargs)
