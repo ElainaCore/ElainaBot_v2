@@ -219,25 +219,38 @@ function splitKeyboard(content) {
   return { text: content, rows: [] }
 }
 
-export function parseMessageMedia(value) {
+// 旧版面板可能重复写入类型标记。本地地址只接受框架按 MD5 缓存的媒体文件。
+const MEDIA_LINE = /(?:^|\n)\[(图片|语音|视频|文件|媒体|media)\][ \t]*(?:\[\1\][ \t]*)?(https?:\/\/\S+(?=\n|$)|\/api\/media\/[a-f0-9]{32}\.(?:png|mp4|silk|dat)(?=\s|$))/
+
+function mediaAt(content, match, offset) {
+  const [, label, path] = match
+  const src = path.startsWith('/') ? new URL(path, window.location.origin).href : safeResourceUrl(path)
+  if (!src) return null
+  const start = offset + match.index
+  const text = (content.slice(0, start) + content.slice(start + match[0].length)).trim()
+  return {
+    type: ['媒体', 'media'].includes(label) ? '图片' : label,
+    src,
+    text: text === match[0].trim() ? '' : text
+  }
+}
+
+export function parseMessageMedia(value, fromPanel = false) {
   const content = String(value || '').replace(/\r\n?/g, '\n')
-  if (!/(?:^|\n)\[(?:图片|语音|视频|文件|媒体|media)\][ \t]*https?:\/\//.test(content)) return null
+  if (!MEDIA_LINE.test(content)) return null
+  // 面板把上传的附件单独写在最后一行，先取出它，避免被配文里的列表或引用吞掉。
+  if (fromPanel) {
+    const start = content.lastIndexOf('\n') + 1
+    const attachment = MEDIA_LINE.exec(content.slice(start))
+    if (attachment && attachment[2].startsWith('/')) return mediaAt(content, attachment, start)
+  }
   let offset = 0
   for (const token of markdown.lexer(content)) {
     if (token.type === 'paragraph' || token.type === 'text') {
-      const match = /(?:^|\n)\[(图片|语音|视频|文件|媒体|media)\][ \t]*(https?:\/\/\S+)(?=\n|$)/.exec(
-        token.raw
-      )
+      const match = MEDIA_LINE.exec(token.raw)
       if (match) {
-        const src = safeResourceUrl(match[2])
-        if (src) {
-          const start = offset + match.index
-          return {
-            type: ['媒体', 'media'].includes(match[1]) ? '图片' : match[1],
-            src,
-            text: (content.slice(0, start) + content.slice(start + match[0].length)).trim()
-          }
-        }
+        const media = mediaAt(content, match, offset)
+        if (media) return media
       }
     }
     offset += token.raw.length

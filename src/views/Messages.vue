@@ -37,6 +37,9 @@ const msgType = ref('markdown')
 const msgText = ref('')
 const imgFile = ref(null)
 const mediaFile = ref(null)
+const pastedImage = ref(false)
+const markdownImageAvailable = ref(false)
+const imageThumb = ref(null)
 const sending = ref(false)
 const sendErr = ref('')
 const recalling = ref('')
@@ -298,6 +301,7 @@ const shownKeys = computed(() => new Set(history.value.map(messageKey)))
 const isFiltering = computed(() => !!messageSearch.value.trim() || messageDirection.value !== 'all')
 const canSend = computed(() => {
   if (!current.value || sending.value) return false
+  if (pastedImage.value) return canSendPastedImage(msgType.value)
   if (msgType.value === 'ark') return buildArkKv().length > 0
   if (msgType.value === 'card') return Object.keys(buildCardContent()).length > 0
   return (
@@ -306,13 +310,16 @@ const canSend = computed(() => {
     (msgType.value === 'media' && !!mediaFile.value)
   )
 })
-const placeholder = computed(() =>
-  msgType.value === 'markdown'
-    ? '写下消息，支持 Markdown 格式…'
-    : msgType.value === 'media'
-      ? '粘贴资源 URL，或在下方上传文件…'
-      : '写下你想发送的消息…'
+const hasMediaImage = computed(() =>
+  msgType.value === 'media' && (pastedImage.value || (mediaFileType.value === '1' && !!mediaFile.value))
 )
+const placeholder = computed(() => {
+  if (msgType.value === 'markdown') return '写下 Markdown 消息，或粘贴图片…'
+  if (msgType.value === 'media') {
+    return hasMediaImage.value ? '添加图片说明（可选）…' : '粘贴图片、资源 URL，或在下方上传文件…'
+  }
+  return '写下你想发送的消息…'
+})
 const quotedPreview = computed(() => (quotedMsg.value ? buildQuotePreview(quotedMsg.value) : ''))
 const olderBtnLabel = computed(() =>
   historyCursor.value ? '加载更早消息' : !oldestDate.value || oldestDate.value >= localDate() ? '加载昨日消息' : '加载更早消息'
@@ -350,6 +357,9 @@ function resetMessageFilters() {
 function goBackToList() {
   resetConversation()
   mobileView.value = 'list'
+}
+function canSendPastedImage(value) {
+  return value === 'media' || (value === 'markdown' && markdownImageAvailable.value)
 }
 function selectMsgType(value) {
   msgType.value = value
@@ -523,7 +533,7 @@ function quoteTargetText(q) {
   return q?.text || (q?.id ? `ID: ${q.id}` : '引用消息')
 }
 function prepareMessage(m) {
-  m._media = parseMessageMedia(m.content)
+  m._media = parseMessageMedia(m.content, m.source === 'web_panel')
   m._recalled = !!m.recalled
   m._quote = m.reference || parseMessageReference(m)
   if (!m.is_self && m.user_id && m.nickname && !/^(?:rt_|lc_rt_)/.test(String(m.id))) nickCache[m.user_id] = m.nickname
@@ -640,6 +650,8 @@ async function fetchChats() {
     total.value = res.data?.data?.total ?? chats.value.length
     page.value = res.data?.data?.page || 1
     chatsIndexing.value = res.data?.data?.indexing === true
+    markdownImageAvailable.value = res.data?.data?.markdown_image_available === true
+    if (pastedImage.value && !canSendPastedImage(msgType.value) && !sending.value) selectMsgType('media')
     if (chatsIndexing.value) _indexPollTimer = setTimeout(fetchChats, 1500)
     syncCurrentChat()
   } catch {
@@ -1497,23 +1509,47 @@ function onAuditLog(data) {
   }
 }
 
+function setImage(file, pasted = false) {
+  clearImg()
+  imgFile.value = file
+  imgPreview.value = URL.createObjectURL(file)
+  pastedImage.value = pasted
+  sendErr.value = ''
+}
+function onPaste(event) {
+  const clipboard = event.clipboardData
+  if (!clipboard || sending.value) return
+  const file =
+    Array.from(clipboard.files || []).find((file) => file.type.startsWith('image/')) ||
+    Array.from(clipboard.items || [])
+      .find((item) => item.kind === 'file' && item.type.startsWith('image/'))
+      ?.getAsFile()
+  if (!file) return
+  event.preventDefault()
+  if (!canSendPastedImage(msgType.value)) selectMsgType('media')
+  mediaFileType.value = '1'
+  clearMediaFile()
+  setImage(file, true)
+}
 function onImgSelect(e) {
-  const f = e.target.files?.[0]
-  if (f) {
-    clearImg()
-    imgFile.value = f
-    imgPreview.value = URL.createObjectURL(f)
-  }
+  const file = e.target.files?.[0]
+  if (file) setImage(file)
   e.target.value = ''
 }
 function clearImg() {
   if (imgPreview.value) URL.revokeObjectURL(imgPreview.value)
+  if (pastedImage.value) sendErr.value = ''
   imgFile.value = null
   imgPreview.value = ''
+  pastedImage.value = false
 }
 function onMediaSelect(e) {
   const f = e.target.files?.[0]
-  if (f) mediaFile.value = f
+  if (f) {
+    if (pastedImage.value) clearImg()
+    mediaFile.value = f
+    sendErr.value = ''
+  }
   e.target.value = ''
 }
 function clearMediaFile() {
@@ -1536,41 +1572,20 @@ function onKeydown(e) {
 }
 
 async function sendMsg() {
-  if (sending.value || !current.value) return
+  if (!canSend.value) return
   const selection = _selectId
   sending.value = true
   sendErr.value = ''
   try {
-    let content = ''
-    if (msgType.value === 'ark') {
-      const kv = buildArkKv()
-      if (!kv.length) {
-        sendErr.value = '请至少填写一个字段'
-        sending.value = false
-        return
-      }
-      content = JSON.stringify(kv)
-    } else if (msgType.value === 'card') {
-      const obj = buildCardContent()
-      if (!Object.keys(obj).length) {
-        sendErr.value = '请至少填写一个字段'
-        sending.value = false
-        return
-      }
-      content = JSON.stringify(obj)
-    } else {
-      content = msgText.value.trim()
-      if (!content && !imgFile.value && !mediaFile.value) {
-        sending.value = false
-        return
-      }
-    }
+    let content = msgText.value.trim()
+    if (msgType.value === 'ark') content = JSON.stringify(buildArkKv())
+    if (msgType.value === 'card') content = JSON.stringify(buildCardContent())
     const fd = new FormData()
     fd.append('chat_type', apiChatType.value)
     fd.append('chat_id', current.value.chat_id)
     fd.append('appid', app.currentBotId || current.value.appid || '')
     fd.append('msg_type', msgType.value)
-    fd.append('content', content)
+    fd.append(hasMediaImage.value ? 'caption' : 'content', content)
     fd.append('msg_id', lastMsgId.value)
     fd.append('send_mode', sendMode.value)
     if (isCustomSendMode.value) {
@@ -1587,13 +1602,31 @@ async function sendMsg() {
       if (quotedMsg.value.message_id) fd.append('quote_message_id', quotedMsg.value.message_id)
     }
     if (imgFile.value && msgType.value === 'text') fd.append('image', imgFile.value)
+    if (pastedImage.value && msgType.value === 'markdown') {
+      const thumb = imageThumb.value
+      if (thumb && !thumb.naturalWidth) {
+        try {
+          await thumb.decode()
+        } catch {
+          if (selection === _selectId) sendErr.value = '无法读取图片，请重新粘贴或使用媒体发送'
+          return
+        }
+        if (_unmounted || selection !== _selectId) return
+      }
+      fd.append('image', imgFile.value)
+      if (thumb?.naturalWidth) {
+        fd.append('image_width', thumb.naturalWidth)
+        fd.append('image_height', thumb.naturalHeight)
+      }
+    }
     if (msgType.value === 'media') {
       fd.append('media_file_type', mediaFileType.value)
-      if (mediaFile.value) fd.append('media', mediaFile.value)
+      const media = pastedImage.value ? imgFile.value : mediaFile.value
+      if (media) fd.append('media', media)
     }
     if (msgType.value === 'ark') fd.append('ark_template_id', arkTpl.value)
     if (msgType.value === 'card') fd.append('card_type', 'tuwen')
-    const res = await axios.post('/api/message/send', fd)
+    const res = await axios.post('/api/message/send', fd, pastedImage.value ? { timeout: 300000 } : {})
     if (_unmounted || selection !== _selectId) return
     if (res.data?.success) {
       showPreview.value = false
@@ -1608,7 +1641,12 @@ async function sendMsg() {
       if (msgType.value === 'card') cardFields.value = {}
     } else sendErr.value = res.data?.message || '发送失败'
   } catch (e) {
-    if (selection === _selectId) sendErr.value = e.response?.data?.message || e.message || '发送失败'
+    if (selection !== _selectId || _unmounted) return
+    if (pastedImage.value && e.response?.data?.data?.markdown_image_available === false) {
+      markdownImageAvailable.value = false
+      selectMsgType('media')
+    }
+    sendErr.value = e.response?.data?.message || e.message || '发送失败'
   } finally {
     sending.value = false
   }
@@ -2292,7 +2330,7 @@ onUnmounted(() => {
                         v-for="option in msgTypeOptions"
                         :key="option.value"
                         type="button"
-                        :disabled="sending"
+                        :disabled="sending || (pastedImage && !canSendPastedImage(option.value))"
                         :aria-pressed="msgType === option.value"
                         :class="{ active: msgType === option.value }"
                         @click="selectMsgType(option.value)"
@@ -2404,7 +2442,8 @@ onUnmounted(() => {
                         :mentions="mentionNicks"
                         @preview-image="previewImg"
                       />
-                      <div v-else class="preview-empty">
+                      <img v-if="pastedImage" class="pasted-preview" :src="imgPreview" alt="粘贴的图片" />
+                      <div v-if="!msgText.trim() && !pastedImage" class="preview-empty">
                         <SvgIcon name="eye" :size="20" />
                         <span>输入内容后，在这里查看排版效果</span>
                       </div>
@@ -2419,19 +2458,21 @@ onUnmounted(() => {
                         msgType === 'markdown'
                           ? 'Markdown 消息内容'
                           : msgType === 'media'
-                            ? '媒体资源 URL'
+                            ? (hasMediaImage ? '图片说明' : '媒体资源 URL')
                             : '文本消息内容'
                       "
                       :placeholder="placeholder"
                       rows="1"
+                      @paste="onPaste"
                       @keydown="onKeydown"
                     />
                   </template>
-                  <div v-if="imgFile || mediaFile" class="attachment-row">
+                  <div v-if="imgFile || mediaFile" v-show="!showPreview" class="attachment-row">
                     <div v-if="imgFile" class="attachment-chip">
-                      <img v-if="imgPreview" :src="imgPreview" alt="待发送的图片" />
-                      <span>{{ imgFile.name }}</span>
-                      <button type="button" class="icon-button" aria-label="移除待发送图片" @click="clearImg">
+                      <img ref="imageThumb" :key="imgPreview" :src="imgPreview" alt="待发送的图片" />
+                      <span v-if="pastedImage && !markdownImageAvailable" role="status">QQ 分片图床不可用，仅支持媒体发送</span>
+                      <span v-else>{{ imgFile.name }}</span>
+                      <button type="button" class="icon-button" :disabled="sending" aria-label="移除待发送图片" @click="clearImg">
                         <SvgIcon name="x" :size="14" />
                       </button>
                     </div>
@@ -2488,7 +2529,7 @@ onUnmounted(() => {
                       <select
                         v-if="msgType === 'media'"
                         v-model="mediaFileType"
-                        :disabled="sending"
+                        :disabled="sending || pastedImage"
                         class="media-type-select"
                         aria-label="媒体类型"
                       >

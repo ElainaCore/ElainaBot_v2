@@ -1262,6 +1262,12 @@
   padding: 8px 12px;
   border-top: 1px solid var(--message-line);
 }
+.pasted-preview {
+  display: block;
+  max-width: 100%;
+  max-height: 148px;
+  border-radius: 6px;
+}
 .preview-empty {
   display: flex;
   align-items: center;
