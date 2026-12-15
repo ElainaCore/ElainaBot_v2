@@ -24,6 +24,7 @@ export function safeResourceUrl(value) {
 export function isDeferredImage(value) {
   try {
     const host = new URL(value).hostname.toLowerCase()
+    if (host === 'qqbot-file-upload-1251316161.cos.accelerate.myqcloud.com') return false
     return STORAGE_DOMAINS.some((domain) => host === domain || host.endsWith(`.${domain}`))
   } catch {
     return false
