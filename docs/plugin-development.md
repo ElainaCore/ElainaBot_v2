@@ -1114,7 +1114,7 @@ if not ok:
 | `get_group_restrict_chat_setting(group_id, return_error=False)` | 查询全员和成员禁言状态 | 数据、`None` 或错误元组 |
 | `set_group_member_mute(group_id, members)` | 批量设置或解除成员禁言 | `(ok, response)` |
 
-[群基本信息](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_info.get.html)按 AppID 每秒最多 30 次，[群公告](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_announces.get.html)每秒最多 30 次，[机器人群内状态](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_bot_state.get.html)每分钟最多 30 次。这三个接口需要白名单授权，错误码 `11253` 表示应用没有该接口的访问权限。调用 `refresh_group_info()` 会同时使用群基本信息和机器人状态两个接口的额度。
+平台接口有调用频率限制，部分接口可能需要白名单。
 
 ### 6.2 群资料与本地记录
 
