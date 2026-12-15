@@ -70,6 +70,41 @@ async def test_markdown_upload_uses_current_chat(api_client, auth_cookies, panel
     panel.log.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ('before', 'after'),
+    [('', ''), ('', '后文'), ('前文', ''), ('🙂 前文', '后文'), ('【图片1】\n**说明**\n', '\n结束')],
+)
+async def test_markdown_image_stays_at_marker(api_client, auth_cookies, panel, before, after):
+    upload = AsyncMock(return_value={'success': True, 'url': 'https://example.org/image'})
+    panel.modules['image_hosting'] = SimpleNamespace(is_qq_file_available=lambda: True, upload_qq_file=upload)
+    data = form(content=f'{before}【图片2】{after}', image_marker='【图片2】')
+    response = await api_client.post('/api/message/send', data=data, cookies=auth_cookies)
+    assert (await response.json())['success']
+    upload.assert_awaited_once()
+    panel.sender.send_to_group.assert_awaited_once()
+    assert panel.sender.send_to_group.await_args.args[1] == f'{before}![图片 #1px #1px](https://example.org/image){after}'
+
+
+@pytest.mark.parametrize(('content', 'marker'), [('文字', ''), ('已剪切', '【图片1】'), ('【图片1】重复【图片1】', '【图片1】')])
+async def test_invalid_marker_blocks_upload_and_send(api_client, auth_cookies, panel, content, marker):
+    data = form(content=content, image_marker=marker)
+    response = await api_client.post('/api/message/send', data=data, cookies=auth_cookies)
+    assert response.status == 400
+    assert '图片标记' in (await response.json())['message']
+    panel.sender.post_json.assert_not_awaited()
+    panel.sender.send_to_group.assert_not_awaited()
+
+
+async def test_marker_requires_attachment_but_matching_text_is_allowed(api_client, auth_cookies, panel):
+    data = {'appid': 'bot', 'chat_type': 'group', 'chat_id': 'target', 'msg_type': 'markdown', 'content': '示例【图片1】'}
+    response = await api_client.post('/api/message/send', json={**data, 'image_marker': '【图片1】'}, cookies=auth_cookies)
+    assert response.status == 400
+    panel.sender.send_to_group.assert_not_awaited()
+    response = await api_client.post('/api/message/send', json=data, cookies=auth_cookies)
+    assert (await response.json())['success']
+    assert panel.sender.send_to_group.await_args.args[1] == data['content']
+
+
 @pytest.mark.parametrize('disabled', [False, True])
 async def test_missing_hosting_only_blocks_markdown_attachment(api_client, auth_cookies, panel, disabled):
     async def available():
