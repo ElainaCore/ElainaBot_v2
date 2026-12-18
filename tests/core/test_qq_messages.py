@@ -318,7 +318,7 @@ async def test_user_errors_on_unrelated_api_paths(sender, logs, code):
     assert not (await sender.put('/v2/new/endpoint', json={'user_openid': 'u'}))[0]
     assert await logs.db_fetch_value('SELECT COUNT(*) FROM members') == int(code == 40011036)
     assert await logs.db_fetch_value('SELECT user_id FROM users') == 'u'
-    assert await logs.resolve_c2c_openid('union') == (None if code == 40054004 else 'u')
+    assert await logs.resolve_c2c_openid('union') == ('u' if code == 40011036 else None)
 
 
 async def test_bot_client_resource_and_sender_dispatch_once_per_request(logs, monkeypatch):
@@ -386,25 +386,78 @@ async def test_failed_cleanup_preserves_original_response(sender, logs, monkeypa
     _http.log.exception.assert_called_once()
 
 
-async def test_private_rejection_only_removes_friend_without_blocking(sender, logs):
+async def test_private_rejection_invalidates_mapping_without_blocking(sender, logs):
     sender.bind_instance(log_service=logs)
     await logs.db_execute("INSERT INTO users (user_id) VALUES ('user')")
-    await logs.db_execute("INSERT INTO members (user_id) VALUES ('user'), ('union'), ('other')")
     await logs.remember_c2c_openid('union', 'user')
+    await logs.db_execute("INSERT INTO members (user_id) VALUES ('user'), ('union'), ('other')")
     sender._client.request.side_effect = [response(err_code=40054013), response(id='next'), response(id='reply'), response(id='ok')]
     assert not (await sender.send_to_user('user', '主动'))[0]
     assert await logs.db_fetch_all('SELECT user_id FROM members') == [{'user_id': 'other'}]
     assert await logs.db_fetch_value('SELECT user_id FROM users') == 'user'
+    assert await logs.resolve_c2c_openid('union') is None
     logs._c2c_openids.discard('union')
-    assert await logs.resolve_c2c_openid('union') == 'user'
+    assert await logs.resolve_c2c_openid('union') is None
     assert (await sender.send_to_user('user', '再次主动发送'))[1]['id'] == 'next'
     assert (await event(sender).reply('被动'))['id'] == 'reply'
     handler = EventHandlerMixin()
     handler._log_lifecycle = Mock()
     reject = event(sender, 'C2C_MSG_REJECT', openid='user')
-    await handler._handle_private_msg_setting(SimpleNamespace(sender=sender), reject)
+    await handler._handle_private_msg_setting(SimpleNamespace(sender=sender, log_service=logs), reject)
+    assert not await logs.can_push_to_friend('user')
+    assert await logs.db_fetch_value("SELECT allow_proactive_msg FROM members WHERE user_id='user'") == 0
     assert (await sender.send_to_user('user', '开关关闭后的请求'))[0]
     assert sender._client.request.await_count == 4
+
+
+@pytest.mark.parametrize('first', ['C2C_MSG_RECEIVE', 'C2C_MSG_REJECT'])
+async def test_private_push_events_keep_one_friend_and_mapping(sender, logs, first):
+    handler = EventHandlerMixin()
+    handler._log_lifecycle = Mock()
+    bot = SimpleNamespace(sender=sender, log_service=logs)
+    await logs.remember_c2c_openid('union', 'user')
+    await logs.db_execute("INSERT INTO members (user_id) VALUES ('union'), ('other')")
+    assert not await logs.can_push_to_friend('missing')
+    for name in (first, 'C2C_MSG_REJECT', 'C2C_MSG_RECEIVE'):
+        change = event(sender, name, openid='user')
+        change.user_id = 'union'
+        await handler._LIFECYCLE_HANDLERS[name](handler, bot, change)
+        enabled = name == 'C2C_MSG_RECEIVE'
+        assert await logs.can_push_to_friend('user') is enabled
+        assert await logs.can_push_to_friend('union') is enabled
+        assert await logs.resolve_c2c_openid('union') == 'user'
+        assert await logs.db_fetch_all('SELECT user_id, allow_proactive_msg FROM members ORDER BY user_id') == [
+            {'user_id': 'other', 'allow_proactive_msg': 1},
+            {'user_id': 'user', 'allow_proactive_msg': int(enabled)},
+        ]
+
+
+async def test_private_push_storage_error_still_logs_event(sender, logs, monkeypatch):
+    handler = EventHandlerMixin()
+    handler._log_lifecycle = Mock()
+    bot = SimpleNamespace(log_service=logs)
+    report = Mock()
+    monkeypatch.setattr('core.bot.event.report_error', report)
+    logs.set_private_push = AsyncMock(side_effect=RuntimeError('database error'))
+    change = event(sender, 'C2C_MSG_REJECT', openid='user')
+    await handler._handle_private_msg_setting(bot, change)
+    logs.set_private_push.assert_awaited_once_with('user', False)
+    report.assert_called_once()
+    handler._log_lifecycle.assert_called_once_with(bot, 'c2c_msg_reject', {'user_id': 'user'}, raw_event=change.raw)
+
+
+@pytest.mark.parametrize('from_history', [False, True])
+async def test_late_mapping_cannot_reenable_push_via_legacy_alias(logs, monkeypatch, from_history):
+    await logs.db_execute("INSERT INTO members (user_id) VALUES ('union'), ('other')")
+    await logs.set_private_push('user', False)
+    if from_history:
+        monkeypatch.setattr(logs, '_find_logged_c2c_openid', Mock(return_value='user'))
+    else:
+        await logs.remember_c2c_openid('union', 'user')
+    assert await logs.resolve_c2c_openid('union') == 'user'
+    assert not await logs.can_push_to_friend('union')
+    assert await logs.db_fetch_all('SELECT user_id FROM members WHERE allow_proactive_msg=1') == [{'user_id': 'other'}]
+    assert await logs.db_fetch_value("SELECT allow_proactive_msg FROM members WHERE user_id='user'") == 0
 
 
 async def test_friend_cleanup_does_not_restore_stale_address(sender, logs, monkeypatch):

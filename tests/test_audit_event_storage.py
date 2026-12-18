@@ -1,5 +1,6 @@
 import asyncio
 import sqlite3
+from contextlib import closing
 from datetime import date, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -8,6 +9,7 @@ import pytest
 
 from core.bot.event import EventHandlerMixin, _TrackItem
 from core.message.event import Event
+from core.storage._schema import _SCHEMAS, _migrate_data_tables, migrate_data_db
 from core.storage.log import LogService
 from core.storage.statistics import StatisticsService
 from modules.image_hosting.beds.qq_file import _auto_target
@@ -108,6 +110,29 @@ async def test_subscription_events_preserve_new_grants_and_permanent_templates(b
     await logs.subscribe_consume('persistent', 'group', 'daily')
     await notify('new', 2)
     assert logs.subscribe_get_map() == {'persistent': ['group']}
+
+
+def test_existing_friends_default_to_enabled_on_upgrade_and_keep_opt_out():
+    with closing(sqlite3.connect(':memory:')) as conn:
+        conn.executescript("""
+            CREATE TABLE members (user_id TEXT PRIMARY KEY);
+            INSERT INTO members (user_id) VALUES ('old');
+            PRAGMA user_version = 20002;
+        """)
+        conn.executescript(_SCHEMAS['data'])
+        _migrate_data_tables(conn)
+        assert conn.execute('SELECT user_id, allow_proactive_msg FROM members').fetchall() == [('old', 1)]
+        conn.execute("UPDATE members SET allow_proactive_msg=0 WHERE user_id='old'")
+        _migrate_data_tables(conn)
+        assert conn.execute('SELECT allow_proactive_msg FROM members').fetchone() == (0,)
+
+
+def test_offline_migration_creates_missing_friends_table():
+    with closing(sqlite3.connect(':memory:')) as conn:
+        conn.executescript('CREATE TABLE users (user_id TEXT PRIMARY KEY); CREATE TABLE groups_users (group_id TEXT PRIMARY KEY);')
+        assert migrate_data_db(conn)['ok']
+        conn.execute("INSERT INTO members (user_id) VALUES ('new')")
+        assert conn.execute('SELECT allow_proactive_msg FROM members').fetchone() == (1,)
 
 
 async def test_friend_removal_affects_totals_and_upload_target(bot, events, monkeypatch):

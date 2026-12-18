@@ -135,7 +135,7 @@ async def test_failed_flush_keeps_instance_and_retries_exact_batch(tmp_path, mon
     bot = BotInstance({'appid': 'test', 'secret': 'test'}, str(tmp_path))
     registry = BotRegistry(str(tmp_path))
     registry._bots[bot.appid] = bot
-    assert bot.log_service.db_queue('INSERT INTO members VALUES (?)', ('pending',))
+    assert bot.log_service.db_queue('INSERT INTO members (user_id) VALUES (?)', ('pending',))
     with monkeypatch.context() as fault:
         fault.setattr(bot.log_service, '_transaction', Mock(side_effect=OSError('storage offline')))
         with pytest.raises(RuntimeError, match=r'data\.db .*1 条'):
@@ -143,7 +143,7 @@ async def test_failed_flush_keeps_instance_and_retries_exact_batch(tmp_path, mon
     assert registry.get(bot.appid) is None
     await registry.shutdown()
     with sqlite3.connect(tmp_path / 'test' / 'data.db') as db:
-        assert db.execute('SELECT * FROM members').fetchall() == [('pending',)]
+        assert db.execute('SELECT user_id, allow_proactive_msg FROM members').fetchall() == [('pending', 1)]
 
 
 @pytest.mark.asyncio
