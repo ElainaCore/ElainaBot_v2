@@ -152,7 +152,6 @@ async def test_scope_change_is_a_passive_group_reply(sender, logs):
     for name in ('GROUP_MSG_RECEIVE', 'GROUP_MSG_REJECT'):
         assert name not in LIFECYCLE_TYPES and name not in handler._LIFECYCLE_HANDLERS
         assert not event(sender, name, **data).reply_endpoint
-    assert not event(sender, 'GROUP_MEMBER_ADD', **data).needs_event_id
 
 
 @pytest.mark.parametrize('status', [200, 503])
@@ -693,8 +692,46 @@ async def test_buffered_upload_sends_only_the_requested_chunks(sender, monkeypat
     assert [p['block_size'] for p in payloads(sender)[1:3]] == [3, 2]
 
 
-async def test_non_replyable_event_does_not_start_media_upload(sender):
-    source = event(sender, 'GROUP_MEMBER_ADD', group_openid='g', member_openid='u')
+@pytest.mark.parametrize('transport', ['webhook', 'websocket'])
+async def test_member_add_replies_to_group_with_outer_event_id(sender, transport):
+    payload = {
+        't': 'GROUP_MEMBER_ADD', 'id': 'outer',
+        'd': {'group_openid': 'g', 'member_openid': 'member', 'id': 'inner'},
+    }
+    source = Event.from_webhook({'X-Bot-Appid': 'bot'}, payload) if transport == 'webhook' else Event.from_websocket('bot', payload)
+    source._sender = sender
+    assert source.needs_event_id and not source.needs_msg_id
+    result = await source.reply('欢迎', buttons=[[{'text': '确认'}]], skip_suffix=True)
+    assert result == {'id': 'sent'}
+    assert sender._client.request.await_args.args[1] == '/v2/groups/g/messages'
+    body, = payloads(sender)
+    assert body['event_id'] == 'outer' and 'msg_id' not in body
+    assert body['markdown']['content'] == '欢迎' and body['keyboard']
+
+
+async def test_member_add_image_uses_same_group_and_event(sender):
+    source = event(sender, 'GROUP_MEMBER_ADD', group_openid='g', member_openid='member')
+    sender._client.request.side_effect = [response(file_info='image'), response(id='sent')]
+    assert await source.reply_image('https://example.invalid/welcome.png') == {'id': 'sent'}
+    upload, send = sender._client.request.await_args_list
+    assert upload.args[1] == '/v2/groups/g/files'
+    assert send.args[1] == '/v2/groups/g/messages'
+    body = send.kwargs['json']
+    assert body['media'] == {'file_info': 'image'}
+    assert body['event_id'] == 'outer' and 'msg_id' not in body
+
+
+@pytest.mark.parametrize(('kind', 'group_id', 'event_id'), [
+    ('GROUP_MEMBER_ADD', 'g', ''), ('GROUP_MEMBER_ADD', '', 'outer'), ('GROUP_MEMBER_REMOVE', 'g', 'outer'),
+])
+async def test_non_replyable_event_does_not_send_or_upload(sender, kind, group_id, event_id):
+    source = Event.from_websocket('bot', {
+        't': kind, 'id': event_id,
+        'd': {'group_openid': group_id, 'member_openid': 'member', 'id': 'inner'},
+    })
+    source._sender = sender
+    assert not source.reply_endpoint
+    assert await source.reply('欢迎') is None
     assert await source.reply_image(b'image') is None
     assert await source.reply_file('https://example.invalid/document') is None
     sender._client.request.assert_not_awaited()
