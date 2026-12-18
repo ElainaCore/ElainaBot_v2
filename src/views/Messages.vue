@@ -1152,17 +1152,14 @@ async function refreshMsgId() {
   }
 }
 
-function requestGroupRefresh(chat) {
-  return axios.post('/api/message/group-info/refresh', {
-    group_id: chat.chat_id,
-    appid: chat.appid || app.currentBotId || ''
-  })
+function canBatchRefreshGroup(chat) {
+  return !!chat?.chat_id && chat.in_group !== false && chat.in_group !== 0
 }
 
-function isHandledGroupError(error) {
-  const data = error.response?.data
-  return !!(data?.removed || data?.left_group)
-}
+const pageRefreshGroups = computed(() => chats.value.filter(canBatchRefreshGroup).slice(0, 25))
+const currentRefreshDisabled = computed(
+  () => !current.value?.chat_id || !!refreshingGroup.value || refreshingPage.value
+)
 
 function syncCurrentChat() {
   if (!current.value) return
@@ -1172,16 +1169,29 @@ function syncCurrentChat() {
   if (refreshed) Object.assign(current.value, refreshed)
 }
 
-async function refreshGroup(chat) {
+async function refreshGroup(chat, { allowLeft = false } = {}) {
   let removed = false
   let groupInfo
   const selection = _selectId
   try {
-    const response = await requestGroupRefresh(chat)
+    const response = await axios.post('/api/message/group-info/refresh', {
+      group_id: chat.chat_id,
+      appid: chat.appid || app.currentBotId || '',
+      allow_left: allowLeft
+    })
     groupInfo = response.data?.data?.group_info
+    if (allowLeft && selection === _selectId) {
+      if (response.data?.data?.bot_state) chat.in_group = true
+      groupActionMessage.value = response.data?.message || '群信息已更新'
+    }
   } catch (error) {
-    if (!isHandledGroupError(error)) throw error
-    removed = true
+    const data = error.response?.data
+    if (!data?.removed && !data?.left_group) throw error
+    removed = data.removed
+    if (allowLeft && data.left_group && selection === _selectId) {
+      chat.in_group = false
+      groupRefreshError.value = data.message || '机器人当前不在该群'
+    }
   }
   await fetchChats()
   if (removed && current.value?.chat_id === chat.chat_id && current.value?.appid === chat.appid) {
@@ -1197,13 +1207,14 @@ async function refreshGroup(chat) {
 
 async function refreshGroupInfo() {
   const chat = current.value
-  if (!chat?.chat_id || apiChatType.value !== 'group' || refreshingGroup.value || refreshingPage.value) return
+  if (apiChatType.value !== 'group' || currentRefreshDisabled.value) return
   const selection = _selectId
   const appid = currentAppid()
   refreshingGroup.value = chat.chat_id
   groupRefreshError.value = ''
+  groupActionMessage.value = ''
   try {
-    await refreshGroup(chat)
+    await refreshGroup(chat, { allowLeft: true })
     if (_unmounted || selection !== _selectId) return
     const cacheKey = `${appid}:${chat.chat_id}`
     delete _rolesCache[cacheKey]
@@ -1217,7 +1228,7 @@ async function refreshGroupInfo() {
 }
 
 async function refreshPageGroups() {
-  const groups = chats.value.filter((c) => c.chat_id).slice(0, 25)
+  const groups = pageRefreshGroups.value
   if (apiChatType.value !== 'group' || !groups.length || refreshingPage.value || refreshingGroup.value) return
   refreshingPage.value = true
   const context = `${chatType.value}:${app.currentBotId}`
@@ -1244,13 +1255,11 @@ async function refreshPageGroups() {
 
 const groupAutoRefreshLabel = computed(() => {
   const state = groupAutoRefresh.value
-  const rate = `每分钟最多 ${state?.groups_per_minute ?? 20} 个群`
+  const rate = `每秒最多 ${state?.groups_per_second ?? 25} 个群`
   if (!state?.enabled) return `更新全部群信息 · ${rate}`
   if (state.resume_pending) return '更新全部群信息 · 等待自动续跑'
   if (state.running) return `更新全部群信息（${state.completed}/${state.total}）· ${rate}`
-  const hours = state.interval_seconds / 3600
-  const failed = state.failed ? ` · 上轮有 ${state.failed} 个群更新失败` : ''
-  return `自动更新已启用 · ${rate} · 每轮完成 ${hours} 小时后再次更新${failed}`
+  return `正在准备更新全部群信息 · ${rate}`
 })
 
 const groupAutoRefreshUrl = '/api/message/group-info/auto-refresh'
@@ -1847,8 +1856,8 @@ onUnmounted(() => {
           <span>{{ chatSearch ? '搜索结果' : chatType === 'remark' ? '已备注的会话' : '最近会话' }}</span>
           <button
             v-if="apiChatType === 'group'"
-            :disabled="!chats.length || !!refreshingGroup || refreshingPage"
-            title="更新本页前 25 个群的信息"
+            :disabled="!pageRefreshGroups.length || !!refreshingGroup || refreshingPage"
+            title="更新本页群信息，跳过已退群的群聊（最多 25 个）"
             @click="refreshPageGroups"
           >
             <SvgIcon name="refresh" :size="12" :class="{ spinning: refreshingPage }" />
@@ -2029,7 +2038,7 @@ onUnmounted(() => {
               <button
                 v-if="apiChatType === 'group'"
                 class="icon-button desktop-action"
-                :disabled="!!refreshingGroup || refreshingPage"
+                :disabled="currentRefreshDisabled"
                 title="更新群信息"
                 aria-label="更新当前群信息"
                 @click="refreshGroupInfo"
@@ -2791,7 +2800,7 @@ onUnmounted(() => {
                 </button>
                 <button
                   class="secondary-button"
-                  :disabled="!!refreshingGroup || refreshingPage"
+                  :disabled="currentRefreshDisabled"
                   @click="refreshGroupInfo"
                 >
                   <SvgIcon
@@ -2886,16 +2895,19 @@ onUnmounted(() => {
           已更新 {{ groupAutoRefresh.updated }} / {{ groupAutoRefresh.total }} 个群。
           <span v-if="groupAutoRefresh.failed">失败 {{ groupAutoRefresh.failed }} 个。</span>
         </p>
-        <p v-if="groupAutoRefresh?.resume_pending" role="status">框架重启后正在等待自动继续。</p>
-        <p>继续会跳过已更新的群，重新开始会从头更新所有群。</p>
+        <p v-if="groupAutoRefresh?.resume_pending" role="status">框架重启后将继续未完成的更新。</p>
+        <p v-else-if="groupAutoRefresh?.last_completed" role="status">本次更新已结束。</p>
+        <p>每次只更新一轮，自动跳过已退群的群聊。继续更新会跳过已更新的群，重新开始会从头更新。</p>
         <p v-if="groupAutoRefreshError" class="remark-error" role="alert">{{ groupAutoRefreshError }}</p>
       </div>
       <template #action>
         <div class="group-refresh-actions">
           <n-button v-if="groupAutoRefresh?.enabled" :disabled="groupAutoRefreshBusy"
-            @click="updateGroupAutoRefresh('stop')">关闭自动更新</n-button>
-          <n-button :disabled="groupAutoRefreshBusy" @click="updateGroupAutoRefresh('restart')">重新开始</n-button>
-          <n-button type="primary" :disabled="groupAutoRefreshBusy"
+            @click="updateGroupAutoRefresh('stop')">暂停更新</n-button>
+          <n-button :type="groupAutoRefresh?.last_completed ? 'primary' : 'default'" :disabled="groupAutoRefreshBusy"
+            @click="updateGroupAutoRefresh('restart')">重新开始</n-button>
+          <n-button v-if="!groupAutoRefresh?.enabled || groupAutoRefresh?.resume_pending"
+            :type="groupAutoRefresh?.last_completed ? 'default' : 'primary'" :disabled="groupAutoRefreshBusy"
             @click="updateGroupAutoRefresh('resume')">继续更新</n-button>
         </div>
       </template>
