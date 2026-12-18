@@ -59,28 +59,29 @@ async def test_all_methods_record_errors_even_when_caller_discards_them(errors):
     assert 'private-' not in str(errors)
 
 
-async def test_ignored_remedied_and_stream_errors_are_logged_once(errors, monkeypatch):
+async def test_reply_push_and_stream_errors_are_logged_once(errors, monkeypatch):
     monkeypatch.setattr('core.message.sender.cfg', SimpleNamespace(get_bot_setting=lambda appid, key, default: default))
     sender = sender_with(
-        response(400, {'code': 11293, 'message': '忽略码'}),
+        response(400, {'err_code': 11293, 'message': '回复失败'}),
         response(400, {'err_code': 40034006, 'message': '被拦截'}),
         response(429, {'message': '限频'}),
     )
     sender._handle_send_failure = AsyncMock(return_value=True)
     event = SimpleNamespace(raw={'content': '原消息'})
     payload = {'content': '回复'}
-    assert await sender._send_with_error_handling('/v2/groups/g/messages', payload, event) == (False, None)
-    sender._handle_send_failure.assert_not_awaited()
+    result = {'err_code': 11293, 'message': '回复失败'}
+    assert await sender._send_with_error_handling('/v2/groups/g/messages', payload, event) == (False, result)
+    sender._handle_send_failure.assert_awaited_once_with('/v2/groups/g/messages', result, event)
     assert not (await sender.send_to_user('u', '发送', msg_type=0))[0]
-    sender._handle_send_failure.assert_awaited_once()
+    assert sender._handle_send_failure.await_count == 2
     with pytest.raises(RuntimeError, match='限频'):
         await sender.send_stream_to_user('u', '内容')
-    assert [json.loads(row['traceback'])['message'] for row in errors] == ['忽略码', '被拦截', '限频']
+    assert [json.loads(row['traceback'])['message'] for row in errors] == ['回复失败', '被拦截', '限频']
     assert '原消息' in errors[0]['content']
     assert json.loads(errors[0]['context']) == payload
 
 
-@pytest.mark.parametrize(('version', 'auth_error'), [('new', {'err_code': 40011027}), ('old', {'code': 11244})])
+@pytest.mark.parametrize(('version', 'auth_error'), [('new', {'err_code': 40011027}), ('old', {'err_code': 11244})])
 async def test_token_retry_and_business_errors_do_not_log_success(errors, monkeypatch, version, auth_error):
     monkeypatch.setattr('core.network.api_errors.qq_retry_delay', lambda attempt: 0)
     sender = sender_with(

@@ -148,8 +148,9 @@ async def test_announcement_pages_and_errors(bot, monkeypatch):
     sender.get_json.return_value = True, {}
     assert await sender.get_group_announces('g', limit=99, cursor='x+y=', return_error=True) == ({'announces': [], 'next_cursor': ''}, None)
     sender.get_json.assert_awaited_with('/v2/groups/g/announces', params={'limit': 50, 'cursor': 'x+y='})
-    sender.get_json.return_value = False, {'code': 11253}
-    assert await sender.get_group_announcements('g', return_error=True) == (None, {'code': 11253})
+    failure = {'code': 123, 'err_code': 11253}
+    sender.get_json.return_value = False, failure
+    assert await sender.get_group_announcements('g', return_error=True) == (None, failure)
     assert await sender.get_group_announces('g') is None
     monkeypatch.setattr(shared, '_bot_manager', SimpleNamespace(_bots={'app': bot}))
     request = SimpleNamespace(json=AsyncMock(return_value={'appid': 'app', 'group_id': 'g', 'cursor': 'x+y='}))

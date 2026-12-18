@@ -103,5 +103,5 @@ def test_restart_recovery_terminates_listener_then_binds(monkeypatch):
 
     assert attempts == [('0.0.0.0', 5200)] * 3
     assert terminated_ports == [5200, 5200]
-    assert sleep_intervals == [0.1, 0.1]
+    assert sleep_intervals == [0.1, 0.2]
     assert http_server.RESTART_RECOVERY_ENV not in os.environ

@@ -179,3 +179,22 @@ async def test_dynamic_fallback_setting_takes_effect_without_rebuilding_index():
     sink.clear()
     await _dispatch_and_collect(pm, 'hello')
     assert sink == [('fallback', 'hello', 'hello')]
+
+
+async def test_dynamic_fallback_evaluated_once_only_for_eligible_handlers():
+    sink, calls = [], []
+
+    def check(event):
+        calls.append(event.content)
+        return True
+
+    handlers = _build_fallback_handlers(sink, check)
+    pm = _make_manager(handlers)
+    await _dispatch_and_collect(pm, 'hello')
+    await _dispatch_and_collect(pm, '/ping')
+    assert calls == ['hello', '/ping']
+    assert sink == [('fallback', 'hello', 'hello'), ('command', 'ping', '/ping')]
+    handlers[-1]['direct_only'] = True
+    pm._build_dispatch_index()
+    await _dispatch_and_collect(pm, 'ping')
+    assert calls == ['hello', '/ping']

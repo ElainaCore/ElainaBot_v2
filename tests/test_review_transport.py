@@ -195,7 +195,7 @@ async def test_ws_hot_reconfiguration_finishes_accepted_messages(monkeypatch, en
     monkeypatch.setattr(registry, '_create_ws_client', lambda *_: replacement)
     await client._on_dispatch(frame(1))
     await started.wait()
-    updated = asyncio.create_task(registry._update_one('a', dict(settings, websocket={'enabled': enabled, 'reconnect_interval': 6})))
+    updated = asyncio.create_task(registry._update_one('a', dict(settings, websocket={'enabled': enabled, 'custom_url': 'wss://example.invalid/ws'})))
     try:
         await asyncio.sleep(0)
         assert not updated.done()

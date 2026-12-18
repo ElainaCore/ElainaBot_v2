@@ -51,6 +51,16 @@ class TestLogsType:
         assert data.get('page') == 2
         assert data.get('page_size') == 10
 
+    @pytest.mark.parametrize('args', ['size=-1', 'size=0', 'page=0', 'size=bad', 'page=99999999999999999999'])
+    async def test_reject_invalid_page(self, api_client, auth_cookies, args):
+        response = await api_client.get(f'/api/logs/framework?{args}', cookies=auth_cookies)
+        assert response.status == 400
+
+    async def test_bound_log_page(self, api_client, auth_cookies):
+        response = await api_client.get('/api/logs/error?size=100000', cookies=auth_cookies)
+        assert response.status == 200
+        assert (await response.json())['page_size'] == 200
+
 
 class TestLoginLogs:
     """登录日志接口测试"""

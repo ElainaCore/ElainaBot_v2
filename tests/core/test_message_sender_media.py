@@ -61,7 +61,7 @@ async def test_voice_url_download_failure_is_saved_without_warning(monkeypatch, 
 async def test_voice_upload_failure_is_saved_without_warning(monkeypatch, caplog):
     sender = _RecordingSender()
     event = _event()
-    event.error = {'code': 40093013, 'message': '上传音频时长超过限制'}
+    event.error = {'err_code': 40093013, 'message': '上传音频时长超过限制'}
 
     async def download_ok(self, url, *, silent=False):
         assert silent is True
@@ -84,7 +84,7 @@ async def test_voice_upload_failure_is_saved_without_warning(monkeypatch, caplog
     assert result is None
     assert len(sender.errors) == 1
     assert 'URL直传与本地上传均失败' in sender.errors[0][0]
-    assert sender.errors[0][1]['code'] == 40093013
+    assert sender.errors[0][1]['err_code'] == 40093013
     assert not any('URL直传与本地上传均失败' in record.getMessage() for record in caplog.records)
 
 

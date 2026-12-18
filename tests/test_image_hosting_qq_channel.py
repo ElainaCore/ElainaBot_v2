@@ -16,6 +16,8 @@ from modules.image_hosting.main import ImageHosting
     (200, {'code': 0}, True),
     (202, {'code': 0, 'data': {'message_audit': {'audit_id': 'pending'}}}, True),
     (200, {'id': 'channel-message'}, False),
+    (200, {'id': 'channel-message', 'code': 40001}, False),
+    (200, {'id': 'channel-message', 'code': 0, 'err_code': 40001}, True),
 ])
 async def test_unconfirmed_channel_upload_uses_next_bed(monkeypatch, status, body, fallback_expected):
     bed = Bed({'enabled': True, 'channel_id': '123'})

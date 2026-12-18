@@ -135,17 +135,18 @@ def _parse_suite(name, data, global_cfg):
         return configs
 
     # Treat entire suite data as one config with overrides
+    inner_overrides = data.get('overrides', {})
     base = {
         'name': name,
         'description': data.get('description', ''),
-        'duration_seconds': data.get('duration_seconds', 60),
+        'duration_seconds': inner_overrides.get('duration_seconds', data.get('duration_seconds', 60)),
+        'cooldown_seconds': data.get('cooldown_seconds', 5),
         'concurrent_users': data.get('concurrent_users', 1),
-        'rate_per_second': data.get('rate_per_second', 1),
+        'rate_per_second': inner_overrides.get('rate_per_second', data.get('rate_per_second', 1)),
         'mock_mode': mock_mode,
     }
     cfg = StressTestConfig.from_dict(base)
     # Flatten: if YAML has nested "overrides:" key, unpack its contents
-    inner_overrides = data.get('overrides', {})
     extra = {k: v for k, v in data.items() if k not in base}
     # Merge: inner overrides take priority, rest fill in
     cfg.overrides = {**extra, **inner_overrides}

@@ -5,6 +5,7 @@ Checks: purge behavior at 5000 entries, memory leak, dedup accuracy.
 """
 
 import asyncio
+import random
 import time
 import uuid
 
@@ -34,26 +35,27 @@ class DedupPressureTest(BaseStressTest):
 
         unique_ids = 0
         dup_ids = 0
+        last_id = None
+        rng = random.Random(42)
 
         while time.time() < end_time and not self._stop_event.is_set():
             # Generate message IDs — some duplicates
-            msg_id = f'msg_{uuid.uuid4().hex[:12]}'
-            if unique_ids > 100 and time.time() % 1.0 < self._dup_rate:
-                # Reuse a recent ID
-                pass  # Simplified: dedup tests need message_id matching
+            expected_dup = last_id is not None and rng.random() < self._dup_rate
+            msg_id = last_id if expected_dup else f'msg_{uuid.uuid4().hex}'
+            last_id = msg_id
 
             t0 = time.perf_counter()
             is_dup = self._dedup.is_dup(msg_id)
             dt = time.perf_counter() - t0
 
-            self._metrics.counter('events_total', suite_label).inc()
+            self.record_event(is_dup == expected_dup)
             if is_dup:
                 dup_ids += 1
                 self._metrics.counter('events_duplicate', suite_label).inc()
             else:
                 unique_ids += 1
 
-            self._metrics.record_latency('dedup_latency_seconds', dt, suite_label)
+            self.record_latency(dt)
 
             # Track hashmap size
             if unique_ids % 1000 == 0:

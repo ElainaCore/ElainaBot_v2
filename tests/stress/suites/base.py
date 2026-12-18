@@ -212,8 +212,11 @@ class BaseStressTest(ABC):
         # Throughput — use already-populated successful count
         self._result.throughput_avg = self._result.successful / dur
 
-        # Latency — aggregate ALL label variants (suites use different extra labels)
-        all_histograms = self._metrics.get_all('dispatch_latency_seconds')
+        # The collector is shared. Merge label variants only within this suite.
+        all_histograms = [
+            metric for metric in self._metrics.get_all('dispatch_latency_seconds')
+            if metric.labels.get('suite') == self.suite_name
+        ]
         if all_histograms:
             merged = _merge_histograms(all_histograms)
             if merged['count'] > 0:

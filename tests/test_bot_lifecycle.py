@@ -192,10 +192,12 @@ async def test_websocket_hot_config_uses_live_connection_settings(tmp_path, monk
     bot = BotInstance(config, str(tmp_path), connection_status=registry._connection_status)
     registry._bots[bot.appid] = bot
     await registry._update_one(bot.appid, config)
+    previous = bot.ws_client
+    settings.update(reconnect_interval=7, max_reconnects=3)
+    await registry._update_one(bot.appid, config)
+    assert bot.ws_client is previous
     for key, value, attr, expected in [
         ('custom_url', 'wss://example.invalid/ws', '_custom_url', 'wss://example.invalid/ws'),
-        ('reconnect_interval', 7, '_reconnect_interval', 7),
-        ('max_reconnects', 3, '_max_reconnects', 3),
         ('identify', {'name': 'client'}, '_client_name', 'client'),
         ('subscribe_channel_events', True, '_subscribe_channel_events', True),
     ]:

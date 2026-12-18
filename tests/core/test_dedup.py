@@ -79,6 +79,26 @@ class TestDedupSelfCollision:
 class TestDedupTTL:
     """TTL 过期清除"""
 
+    def test_expired_before_cleanup_and_active_secondary_id(self):
+        dedup = _EventDedup()
+        now = time.time()
+        dedup._next_purge = now + 60
+        dedup._seen.update(expired=now - 1, active=now + 60)
+        assert dedup.is_dup('expired', 'active') is True
+        assert dedup.is_dup('expired', 'expired') is False
+        assert dedup.is_dup('expired') is True
+        assert list(dedup._seen) == ['active', 'expired']
+
+    def test_expired_backlog_is_drained_in_batches(self):
+        dedup = _EventDedup()
+        past = time.time() - 1
+        dedup._seen.update(dict.fromkeys(range(1, 30001), past))
+        assert not dedup.is_dup(30000)
+        assert 1 < len(dedup._seen) < 30000
+        for _ in range(20):
+            assert dedup.is_dup(30000)
+        assert list(dedup._seen) == [30000]
+
     def test_expired_id_not_dup(self):
         dedup = _EventDedup()
         assert dedup.is_dup('msg_001') is False

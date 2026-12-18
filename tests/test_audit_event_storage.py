@@ -33,6 +33,60 @@ def events():
     return handler
 
 
+async def test_member_events_update_count_even_when_queue_is_full(bot, events):
+    logs = bot.log_service
+    bot.sender._forget_group_record = Mock()
+    await logs.db_execute("INSERT INTO groups_users(group_id,group_member_num) VALUES ('g',10)")
+    logs._data_write_queue.maxsize = 1
+    assert logs.db_queue("UPDATE groups_users SET group_name='G' WHERE group_id='g'")
+    events._record_full_access_group(bot, 'g')
+    assert ('bot', 'g') not in events._full_access_cache
+    event = SimpleNamespace(group_id='g', user_id='u', raw={})
+    for adding, count in ((True, 11), (True, 11), (False, 10), (False, 10)):
+        change = events._handle_group_member_add if adding else events._handle_group_member_remove
+        await change(bot, event)
+        assert await logs.group_member_count('g') == int(adding)
+        assert await logs.db_fetch_value("SELECT group_member_num FROM groups_users WHERE group_id='g'") == count
+    assert bot.sender._forget_group_record.call_count == 2
+    await logs._flush_type('_data')
+    events._record_full_access_group(bot, 'g')
+    assert ('bot', 'g') in events._full_access_cache
+
+
+async def test_group_state_survives_full_data_queue(bot, events):
+    logs = bot.log_service
+    bot.sender._forget_group_record = Mock()
+    logs._data_write_queue.maxsize = 1
+    assert logs.db_queue("INSERT INTO users(user_id) VALUES ('queued')")
+    event = SimpleNamespace(event_type='GROUP_MESSAGE_CREATE', group_id='g', is_at_self=True,
+                            bot_member_role='owner', is_at_all=True)
+    await events._dispatch_message_event(bot, event, bot.appid)
+    row = await logs.db_fetch_one("SELECT is_full_access, is_admin FROM groups_users WHERE group_id='g'")
+    assert row == {'is_full_access': 1, 'is_admin': 1}
+    bot.sender._forget_group_record.assert_called_once_with('g')
+
+
+async def test_member_count_update_failure_rolls_back_membership(bot):
+    logs = bot.log_service
+    await logs.db_execute("INSERT INTO groups_users(group_id,group_member_num) VALUES ('g',4)")
+    await logs.db_execute("CREATE TRIGGER reject_count BEFORE UPDATE OF group_member_num ON groups_users "
+                          "BEGIN SELECT RAISE(ABORT,'reject count'); END")
+    with pytest.raises(sqlite3.IntegrityError, match='reject count'):
+        await logs.group_member_touch('g', 'u', '2026-12-18', adjust_count=True)
+    assert await logs.group_member_count('g') == 0
+    await logs.group_member_touch('g', 'u', '2026-12-18')
+    assert await logs.db_fetch_value("SELECT group_member_num FROM groups_users WHERE group_id='g'") == 4
+
+
+async def test_expired_known_user_not_suppressed_during_cleanup_delay(bot, events, monkeypatch):
+    monkeypatch.setattr('core.bot.event.cfg.get_bot_setting', lambda *args: True)
+    events._known_users[(bot.appid, 'new')] = 1
+    events._cache_clean_ts = float('inf')
+    item = _TrackItem(bot, bot.appid, 'new', '', '', '', False, False, {'appid': bot.appid})
+    await events._track_user(item)
+    bot.sender.reply.assert_awaited_once()
+
+
 async def test_subscription_events_preserve_new_grants_and_permanent_templates(bot, events):
     logs = bot.log_service
     legacy = {'template_id': 42, 'subscribe_id': 'old', 'op': 1, 'update_ts': 1}

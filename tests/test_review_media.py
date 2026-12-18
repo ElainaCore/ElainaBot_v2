@@ -34,7 +34,7 @@ async def test_fallback_voice_hook_can_wait_for_a_second_voice(monkeypatch, spli
 
     async def post(self, endpoint, payload):
         if 'url' in payload:
-            return False, {'code': 40093013 if split else 123}
+            return False, {'err_code': 40093013 if split else 123}
         return True, {'file_info': 'media', 'id': 'sent'}
 
     async def forward(data):
