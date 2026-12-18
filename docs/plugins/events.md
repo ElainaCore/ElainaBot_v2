@@ -85,6 +85,8 @@ async def show_scene(event, match):
 | 好友 | `FRIEND_ADD` / `FRIEND_DEL` | 添加或删除机器人好友 |
 | 订阅 | `SUBSCRIBE_MESSAGE_STATUS` | 用户开启或关闭消息订阅 |
 
+单聊推送默认开启，新增和迁移的好友记录默认使用 `members.allow_proactive_msg=1`。开关事件本身能确认好友关系，首次收到也会补齐好友记录。关闭推送时该字段设为 `0`，重新开启时恢复为 `1`，两种操作都保留单聊映射。批量推送请筛选 `allow_proactive_msg=1`。使用 `await bot.log_service.can_push_to_friend(user_id)` 可按单聊 OpenID 或已映射的 Union ID 检查名单资格。平台返回 `40054013` 时按删除好友处理。
+
 省略 `event_types` 或传入空列表时，处理器默认参与各种事件的匹配，要求显式订阅的情况除外。`MESSAGE_REACTION_ADD`、`MESSAGE_REACTION_REMOVE` 和 `GUILD_UPDATE` 只由框架记录，不会分发给插件处理器。
 
 在面板「机器人配置 → 消息处理」可以开启「回调事件需显式订阅」（`message.interaction_explicit_only`，默认 `false`）。开启后，每个接收回调的处理器都要单独在 `event_types` 中声明 `INTERACTION_CREATE`。保存后只影响该机器人后续的回调事件。[按钮示例](interactions.md#让按钮触发回复)

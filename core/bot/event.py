@@ -784,7 +784,12 @@ class EventHandlerMixin:
         self._log_lifecycle(bot, 'friend_del', {'user_id': uid}, raw_event=event.raw)
 
     async def _handle_private_msg_setting(self, bot, event):
-        uid = event.user_id or ''
+        uid = event.raw_user_id or event.user_id or ''
+        if uid and event.allow_proactive_msg is not None:
+            try:
+                await bot.log_service.set_private_push(uid, event.allow_proactive_msg)
+            except Exception as exc:
+                report_error(FRAMEWORK, '单聊推送状态同步', exc, context={'appid': event.appid, 'user_id': uid, 'event_type': event.event_type})
         self._log_lifecycle(bot, event.event_type.lower(), {'user_id': uid}, raw_event=event.raw)
 
     async def _handle_subscribe_status(self, bot, event):

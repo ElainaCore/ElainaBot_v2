@@ -100,6 +100,14 @@ _GROUPS_USERS_DEFINITION = f"""(
             {_GROUP_PROFILE_DEFINITION}
         )"""
 
+# 单聊推送默认开启，关闭推送仍是好友。
+_MEMBERS_SQL = """
+        CREATE TABLE IF NOT EXISTS members (
+            user_id TEXT PRIMARY KEY,
+            allow_proactive_msg INTEGER NOT NULL DEFAULT 1
+        );
+    """
+
 # 群成员: 一用户一行, 是成员数据的唯一权威存储。
 # WITHOUT ROWID 让整表按 (group_id, user_id) 聚集, 单群读取即顺序扫描,
 # 因此不需要任何二级索引。
@@ -210,9 +218,7 @@ _SCHEMAS = {
             name TEXT DEFAULT '',
             state INTEGER DEFAULT 0
         );
-        CREATE TABLE IF NOT EXISTS members (
-            user_id TEXT PRIMARY KEY
-        );
+        {_MEMBERS_SQL}
         CREATE TABLE IF NOT EXISTS c2c_openids (
             union_openid TEXT PRIMARY KEY,
             user_openid TEXT NOT NULL
@@ -289,6 +295,7 @@ _INDEXES = {
 
 _DATA_MIGRATIONS = [
     ('users', 'state', 'INTEGER DEFAULT 0'),
+    ('members', 'allow_proactive_msg', 'INTEGER NOT NULL DEFAULT 1'),
     *(('groups_users', name, definition) for name, definition in _GROUP_PROFILE_COLUMNS.items()),
 ]
 
@@ -531,6 +538,8 @@ def migrate_data_db(conn, *, thorough_verify=False):
     """
     result = {'ok': False, 'migrated': False, 'checked': 0,
               'mismatched': 0, 'reason': ''}
+    # 离线迁移可能没有经过启动时的建表步骤。
+    conn.execute(_MEMBERS_SQL)
     for table, col, col_def in _DATA_MIGRATIONS:
         try:
             existing = {row[1] for row in conn.execute(f'PRAGMA table_info({table})').fetchall()}
@@ -581,6 +590,7 @@ def _migrate_data_tables(conn):
             current = tuple(row[1] for row in conn.execute('PRAGMA table_info(groups_users)'))
             if (
                 current == _GROUPS_USERS_COLUMNS
+                and 'allow_proactive_msg' in {row[1] for row in conn.execute('PRAGMA table_info(members)')}
                 and _table_exists(conn, 'group_members')
                 and _table_exists(conn, 'bots')
                 and not _table_exists(conn, 'group_bot_admin')

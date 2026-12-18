@@ -398,7 +398,7 @@ async def query_group_record(event, match):
 
 @handler(r'^刷新群信息$', name='刷新群信息', desc='更新当前群资料', owner_only=True, group_only=True)
 async def refresh_group_info(event, match):
-    result = await event.sender.refresh_group_info(event.group_id)
+    result = await event.sender.refresh_group_info(event.group_id, allow_left=True)
     if not result['group_info'] and not result['bot_state']:
         error = json.dumps(result['errors'], ensure_ascii=False)
         return await event.reply(f'❌ 更新失败\n{error}')

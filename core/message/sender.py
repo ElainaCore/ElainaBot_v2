@@ -189,9 +189,7 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
             return
         action, openid = failure.action, failure.openid
         try:
-            if action == Action.REJECT_PUSH:
-                await logs.friend_row_delete(openid, invalidate_mapping=False)
-            elif action == Action.DISABLE_PUSH:
+            if action == Action.DISABLE_PUSH:
                 await logs.db_execute('UPDATE groups_users SET allow_proactive_msg=0 WHERE group_id=?', (openid,))
                 self._forget_group_record(openid)
             elif action in (Action.REMOVE_USER, Action.REMOVE_FRIEND):

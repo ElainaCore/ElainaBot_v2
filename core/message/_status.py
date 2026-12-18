@@ -31,14 +31,13 @@ class Action(Enum):
     REMOVE_GROUP = auto()
     REMOVE_MEMBER = auto()
     MARK_LEFT = auto()
-    REJECT_PUSH = auto()
     DISABLE_PUSH = auto()
 
 
 _USER_ERRORS = {
     RESOURCE_MISSING: Action.REMOVE_USER,
     NOT_FRIENDS: Action.REMOVE_FRIEND,
-    USER_REJECTED: Action.REJECT_PUSH,
+    USER_REJECTED: Action.REMOVE_FRIEND,
 }
 _GROUP_ERRORS = {
     RESOURCE_MISSING: Action.REMOVE_GROUP,

@@ -313,7 +313,7 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
                 raise RuntimeError('清理失效记录前写入 data.db 失败')
 
     async def friend_row_delete(self, user_id, *, delete_user=False, invalidate_mapping=True):
-        """移除好友及其别名。仅用户不存在时删除资料，拒收时保留单聊映射。"""
+        """移除好友及其别名。仅用户不存在时删除资料。"""
         if not user_id:
             return
         if delete_user:
@@ -338,16 +338,48 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
                 conn.execute("UPDATE c2c_openids SET user_openid='' WHERE user_openid=?", (user_id,))
             return aliases
 
+    async def set_private_push(self, user_id, enabled):
+        """单聊推送开关事件同时确认好友关系，名单统一使用原始 OpenID。"""
+        if not user_id:
+            return
+        await self.db_execute_ops((
+            ('INSERT INTO members (user_id, allow_proactive_msg) VALUES (?, ?) '
+             'ON CONFLICT(user_id) DO UPDATE SET allow_proactive_msg=excluded.allow_proactive_msg',
+             (user_id, int(enabled))),
+            # 清除旧名单中的 Union ID 别名，避免同一好友收到两条推送。
+            ('DELETE FROM members WHERE user_id<>? AND user_id IN '
+             '(SELECT union_openid FROM c2c_openids WHERE user_openid=?)', (user_id, user_id)),
+        ))
+
+    async def can_push_to_friend(self, user_id):
+        """按好友名单查询推送资格，同时支持已映射的 Union ID。"""
+        if not user_id:
+            return False
+        return bool(await self.db_fetch_value(
+            'SELECT allow_proactive_msg FROM members WHERE user_id=COALESCE('
+            '(SELECT user_openid FROM c2c_openids WHERE union_openid=?), ?)', (user_id, user_id),
+        ))
+
+    async def _store_c2c_openid(self, union_openid, user_openid, *, from_history=False):
+        sql = (
+            'INSERT INTO c2c_openids (union_openid, user_openid) VALUES (?, ?) '
+            'ON CONFLICT(union_openid) DO UPDATE SET user_openid=excluded.user_openid '
+            'WHERE NOT ? AND user_openid<>excluded.user_openid'
+        )
+        # 开关事件可能早于映射。原始 OpenID 已有好友记录时，旧别名不能绕过推送开关。
+        await self.db_execute_ops(
+            ((sql, (union_openid, user_openid, from_history)),),
+            on_change=(
+                'DELETE FROM members WHERE user_id=?1 AND ?1<>?2 AND EXISTS (SELECT 1 FROM members WHERE user_id=?2)',
+                (union_openid, user_openid),
+            ),
+        )
+
     async def remember_c2c_openid(self, union_openid, user_openid):
         """保存当前机器人的单聊地址，独立于原始消息日志的保留设置。"""
         if self._c2c_openids.get(union_openid) == user_openid:
             return
-        await self.db_execute(
-            'INSERT INTO c2c_openids (union_openid, user_openid) VALUES (?, ?) '
-            'ON CONFLICT(union_openid) DO UPDATE SET user_openid=excluded.user_openid '
-            'WHERE user_openid<>excluded.user_openid',
-            (union_openid, user_openid),
-        )
+        await self._store_c2c_openid(union_openid, user_openid)
         self._c2c_openids.put(union_openid, user_openid, 3600)
 
     async def resolve_c2c_openid(self, user_id):
@@ -360,10 +392,7 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
             logged_openid = await self._run_io(self._find_logged_c2c_openid, user_id)
             if logged_openid:
                 # 收到新消息时可能已写入更新的映射，历史记录只用于补空。
-                await self.db_execute(
-                    'INSERT OR IGNORE INTO c2c_openids (union_openid, user_openid) VALUES (?, ?)',
-                    (user_id, logged_openid),
-                )
+                await self._store_c2c_openid(user_id, logged_openid, from_history=True)
                 openid = await self.db_fetch_value(_C2C_OPENID_QUERY, (user_id,))
         cached = self._c2c_openids.get(user_id)
         if cached is not None:
