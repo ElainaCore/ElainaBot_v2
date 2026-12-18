@@ -69,7 +69,7 @@ class GroupLifecycleResult:
 class GroupLifecycleDelivery:
     """进程内投递回执；取消等待者不会取消实际处理。"""
 
-    def __init__(self, event, completion):
+    def __init__(self, event: GroupLifecycleEvent, completion: asyncio.Future[tuple[GroupLifecycleResult, ...]]):
         self.event = event
         self._completion = completion
 
