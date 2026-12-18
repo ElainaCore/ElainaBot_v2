@@ -1,8 +1,8 @@
-"""build_keyboard / build_prompt_keyboard 单元测试"""
+"""build_keyboard 单元测试"""
 
 from unittest.mock import patch
 
-from core.message.keyboard import build_keyboard, build_prompt_keyboard
+from core.message.keyboard import build_keyboard
 
 # ==================== build_keyboard 基础结构测试 ====================
 
@@ -572,108 +572,3 @@ class TestBuildKeyboardIntegration:
         assert len(rows) == 2
         assert rows[0]['buttons'][0]['render_data']['label'] == '选项A'
         assert rows[1]['buttons'][0]['render_data']['label'] == '取消'
-
-
-# ==================== build_prompt_keyboard 测试 ====================
-
-
-class TestBuildPromptKeyboard:
-    """prompt_keyboard 扩展按钮"""
-
-    def test_empty_input(self):
-        assert build_prompt_keyboard(None) is None
-        assert build_prompt_keyboard([]) is None
-        assert build_prompt_keyboard(()) is None
-
-    def test_dict_input(self):
-        """dict 输入直接包装返回"""
-        result = build_prompt_keyboard({'keyboard': {'content': {'rows': []}}})
-        assert result == {'keyboard': {'keyboard': {'content': {'rows': []}}}}
-
-    def test_single_string(self):
-        """单个字符串, 自动补全为按钮"""
-        result = build_prompt_keyboard(['选项1'])
-        keyboard = result['keyboard']
-        rows = keyboard['content']['rows']
-        assert len(rows) == 1
-        btn = rows[0]['buttons'][0]
-        assert btn['id'] == '1'
-        assert btn['render_data']['label'] == '选项1'
-        assert btn['render_data']['visited_label'] == '选项1'
-        assert btn['render_data']['style'] == 1
-        assert btn['action']['type'] == 2
-        assert btn['action']['data'] == 'elaina'
-        assert btn['action']['enter'] is True
-
-    def test_multiple_strings_max_3(self):
-        """最多 3 个按钮"""
-        result = build_prompt_keyboard(['A', 'B', 'C', 'D', 'E'])
-        rows = result['keyboard']['content']['rows']
-        assert len(rows[0]['buttons']) == 3
-        assert rows[0]['buttons'][0]['render_data']['label'] == 'A'
-        assert rows[0]['buttons'][1]['render_data']['label'] == 'B'
-        assert rows[0]['buttons'][2]['render_data']['label'] == 'C'
-
-    def test_list_tuple_items_with_style(self):
-        """list/tuple 格式: [label, style]"""
-        result = build_prompt_keyboard([('选项A', 2), ['选项B', 3]])
-        buttons = result['keyboard']['content']['rows'][0]['buttons']
-        assert buttons[0]['render_data']['label'] == '选项A'
-        assert buttons[0]['render_data']['style'] == 2
-        assert buttons[1]['render_data']['label'] == '选项B'
-        assert buttons[1]['render_data']['style'] == 3
-
-    def test_list_item_single_element(self):
-        """list 只有一个元素的格式: [label]"""
-        result = build_prompt_keyboard([('选项A',)])
-        btn = result['keyboard']['content']['rows'][0]['buttons'][0]
-        assert btn['render_data']['label'] == '选项A'
-        assert btn['render_data']['style'] == 1  # 默认值
-
-    def test_dict_button_items(self):
-        """dict 格式按钮: 仅自动补全 id 和 action, 不经过 render_data 加工"""
-        result = build_prompt_keyboard([{'text': '自定义', 'data': 'custom_data', 'style': 3}])
-        btn = result['keyboard']['content']['rows'][0]['buttons'][0]
-        # dict 格式保持原始结构, 仅 setdefault('id') 和 setdefault('action')
-        assert btn['id'] == '1'
-        assert btn['text'] == '自定义'
-        assert btn['data'] == 'custom_data'
-        assert btn['style'] == 3
-        assert btn['action']['type'] == 2
-        assert btn['action']['data'] == 'elaina'
-        assert btn['action']['enter'] is True
-
-    def test_mixed_formats(self):
-        """混合格式输入: dict 格式不经过 render_data 加工"""
-        inputs = [
-            '字符串按钮',
-            ('元组格式', 2),
-            {'text': '字典格式', 'data': 'dict_data', 'style': 3},
-        ]
-        result = build_prompt_keyboard(inputs)
-        buttons = result['keyboard']['content']['rows'][0]['buttons']
-        assert len(buttons) == 3
-        assert buttons[0]['render_data']['label'] == '字符串按钮'
-        assert buttons[1]['render_data']['label'] == '元组格式'
-        # dict 格式: text 保持在顶层, 不转为 render_data
-        assert buttons[2]['text'] == '字典格式'
-        assert buttons[2]['data'] == 'dict_data'
-        assert buttons[2]['style'] == 3
-
-    def test_empty_list_in_mixed(self):
-        """空 list 项匹配 isinstance(btn, list) → 创建空 label 按钮 (不跳过)"""
-        result = build_prompt_keyboard(['A', [], 'B'])
-        buttons = result['keyboard']['content']['rows'][0]['buttons']
-        # 空 list [] 也会产生一个 label='' 的按钮
-        assert len(buttons) == 3
-        assert buttons[0]['render_data']['label'] == 'A'
-        assert buttons[1]['render_data']['label'] == ''
-        assert buttons[2]['render_data']['label'] == 'B'
-
-    def test_prompt_buttons_plain_value(self):
-        """非列表/元组/字典的字符串直接包装"""
-        result = build_prompt_keyboard('单一字符串')
-        keyboard = result['keyboard']
-        rows = keyboard['content']['rows']
-        btn = rows[0]['buttons'][0]
-        assert btn['render_data']['label'] == '单一字符串'

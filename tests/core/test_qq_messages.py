@@ -53,6 +53,27 @@ def payloads(sender):
     return [call.kwargs['json'] for call in sender._client.request.await_args_list]
 
 
+@pytest.mark.parametrize('field', ['prompt_buttons', 'prompt_keyboard'])
+async def test_removed_prompt_fields_never_reach_qq(sender, field):
+    for send, args in (
+        (event(sender).reply, ('正文',)),
+        (sender.send_to_user, ('user', '正文')),
+        (sender.send_to_group, ('group', '正文')),
+        (sender.send_to_channel, ('channel', '正文')),
+    ):
+        with pytest.raises(TypeError, match=field):
+            await send(*args, **{field: ['旧选项']})
+    sender._client.request.assert_not_awaited()
+
+
+async def test_inline_keyboard_and_private_suggestions(sender):
+    await event(sender).reply('请选择', buttons=[[{'text': '确认', 'style': 4}]], suggest_prompt=['继续'])
+    body, = payloads(sender)
+    assert body['keyboard']['content']['rows'][0]['buttons'][0]['render_data']['style'] == 4
+    assert body['suggest_prompt'] == [{'text': '继续'}]
+    assert not {'prompt_buttons', 'prompt_keyboard'}.intersection(body)
+
+
 @pytest.mark.parametrize('kind', [0, 2])
 async def test_private_suggestions(sender, kind):
     suggestions = ['继续', {'text': '一' * 20}, '结束']

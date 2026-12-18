@@ -63,7 +63,7 @@ class MockMessageSender:
         msg_type=None,
         template_name=None,
         template_vars=None,
-        prompt_buttons=None,
+        suggest_prompt=None,
         auto_delete_time=None,
         **kwargs,
     ):
