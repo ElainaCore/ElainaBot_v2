@@ -80,15 +80,18 @@ async def test_ignored_remedied_and_stream_errors_are_logged_once(errors, monkey
     assert json.loads(errors[0]['context']) == payload
 
 
-async def test_token_retry_and_business_errors_do_not_log_success(errors):
+@pytest.mark.parametrize(('version', 'auth_error'), [('new', {'err_code': 40011027}), ('old', {'code': 11244})])
+async def test_token_retry_and_business_errors_do_not_log_success(errors, monkeypatch, version, auth_error):
+    monkeypatch.setattr('core.network.api_errors.qq_retry_delay', lambda attempt: 0)
     sender = sender_with(
-        response(401, {'code': 11244, 'message': '过期'}),
+        response(401, {**auth_error, 'message': '过期'}),
         response(200, {'code': 0, 'id': 'ok'}),
         response(200, {'code': '0', 'err_code': '11253', 'message': '无权限'}),
         response(200, {'success': False, 'error': '失败'}),
         response(204, b''),
         response(200, [{'id': 1}]),
     )
+    sender._token_mgr.api_version = version
     assert await sender.get_json('/test') == (True, {'code': 0, 'id': 'ok'})
     sender._token_mgr.refresh_token.assert_awaited_once()
     for _ in range(4):

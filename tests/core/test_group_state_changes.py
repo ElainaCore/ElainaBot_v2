@@ -44,8 +44,9 @@ def test_group_events(transport, kind, fields):
         fields = {**fields, 'bot_openid': 'self'}
     raw = frame(kind, **fields)
     event = Event.from_webhook({'X-Bot-Appid': 'app'}, json.dumps(raw)) if transport == 'webhook' else Event.from_websocket('app', raw)
-    assert event.is_lifecycle and event.is_group and not event.reply_endpoint
-    assert not event.needs_msg_id and not event.needs_event_id
+    assert event.is_lifecycle and event.is_group and not event.needs_msg_id
+    assert event.needs_event_id == (kind == GROUP_BOT_RECV_SCOPE_CHANGE)
+    assert event.reply_endpoint == ('/v2/groups/g/messages' if kind == GROUP_BOT_RECV_SCOPE_CHANGE else '')
     assert event.group_id == 'g' and event.timestamp == 1796119332
     assert event.op_member_openid == 'operator'
     assert event.user_id == event.raw_user_id == ('self' if kind == GROUP_MEMBER_ROLE_CHANGE else 'operator')
