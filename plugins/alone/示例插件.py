@@ -256,8 +256,8 @@ async def on_demo_ack(event, match):
 
 @handler(r'', name='用户入群回复', desc='新成员入群处理示例（默认不发送）', event_types=['GROUP_MEMBER_ADD'])
 async def on_group_member_add(event, match):
-    # 入群事件不支持 event_id 被动回复。群允许主动消息时可启用下面的示例。
-    # await event.send_to_group(event.group_id, f"欢迎新成员加入本群！🎉 你的群标识: {event.user_id}")
+    # 取消下一行注释即可用入群事件的顶层 event_id 回复到原群。
+    # await event.reply('欢迎新成员加入本群！🎉')
     pass
 
 

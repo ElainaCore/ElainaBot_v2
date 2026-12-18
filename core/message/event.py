@@ -124,7 +124,9 @@ _MSG_ID_TYPES = frozenset(
         DIRECT_MESSAGE_CREATE,
     }
 )
-_EVENT_ID_TYPES = frozenset({INTERACTION_CREATE, GROUP_ADD_ROBOT, GROUP_BOT_RECV_SCOPE_CHANGE, FRIEND_ADD, C2C_MSG_RECEIVE})
+# 群事件的回复路径与 event_id 绑定，避免只恢复路径却误发主动消息。
+_GROUP_EVENT_ID_TYPES = frozenset({GROUP_ADD_ROBOT, GROUP_MEMBER_ADD, GROUP_BOT_RECV_SCOPE_CHANGE})
+_EVENT_ID_TYPES = frozenset({*_GROUP_EVENT_ID_TYPES, INTERACTION_CREATE, FRIEND_ADD, C2C_MSG_RECEIVE})
 
 # 回复端点模板 (event_type -> lambda event: endpoint_str)
 _REPLY_ENDPOINTS = {
@@ -465,7 +467,7 @@ class Event:
         et = self.event_type
         if et == INTERACTION_CREATE:
             return self._fallback_msg_ep(strict=True) or f'/interactions/{self.message_id}'
-        if et in (GROUP_ADD_ROBOT, GROUP_BOT_RECV_SCOPE_CHANGE) and self.group_id and self.event_id:
+        if et in _GROUP_EVENT_ID_TYPES and self.group_id and self.event_id:
             return f'/v2/groups/{self.group_id}/messages'
         if et in (FRIEND_ADD, C2C_MSG_RECEIVE) and self.event_id:
             return self._fallback_msg_ep()

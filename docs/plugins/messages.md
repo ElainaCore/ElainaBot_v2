@@ -183,12 +183,12 @@ ok, data = await event.send_image('group', group_id, image_bytes, '图片通知'
 
 `send_to_group()` 和 `send_to_user()` 支持 `buttons`、`media`、`msg_type`、`skip_suffix`、`message_reference_id` 等消息载荷参数。被动回复时，`msg_id` 和 `event_id` 只能选一个。事件回复使用事件最外层的 `id`。
 
-| 目标 | 支持 `event_id` 的事件 |
+| 目标 | 框架使用 `event_id` 回复的事件 |
 | --- | --- |
-| [群聊](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_messages.post.html) | `INTERACTION_CREATE`、`GROUP_ADD_ROBOT`、`GROUP_BOT_RECV_SCOPE_CHANGE` |
+| [群聊](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_messages.post.html) | `INTERACTION_CREATE`、`GROUP_ADD_ROBOT`、`GROUP_MEMBER_ADD`、`GROUP_BOT_RECV_SCOPE_CHANGE` |
 | 单聊 | `INTERACTION_CREATE`、`FRIEND_ADD`、`C2C_MSG_RECEIVE` |
 
-`GROUP_MEMBER_ADD` 不提供被动回复资格。若要欢迎新成员，请在群允许主动发言时调用 `send_to_group()`。
+收到 `GROUP_MEMBER_ADD` 时，可用 `await event.reply('欢迎新成员！')` 向原群发送欢迎消息。框架沿用入群事件的顶层 `id` 作为 `event_id`。缺少群标识或事件 ID 时会跳过发送，不会自动改为主动推送。
 
 没有 `event` 的定时任务可以通过公开应用对象获取 Sender。下面的函数放在文件顶层，调用时传入机器人 AppID 和群 OpenID。
 

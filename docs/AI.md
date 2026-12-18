@@ -122,7 +122,7 @@ async def status(event, match):
 按钮二维列表按行排列。`type=1` 是回调，`type=2` 是填入指令，`link` 为跳转链接。`set_callback_code(0)` 是同步确认，聊天消息仍需单独发送。高风险操作要复核点击人、目标、有效期和重复点击。
 
 - `reply()` 可能返回成功字典、错误字典或 `None`。不能只凭字典非空判定成功。QQ 业务错误看 `err_code`。主动发送先看 `ok`。框架有重试和错误提示机制，避免循环重发。被动关联只用 `msg_id` 或 `event_id` 之一，普通回复交给框架选择。
-- `GROUP_MEMBER_ADD` 不支持被动回复。欢迎新成员要确认允许主动发言，再 `send_to_group`。机器人进群、接收范围变更、添加好友、单聊恢复接收及可回复的交互事件可用顶层事件 ID。
+- `GROUP_MEMBER_ADD` 有群标识和顶层事件 ID 时，可用 `await event.reply('欢迎新成员！')` 回复到原群。机器人进群、接收范围变更、添加好友、单聊恢复接收及可回复的交互事件也可用顶层事件 ID。
 - 审批、禁言、移除等操作先验证操作者和机器人权限。目标成员从指定成员记录或提及中读取。`await event.sender.review_group_join_request(group_id, member_openid, 'approve', join_request_id=request_id)` 返回 `(ok, response)`。拒绝用 `'decline'`。`set_group_member_mute(group_id, members)` 的成员项含 `op`（`add/update/del`）、`member_openid`，设置时还要带时区的 ISO 8601 `mute_expire_at`。
 
 ## 4. 模块模板与订阅
