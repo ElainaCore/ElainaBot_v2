@@ -1,10 +1,6 @@
 """QQ 分片文件图床 (官方分片上传, 返回 COS 预签名直链与 ttl)"""
 
-import contextlib
-import hashlib
-import os
-import tempfile
-
+from core.message.media import compute_bytes_hashes, prepare_upload_chunk
 from core.network.api_errors import report_http_error
 
 from ._common import BaseBed, get_any_sender, log, run_sync
@@ -52,21 +48,14 @@ class Bed(BaseBed):
         kind = 'groups' if target_type == 'group' else 'users'
         scope = f'/v2/{kind}/{target_id}'
 
-        from core.message.media import compute_file_hashes
-
-        suffix = os.path.splitext(file_name)[1] if file_name else ''
-        tmp_path = None
         try:
-            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as f:
-                f.write(file_data)
-                tmp_path = f.name
             file_size = len(file_data)
-            hashes = await run_sync(compute_file_hashes, tmp_path, file_size)
+            hashes = await run_sync(compute_bytes_hashes, file_data)
 
             # 1. 申请上传
             success, prep = await sender.post_json(f'{scope}/upload_prepare', {
                 'file_type': file_type,
-                'file_name': file_name or f'image{suffix or ".png"}',
+                'file_name': file_name or 'image.png',
                 'file_size': file_size,
                 **hashes,
             })
@@ -80,19 +69,21 @@ class Bed(BaseBed):
             for part in prep['parts']:
                 idx = part['index']
                 offset = (idx - 1) * block_size
-                chunk = file_data[offset:offset + block_size]
+                chunk, chunk_md5 = await run_sync(prepare_upload_chunk, file_data, offset, min(block_size, file_size - offset))
                 resp = await sender._client.put(
                     part['presigned_url'], content=chunk,
                     headers={'Content-Length': str(len(chunk))}, timeout=300.0)
-                if resp.status_code >= 400:
+                if not 200 <= resp.status_code < 300:
                     report_http_error(resp, 'PUT', '图床分片上传', sender._appid)
                     return (False, f'第{idx}片上传失败 (HTTP {resp.status_code})')
-                await sender.post_json(f'{scope}/upload_part_finish', {
+                success, result = await sender.post_json(f'{scope}/upload_part_finish', {
                     'upload_id': upload_id,
                     'part_index': idx,
                     'block_size': len(chunk),
-                    'md5': hashlib.md5(chunk).hexdigest(),
+                    'md5': chunk_md5,
                 })
+                if not success:
+                    return (False, f'第{idx}片确认失败: {result}')
 
             # 3. 合并 (响应含 raw_url 下载直链, 有效期与 ttl 一致)
             success, result = await sender.post_json(f'{scope}/files', {'upload_id': upload_id})
@@ -113,10 +104,6 @@ class Bed(BaseBed):
         except Exception as e:
             log.error(f'QQ分片文件上传失败: {e}')
             return (False, str(e))
-        finally:
-            if tmp_path and os.path.exists(tmp_path):
-                with contextlib.suppress(Exception):
-                    os.unlink(tmp_path)
 
     async def upload_url(self, file_data, file_type=1, *, file_name=None, sender=None, target_id=None, target_type=None):
         """只返回 raw_url 字符串, 失败返回 (False, 原因)"""

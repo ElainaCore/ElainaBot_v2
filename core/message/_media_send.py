@@ -15,15 +15,15 @@ from core.message._http import (
     MessageType,
     _msg_seq,
 )
+from core.message._status import VOICE_TOO_LONG
 from core.message.media import CHUNK_THRESHOLD, _resolve_upload_ep, upload_local_file, upload_media_bytes, upload_media_via_url
 from core.message.response import extract_message_id
 from core.message.silk import convert_to_silk, local_silk_file, voice_input
 from core.message.voice import split_voice
-from core.network.api_errors import report_http_error
+from core.network.api_errors import qq_error_code, report_http_error
 from core.network.http_compat import ResponseTooLargeError
 
 log = get_logger(FRAMEWORK, '消息发送')
-_VOICE_TOO_LONG = '40093013'
 
 
 class _MediaSendMixin:
@@ -46,8 +46,9 @@ class _MediaSendMixin:
         try:
             client = await self._ensure_client()
             resp = await client.get(url, max_response_bytes=_MAX_MEDIA_DOWNLOAD)
-            if resp.status_code >= 400:
+            if not 200 <= resp.status_code < 300:
                 report_http_error(resp, 'GET', url, self._appid)
+                return None
             return resp.content
         except ResponseTooLargeError as e:
             if not silent:
@@ -63,13 +64,6 @@ class _MediaSendMixin:
         message = f'[{self._appid}] 语音发送失败: {reason}'
         self._report_send_error(message, response, {'url': url} if url else None)
 
-    @staticmethod
-    def _is_voice_too_long(response):
-        return isinstance(response, dict) and any(
-            str(response.get(key, '')) == _VOICE_TOO_LONG
-            for key in ('code', 'err_code')
-        )
-
     async def _send_media(
         self,
         event,
@@ -84,56 +78,36 @@ class _MediaSendMixin:
         msg_id=None,
         max_try: int = 1,
     ):
+        # 部分生命周期事件只有群 ID，不能被动回复，避免无效的转码和上传。
+        if not (target_user_id or target_group_id) and getattr(event, 'reply_endpoint', None) == '':
+            return None
         upload_ep = _resolve_upload_ep(target_group_id, target_user_id, event)
         if not upload_ep:
             if file_type == 3:
                 self._report_voice_failure('无法解析媒体上传路径', event=event)
             return None
 
-        # 网络地址: 优先直接将 URL 传给 QQ API 上传，失败则回退下载后上传
+        # URL 直传不发送消息，失败后可下载到本地再上传一次。
         is_url = isinstance(data, str) and data.startswith(('http://', 'https://'))
         original_url = data if is_url else None
         type_name = self._MEDIA_TYPE_NAMES.get(file_type, '媒体')
         file_info = None
         send_options = dict(auto_delete_time=auto_delete_time, target_user_id=target_user_id, target_group_id=target_group_id, msg_id=msg_id)
 
-        # URL 默认交给 QQ 处理；只有语音明确返回“时长超限”时才下载并分段。
-        response = None
-        if is_url and file_type == 3:
-            for _ in range(max_try):
-                file_info, response = await upload_media_via_url(
-                    self,
-                    event,
-                    data,
-                    file_type,
-                    file_name=file_name,
-                    target_user_id=target_user_id,
-                    target_group_id=target_group_id,
-                    return_response=True,
-                )
-                if file_info:
-                    break
-                if self._is_voice_too_long(response):
-                    break
-        elif is_url:
-            for _ in range(max_try):
-                file_info = await upload_media_via_url(
-                    self,
-                    event,
-                    data,
-                    file_type,
-                    file_name=file_name,
-                    target_user_id=target_user_id,
-                    target_group_id=target_group_id,
-                )
-                if file_info:
-                    break
-            if not file_info:
-                data = await self.download_media(data, silent=False)
+        # 仅在平台明确返回语音时长超限时分段。
+        code = 0
+        if is_url and max_try > 0:
+            file_info, response = await upload_media_via_url(
+                self, event, data, file_type, file_name=file_name,
+                target_user_id=target_user_id, target_group_id=target_group_id, return_response=True,
+            )
+            code = qq_error_code(response)
+        if is_url and file_type != 3 and not file_info:
+            data = await self.download_media(data, silent=False)
 
         if file_type == 3 and not file_info:
             uploads = await self._prepare_voice_input(
-                event, data, upload_ep, file_name, original_url, self._is_voice_too_long(response),
+                event, data, upload_ep, file_name, original_url, code == VOICE_TOO_LONG,
             )
             result = None
             for index, (info, label) in uploads:
@@ -321,6 +295,8 @@ class _MediaSendMixin:
 
 def _set_msg_or_event_id(payload, event):
     if event.needs_msg_id and event.message_id:
+        payload.pop('event_id', None)
         payload['msg_id'] = event.message_id
-    elif event.needs_event_id:
-        payload['event_id'] = event.event_id or ''
+    elif event.needs_event_id and event.event_id:
+        payload.pop('msg_id', None)
+        payload['event_id'] = event.event_id

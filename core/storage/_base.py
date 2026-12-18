@@ -14,6 +14,7 @@ from queue import Full, Queue
 
 from core.base.logger import SERVICE, get_logger, now_str
 from core.base.metrics import counter
+from core.base.retry import ExponentialBackoff
 from core.storage._schema import (
     _COMMAND_USES_SQL,
     _INSERTS,
@@ -49,12 +50,20 @@ class PendingLogWritesError(RuntimeError):
 
 
 class _BatchQueue(Queue):
+    has_backlog = False
+
     def take(self, limit):
         """批量出队只获取一次队列锁；锁内不解析日志或执行 SQL。"""
         with self.mutex:
             items = [self._get() for _ in range(min(limit, self._qsize()))]
+            self.has_backlog = self._qsize() > 0
             self.not_full.notify_all()
             return items
+
+    def should_drain(self, batch_size):
+        with self.mutex:
+            size = self._qsize()
+            return size > 0 and (self.has_backlog or size >= batch_size or (self.maxsize > 0 and size * 2 >= self.maxsize))
 
 
 async def _shutdown_tasks(tasks, stop_event):
@@ -434,6 +443,7 @@ class _BaseLogService:
         loop = asyncio.get_running_loop()
         interval = max(self._interval, 1)
         due = dict.fromkeys(self._flush_queues, loop.time() + interval)
+        retries = {t: ExponentialBackoff(interval, maximum=60) for t in due}
         while not self._stop.is_set():
             now = loop.time()
             delay = min(due.values(), default=now + interval) - now
@@ -446,11 +456,19 @@ class _BaseLogService:
             now = loop.time()
             ready = [t for t, when in due.items() if when <= now]
             results = await self._flush_round(ready)
-            next_regular = loop.time() + interval
+            finished = loop.time()
             for log_type, success in results.items():
-                # 积压的健康队列下一轮续刷；失败与空闲队列各自等待原间隔。
-                backlogged = success and not self._flush_queues[log_type].empty()
-                due[log_type] = 0 if backlogged else next_regular
+                # 各队列独立退避，健康队列有积压时继续刷写。
+                retry = retries[log_type]
+                if not success:
+                    due[log_type] = finished + retry.next_delay()
+                    continue
+                retry.reset()
+                queue = self._flush_queues[log_type]
+                # 取批时已积压的记录继续排空。落盘期间零星到达的新记录留到下一轮合批，
+                # 避免持续收消息时退化为每条都开事务。队列接近满载时仍立即刷写。
+                urgent = queue.should_drain(self._batch_size or 10000) if self._interval > 0 else not queue.empty()
+                due[log_type] = 0 if urgent else now + interval
             if self._wal and time.monotonic() - self._last_checkpoint >= 300:
                 self._last_checkpoint = time.monotonic()
                 await self._run_io(self._checkpoint_wal_sync)

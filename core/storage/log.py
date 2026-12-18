@@ -30,7 +30,14 @@ from core.storage.wakeup import WakeupMixin
 
 log = get_logger(SERVICE, '日志')
 _DATA_BATCH_SIZE = 1000  # 后台事务分批提交，让插件确认写入有机会穿插执行。
-_C2C_OPENID_QUERY = 'SELECT user_openid FROM c2c_openids WHERE union_openid=?'
+# 回复使用原生 OpenID。先利用反向索引确认已知地址，避免缓存未命中时逐日扫描历史消息。
+# Union ID 映射优先，空字符串仍表示已失效。
+_C2C_OPENID_QUERY = """
+    SELECT COALESCE(
+        (SELECT user_openid FROM c2c_openids WHERE union_openid=?1),
+        (SELECT user_openid FROM c2c_openids WHERE user_openid=?1 LIMIT 1)
+    ) AS user_openid
+"""
 _C2C_OPENID_LOG_QUERY = """
     WITH received AS (
         SELECT id, CASE WHEN json_valid(raw_message) THEN raw_message END AS raw
@@ -296,8 +303,40 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
         """执行写操作, 返回 lastrowid"""
         return await self._run_write(self._resolve_db_path('data'), self._db_execute_sync, sql, params)
 
-    async def friend_row_delete(self, user_id):
-        await self.db_execute('DELETE FROM members WHERE user_id=?', (user_id,))
+    async def _flush_before_removal(self):
+        """先落盘已排队的用户或群登记，防止旧 INSERT 在删除后重建记录。"""
+        if '_data' in self._flush_jobs:
+            await self._flush_type('_data')
+        pending = len(self._data_pending) + self._data_write_queue.qsize()
+        for _ in range(0, pending, self._batch_size or 10000):
+            if not await self._flush_type('_data'):
+                raise RuntimeError('清理失效记录前写入 data.db 失败')
+
+    async def friend_row_delete(self, user_id, *, delete_user=False, invalidate_mapping=True):
+        """移除好友及其别名。仅用户不存在时删除资料，拒收时保留单聊映射。"""
+        if not user_id:
+            return
+        if delete_user:
+            await self._flush_before_removal()
+        aliases = await self._run_write(
+            self._resolve_db_path('data'), self._delete_friend_sync, user_id, delete_user, invalidate_mapping,
+        )
+        for alias in aliases:
+            self._c2c_openids.put(alias, '', 3600)
+
+    def _delete_friend_sync(self, user_id, delete_user, invalidate_mapping):
+        with self._transaction(self._resolve_db_path('data'), 'data') as conn:
+            aliases = [row[0] for row in conn.execute('SELECT union_openid FROM c2c_openids WHERE user_openid=?', (user_id,))]
+            ids = [(user_id,), *((alias,) for alias in aliases)]
+            conn.executemany('DELETE FROM members WHERE user_id=?', ids)
+            if delete_user:
+                conn.executemany('DELETE FROM users WHERE user_id=?', ids)
+            if not invalidate_mapping:
+                return ()
+            if aliases:
+                # 空值表示关系已失效，防止从旧日志重新补出过期地址。收到新的单聊后再覆盖。
+                conn.execute("UPDATE c2c_openids SET user_openid='' WHERE user_openid=?", (user_id,))
+            return aliases
 
     async def remember_c2c_openid(self, union_openid, user_openid):
         """保存当前机器人的单聊地址，独立于原始消息日志的保留设置。"""
@@ -312,12 +351,12 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
         self._c2c_openids.put(union_openid, user_openid, 3600)
 
     async def resolve_c2c_openid(self, user_id):
-        """解析已知的 Union ID，其他 ID 按原样发送。"""
+        """未知 ID 原样发送，已明确失效的 Union ID 返回 None。"""
         cached = self._c2c_openids.get(user_id)
         if cached is not None:
-            return cached or user_id
+            return cached or None
         openid = await self.db_fetch_value(_C2C_OPENID_QUERY, (user_id,))
-        if not openid:
+        if openid is None:
             logged_openid = await self._run_io(self._find_logged_c2c_openid, user_id)
             if logged_openid:
                 # 收到新消息时可能已写入更新的映射，历史记录只用于补空。
@@ -326,9 +365,14 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
                     (user_id, logged_openid),
                 )
                 openid = await self.db_fetch_value(_C2C_OPENID_QUERY, (user_id,))
-        openid = self._c2c_openids.get(user_id) or openid or ''
-        self._c2c_openids.put(user_id, openid, 3600 if openid else 30)
-        return openid or user_id
+        cached = self._c2c_openids.get(user_id)
+        if cached is not None:
+            return cached or None
+        if openid is None:
+            self._c2c_openids.put(user_id, user_id, 30)
+            return user_id
+        self._c2c_openids.put(user_id, openid, 3600)
+        return openid or None
 
     def _find_logged_c2c_openid(self, union_openid):
         try:
@@ -379,20 +423,22 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
         with self._transaction(self._resolve_db_path('data'), 'data') as conn:
             conn.executemany(sql, params_list)
 
-    async def db_execute_ops(self, ops):
+    async def db_execute_ops(self, ops, *, on_change=None):
         """在单个事务中执行多条语句, 返回首条语句的 rowcount。
 
-        用于"插入判定 + 条件更新"这类需要原子完成、又要拿到影响行数的写入。
+        首条语句影响了行时，在同一事务末尾执行可选的 on_change 语句。
         """
-        return await self._run_write(self._resolve_db_path('data'), self._db_execute_ops_sync, ops)
+        return await self._run_write(self._resolve_db_path('data'), self._db_execute_ops_sync, ops, on_change)
 
-    def _db_execute_ops_sync(self, ops):
+    def _db_execute_ops_sync(self, ops, on_change=None):
         with self._transaction(self._resolve_db_path('data'), 'data') as conn:
             first = 0
             for index, (sql, params) in enumerate(ops):
                 cursor = conn.execute(sql, params)
                 if index == 0:
                     first = cursor.rowcount
+            if first > 0 and on_change is not None:
+                conn.execute(*on_change)
             return first
 
     async def db_execute_script(self, script):
@@ -505,10 +551,10 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
         return tuple(ops)
 
     async def group_member_touch(self, group_id, user_id, last_active,
-                                 member_role='', is_bot=False):
+                                 member_role='', is_bot=False, *, adjust_count=False):
         """记录成员活跃 (消息热路径)。返回是否为新成员。
 
-        只更新活跃时间与角色, 保留成员同步写入的其他字段 (extra)。
+        保留成员同步写入的其他字段 (extra)。仅明确的入群通知同步更新群人数。
         """
         group_id, user_id = str(group_id or ''), str(user_id or '')
         if not group_id or not user_id:
@@ -517,7 +563,10 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
             group_id, user_id, str(last_active or ''),
             str(member_role or ''), '', is_bot, keep_extra=True,
         )
-        added = await self.db_execute_ops(ops) == 1
+        increment = None
+        if adjust_count:
+            increment = ('UPDATE groups_users SET group_member_num=COALESCE(group_member_num,0)+1 WHERE group_id=?', (group_id,))
+        added = await self.db_execute_ops(ops, on_change=increment) == 1
         counter('group_member_writes')
         if added:
             counter('group_member_new')
@@ -537,12 +586,16 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
         counter('group_member_writes')
         return added
 
-    async def group_member_remove(self, group_id, user_id):
+    async def group_member_remove(self, group_id, user_id, *, adjust_count=False):
         """移除一个群成员, 返回该成员此前是否存在。"""
+        group_id = str(group_id or '')
+        decrement = None
+        if adjust_count:
+            decrement = ('UPDATE groups_users SET group_member_num=MAX(COALESCE(group_member_num,0)-1,0) WHERE group_id=?', (group_id,))
         removed = await self.db_execute_ops((
             ('DELETE FROM group_members WHERE group_id=? AND user_id=?',
-             (str(group_id or ''), str(user_id or ''))),
-        )) == 1
+             (group_id, str(user_id or ''))),
+        ), on_change=decrement) == 1
         if removed:
             counter('group_member_removes')
         return removed
@@ -764,8 +817,9 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
         return await self._run_read('data', self.group_member_count_sync, group_id)
 
     async def group_row_delete(self, group_id):
-        """机器人退群: 单事务清掉群记录与其成员行。"""
+        """群资源失效时，单事务清掉群记录与其成员行。"""
         group_id = str(group_id or '')
+        await self._flush_before_removal()
         await self.db_execute_ops((
             ('DELETE FROM group_members WHERE group_id=?', (group_id,)),
             ('DELETE FROM groups_users WHERE group_id=?', (group_id,)),

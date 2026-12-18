@@ -217,6 +217,7 @@ _SCHEMAS = {
             union_openid TEXT PRIMARY KEY,
             user_openid TEXT NOT NULL
         ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS idx_c2c_user_openid ON c2c_openids(user_openid);
         CREATE TABLE IF NOT EXISTS track_overflow (
             uid TEXT NOT NULL, gid TEXT NOT NULL, username TEXT NOT NULL DEFAULT '',
             role TEXT NOT NULL DEFAULT '', is_bot INTEGER NOT NULL DEFAULT 0,

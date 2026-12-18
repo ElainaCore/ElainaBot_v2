@@ -1,5 +1,7 @@
 # 图床模块接入文档
 
+[开发文档](../README.md) · [模块入门](README.md) · [插件调用图床](../plugins/extensions.md#图床模块)
+
 图床模块（image_hosting）提供统一的图片/文件上传门面。模块启动时会自动扫描 modules/image_hosting/beds/，按每个图床声明的 priority 排序，并为每个实现生成动态方法。插件只需要依赖门面，不必直接导入第三方 SDK。
 
 ## 获取模块

@@ -4,6 +4,7 @@
 import asyncio
 import json
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import partial
@@ -14,6 +15,8 @@ from core.base.logger import FRAMEWORK, get_logger, now_str, report_error
 from core.base.tasks import spawn
 from core.message.event import (
     C2C_MESSAGE_CREATE,
+    C2C_MSG_RECEIVE,
+    C2C_MSG_REJECT,
     FRIEND_ADD,
     FRIEND_DEL,
     GROUP_ADD_ROBOT,
@@ -26,10 +29,9 @@ from core.message.event import (
     GROUP_MEMBER_REMOVE,
     GROUP_MEMBER_ROLE_CHANGE,
     GROUP_MESSAGE_CREATE,
-    GROUP_MSG_RECEIVE,
-    GROUP_MSG_REJECT,
     INTERACTION_CREATE,
     MESSAGE_TYPES,
+    RETIRED_GROUP_EVENTS,
     SILENT_TYPES,
     SUBSCRIBE_MESSAGE_STATUS,
     Event,
@@ -65,13 +67,24 @@ def _today_str():
     return _today_cache[0]
 
 
-def _prune_expired_entries(cache, now, limit, expires_at):
-    """轮转扫描有限条目，避免一次性重建整个缓存。"""
-    keys = list(islice(cache, limit))
-    for key in keys:
-        value = cache.pop(key)
-        if expires_at(value) > now:
-            cache[key] = value
+def _remember_expiry(cache, key, ttl):
+    # 同一缓存的 TTL 固定，续期时移至末尾，使过期项集中在队首。
+    cache.pop(key, None)
+    cache[key] = time.time() + ttl
+
+
+def _prune_expired_entries(cache, now, limit=_CACHE_PRUNE_BATCH):
+    """只清理已过期的前缀。达到上限时，下次事件继续处理。"""
+    expired = []
+    for key, expiry in cache.items():
+        if expiry > now:
+            break
+        expired.append(key)
+        if len(expired) == limit:
+            break
+    for key in expired:
+        del cache[key]
+    return len(expired) == limit
 
 
 @dataclass(slots=True)
@@ -123,22 +136,22 @@ class _EventDedup:
 
     def is_dup(self, *ids) -> bool:
         now = time.time()
-        if now > self._next_purge:
-            _prune_expired_entries(
-                self._seen, now, _CACHE_PRUNE_BATCH, lambda value: value
-            )
-            self._next_purge = now + _CACHE_PRUNE_INTERVAL
-        if len(self._seen) > 5000 and now >= self._next_size_purge:
-            for eid, expire in list(self._seen.items()):
-                if expire <= now:
-                    self._seen.pop(eid, None)
-            self._next_size_purge = now + 60
-        unique = dict.fromkeys(eid for eid in ids if eid)
-        for eid in unique:
-            if eid in self._seen:
-                return True
-        for eid in unique:
-            self._seen[eid] = now + _DEDUP_TTL
+        large = len(self._seen) > 5000 and now >= self._next_size_purge
+        if large or now >= self._next_purge:
+            more = _prune_expired_entries(self._seen, now, _CACHE_PRUNE_BATCH * (4 if large else 1))
+            self._next_purge = now if more else now + _CACHE_PRUNE_INTERVAL
+            if large:
+                self._next_size_purge = now + 60
+        # 批量回收可能滞后。先逐个检查所有 ID，再登记整条事件，避免同一事件自碰撞。
+        for eid in ids:
+            if eid and (expiry := self._seen.get(eid)) is not None:
+                if expiry > now:
+                    return True
+                del self._seen[eid]
+        expires = now + _DEDUP_TTL
+        for eid in ids:
+            if eid:
+                self._seen[eid] = expires
         return False
 
 
@@ -150,7 +163,7 @@ class EventHandlerMixin:
         self._known_users = {}
         self._cache_clean_ts = 0
         self._group_locks = {}
-        self._full_access_cache = {}  # {(appid, group_id): expire_ts}
+        self._full_access_cache = OrderedDict()  # {(appid, group_id): expire_ts}
         # 用户追踪后台队列 (有界, 背压): 替代每条消息 create_task 无界堆积
         self._track_queue = None
         self._track_workers = []
@@ -195,11 +208,9 @@ class EventHandlerMixin:
             recent_key = (appid, event.user_id, gid, active_date, event.member_role or '',
                           bool(getattr(event, 'username', '')), bool(getattr(event, 'is_bot', False)))
             now = time.time()
-            if now > self._track_recent_purge:
-                self._track_recent_purge = now + _CACHE_PRUNE_INTERVAL
-                _prune_expired_entries(
-                    self._track_recent, now, _CACHE_PRUNE_BATCH, lambda value: value
-                )
+            if now >= self._track_recent_purge:
+                more = _prune_expired_entries(self._track_recent, now)
+                self._track_recent_purge = now if more else now + _CACHE_PRUNE_INTERVAL
             if self._track_recent.get(recent_key, 0) > now:
                 return
 
@@ -230,7 +241,7 @@ class EventHandlerMixin:
         else:
             return self._admit_track_on_disk(item, recent_key)
         if recent_key is not None:
-            self._track_recent[recent_key] = time.time() + _TRACK_DEDUP_TTL
+            _remember_expiry(self._track_recent, recent_key, _TRACK_DEDUP_TTL)
 
     async def _admit_track_on_disk(self, item, recent_key):
         self._track_waiting += 1
@@ -246,7 +257,7 @@ class EventHandlerMixin:
                     await asyncio.sleep(delay)
                     delay = min(delay * 2, 60)
             if recent_key is not None:
-                self._track_recent[recent_key] = time.time() + _TRACK_DEDUP_TTL
+                _remember_expiry(self._track_recent, recent_key, _TRACK_DEDUP_TTL)
         finally:
             self._track_disk_writes[item.appid] -= 1
             if not self._track_disk_writes[item.appid]:
@@ -416,10 +427,14 @@ class EventHandlerMixin:
         # 内置传输在调度前登记顺序；此处为自定义适配器保留回退。
         self._prepare_event(event)
         await self._hook_manager.group_lifecycle.wait(event)
+        if event.event_type in RETIRED_GROUP_EVENTS:
+            return
 
         # 去重
         if cfg.get_bot_setting(appid, 'dedup.enabled', False):
-            dedup = self._dedup.setdefault(appid, _EventDedup())
+            dedup = self._dedup.get(appid)
+            if dedup is None:
+                dedup = self._dedup[appid] = _EventDedup()
             msg_idx = None
             if event.event_type == C2C_MESSAGE_CREATE and event.user_openid and event.message_reference_id:
                 msg_idx = ('c2c_msg_idx', event.user_openid, event.message_reference_id)
@@ -529,9 +544,17 @@ class EventHandlerMixin:
     async def _dispatch_message_event(self, bot, event, appid):
         et = event.event_type
         if et == GROUP_MESSAGE_CREATE and event.group_id:
-            self._record_full_access_group(bot, event.group_id)
+            full_access = self._record_full_access_group(bot, event.group_id)
+            admin = None
             if event.is_at_self and event.bot_member_role in ('admin', 'owner'):
-                self._record_bot_admin(bot, event.group_id)
+                admin = self._record_bot_admin(bot, event.group_id)
+            if full_access or admin:
+                # 队列已满时由当前入口等待提交，不能丢失只出现一次的权限信息。
+                try:
+                    await bot.log_service.db_execute_ops(tuple(op for op in (full_access, admin) if op))
+                    bot.sender._forget_group_record(event.group_id)
+                except Exception as e:
+                    report_error(FRAMEWORK, '群状态记录', e, context={'appid': appid, 'group_id': event.group_id})
 
         # 全量群 @全体成员 跳过
         if et == GROUP_MESSAGE_CREATE and event.is_at_all:
@@ -555,30 +578,34 @@ class EventHandlerMixin:
     # ==================== 全量群记录 ====================
 
     def _record_full_access_group(self, bot, group_id):
-        """记录实际收到全量消息的群，不触发受限查询接口。"""
+        """记录实际收到全量消息的群，返回未能入队的写入。"""
         now = time.time()
         cache_key = (bot.appid, group_id)
         expire = self._full_access_cache.get(cache_key)
         if expire and now < expire:
             return
-        if cache_key not in self._full_access_cache and len(self._full_access_cache) >= _FULL_ACCESS_CACHE_MAX:
-            self._full_access_cache.pop(next(iter(self._full_access_cache)))
-        self._full_access_cache[cache_key] = now + _FULL_ACCESS_CACHE_TTL
-        bot.log_service.db_queue(
+        op = (
             'INSERT INTO groups_users (group_id, is_full_access, in_group) VALUES (?, 1, 1) '
             'ON CONFLICT(group_id) DO UPDATE SET is_full_access=1 '
             "WHERE in_group=1 AND recv_msg_setting IN ('', 'all')",
             (group_id,),
         )
+        if not bot.log_service.db_queue(*op):
+            return op
+        _remember_expiry(self._full_access_cache, cache_key, _FULL_ACCESS_CACHE_TTL)
+        if len(self._full_access_cache) > _FULL_ACCESS_CACHE_MAX:
+            self._full_access_cache.popitem(last=False)
 
     def _record_bot_admin(self, bot, group_id):
-        """记录机器人在该群为管理员"""
-        bot.log_service.db_queue(
+        """记录机器人在该群为管理员，返回未能入队的写入。"""
+        op = (
             'INSERT INTO groups_users (group_id, is_admin, in_group) VALUES (?, 1, 1) '
             'ON CONFLICT(group_id) DO UPDATE SET is_admin=1 '
             "WHERE in_group=1 AND bot_member_role IN ('', 'admin', 'owner')",
             (group_id,),
         )
+        if not bot.log_service.db_queue(*op):
+            return op
 
     def get_full_access_groups(self):
         """从所有 bot 的 data.db 拉取全量群记录 (含所属 appid)"""
@@ -672,26 +699,27 @@ class EventHandlerMixin:
     async def _handle_group_member_add(self, bot, event):
         gid, uid = event.group_id or '', event.user_id or ''
         if gid and uid:
-            spawn(self._persist_group_member_change(bot, gid, uid, adding=True))
+            await self._persist_group_member_change(bot, gid, uid, adding=True)
         self._log_lifecycle(bot, 'group_member_add', {'group_id': gid, 'user_id': uid}, raw_event=event.raw)
 
     async def _handle_group_member_remove(self, bot, event):
         gid, uid = event.group_id or '', event.user_id or ''
         if gid and uid:
-            spawn(self._persist_group_member_change(bot, gid, uid, adding=False))
+            await self._persist_group_member_change(bot, gid, uid, adding=False)
         self._log_lifecycle(bot, 'group_member_del', {'group_id': gid, 'user_id': uid}, raw_event=event.raw)
 
     async def _persist_group_member_change(self, bot, group_id, user_id, *, adding):
-        changed = (
-            await self._add_user_to_group(bot, group_id, user_id)
-            if adding
-            else await self._remove_user_from_group(bot, group_id, user_id)
-        )
-        if changed:
-            member_num = 'group_member_num+1' if adding else 'MAX(group_member_num-1, 0)'
-            bot.log_service.db_queue(
-                f'UPDATE groups_users SET group_member_num={member_num} WHERE group_id=?',
-                (group_id,),
+        try:
+            if adding:
+                changed = await bot.log_service.group_member_touch(group_id, user_id, _today_str(), adjust_count=True)
+            else:
+                changed = await bot.log_service.group_member_remove(group_id, user_id, adjust_count=True)
+            if changed:
+                bot.sender._forget_group_record(group_id)
+        except Exception as e:
+            report_error(
+                FRAMEWORK, '群成员记录' if adding else '群成员移除', e,
+                context={'group_id': group_id, 'user_id': str(user_id)},
             )
 
     async def _handle_group_state_change(self, bot, event):
@@ -755,14 +783,9 @@ class EventHandlerMixin:
             await bot.log_service.friend_row_delete(uid)
         self._log_lifecycle(bot, 'friend_del', {'user_id': uid}, raw_event=event.raw)
 
-    async def _handle_group_msg_reject(self, bot, event):
-        gid = event.group_id or ''
+    async def _handle_private_msg_setting(self, bot, event):
         uid = event.user_id or ''
-        self._log_lifecycle(
-            bot, 'group_msg_reject',
-            {'group_id': gid, 'user_id': uid},
-            raw_event=event.raw,
-        )
+        self._log_lifecycle(bot, event.event_type.lower(), {'user_id': uid}, raw_event=event.raw)
 
     async def _handle_subscribe_status(self, bot, event):
         try:
@@ -773,15 +796,6 @@ class EventHandlerMixin:
         self._log_lifecycle(
             bot, 'subscribe_status',
             {'group_id': event.group_id or '', 'user_id': event.user_id or ''},
-            raw_event=event.raw,
-        )
-
-    async def _handle_group_msg_receive(self, bot, event):
-        gid = event.group_id or ''
-        uid = event.user_id or ''
-        self._log_lifecycle(
-            bot, 'group_msg_receive',
-            {'group_id': gid, 'user_id': uid},
             raw_event=event.raw,
         )
 
@@ -805,8 +819,8 @@ class EventHandlerMixin:
         GROUP_JOIN_REQUEST: _handle_group_join_request,
         FRIEND_ADD: _handle_friend_add,
         FRIEND_DEL: _handle_friend_del,
-        GROUP_MSG_REJECT: _handle_group_msg_reject,
-        GROUP_MSG_RECEIVE: _handle_group_msg_receive,
+        C2C_MSG_REJECT: _handle_private_msg_setting,
+        C2C_MSG_RECEIVE: _handle_private_msg_setting,
         SUBSCRIBE_MESSAGE_STATUS: _handle_subscribe_status,
     }
 
@@ -825,7 +839,9 @@ class EventHandlerMixin:
                     item.gid, item.uid, item.active_date, item.member_role, is_bot=item.is_bot,
                 )
             )
-        if tasks:
+        if len(tasks) == 1:
+            await tasks[0]
+        elif tasks:
             results = await asyncio.gather(*tasks, return_exceptions=True)
             for result in results:
                 if isinstance(result, BaseException):
@@ -834,13 +850,9 @@ class EventHandlerMixin:
     def _prune_event_caches(self, now):
         if now < self._cache_clean_ts:
             return
-        self._cache_clean_ts = now + _CACHE_PRUNE_INTERVAL
-        _prune_expired_entries(
-            self._known_users, now, _CACHE_PRUNE_BATCH, lambda value: value
-        )
-        _prune_expired_entries(
-            self._full_access_cache, now, _CACHE_PRUNE_BATCH, lambda value: value
-        )
+        more_users = _prune_expired_entries(self._known_users, now)
+        more_groups = _prune_expired_entries(self._full_access_cache, now)
+        self._cache_clean_ts = now if more_users or more_groups else now + _CACHE_PRUNE_INTERVAL
         self._prune_group_locks()
 
     def _prune_group_locks(self):
@@ -862,7 +874,7 @@ class EventHandlerMixin:
         self._prune_event_caches(now)
 
         user_key = (item.appid, uid)
-        known = user_key in self._known_users
+        known = self._known_users.get(user_key, 0) > now
         welcome_enabled = (
             not known
             and item.reply_event is not None
@@ -876,7 +888,7 @@ class EventHandlerMixin:
                 if durable or not bot.log_service.db_queue(sql, (uid, item.username)):
                     await bot.log_service.db_execute(sql, (uid, item.username))
                 if not known:
-                    self._known_users[user_key] = now + _USER_CACHE_TTL
+                    _remember_expiry(self._known_users, user_key, _USER_CACHE_TTL)
             await self._run_side_tasks(item)
             return
 
@@ -884,7 +896,7 @@ class EventHandlerMixin:
         side_task = asyncio.create_task(self._run_side_tasks(item))
         try:
             total = await bot.log_service.register_user_for_welcome(uid, item.username)
-            self._known_users[user_key] = now + _USER_CACHE_TTL
+            _remember_expiry(self._known_users, user_key, _USER_CACHE_TTL)
             if total is not None:
                 reply_event = Event()
                 for name, value in item.reply_event.items():
@@ -900,35 +912,6 @@ class EventHandlerMixin:
             report_error(FRAMEWORK, '新用户欢迎', e, context={'appid': item.appid})
         finally:
             await side_task
-
-    # ==================== 群组成员记录 ====================
-    #
-    # 成员自 2.1.0 起存放在 group_members (一用户一行): 消息路径只写一行,
-    # 不再有进程内成员缓存、脏集合、批量刷库与跨天过期。
-
-    async def _add_user_to_group(self, bot, group_id, user_id, member_role='', is_bot=False):
-        """记录群成员活跃; 返回该成员是否为本次新增"""
-        try:
-            return await bot.log_service.group_member_touch(
-                group_id, user_id, _today_str(), member_role, is_bot=is_bot,
-            )
-        except Exception as e:
-            report_error(
-                FRAMEWORK, '群成员记录', e,
-                context={'group_id': group_id, 'user_id': str(user_id)},
-            )
-            return False
-
-    async def _remove_user_from_group(self, bot, group_id, user_id):
-        """移除群成员; 返回该成员此前是否存在"""
-        try:
-            return await bot.log_service.group_member_remove(group_id, user_id)
-        except Exception as e:
-            report_error(
-                FRAMEWORK, '群成员移除', e,
-                context={'group_id': group_id, 'user_id': str(user_id)},
-            )
-            return False
 
     def _group_lock(self, group_id):
         """取或建群级写锁 (建群占位等竞态场景使用)"""

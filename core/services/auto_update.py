@@ -23,8 +23,9 @@ class AutoUpdateService:
         self._pending = Path(base_dir) / 'data' / 'auto_update_pending.json'
 
     def start(self):
-        if not self._task:
-            self._task = asyncio.create_task(self())
+        if self._task is not None and not self._task.done():
+            return
+        self._task = asyncio.create_task(self())
 
     def stop(self):
         if self._task:

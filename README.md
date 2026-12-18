@@ -44,8 +44,9 @@ ElainaBot_v2/
 
 ## 🔌 开发与扩展
 
-- **开发文档** — [插件开发文档](docs/plugin-development.md)包含插件结构、事件处理、消息 API、入群审批、群禁言和 Web 面板扩展。
-- **图床模块** — 通过 `get_app().module_manager.get("image_hosting")` 获取；公开 API、配置和示例见 [Image Hosting 文档](docs/image-hosting.md)。
+- [开发文档总览](docs/README.md) · [给 AI 的单文件开发指南](docs/AI.md)
+- **插件开发** — [第一条指令](docs/plugins/README.md) · [插件结构](docs/plugins/structure.md) · [消息 API](docs/plugins/messages.md) · [排查问题](docs/plugins/troubleshooting.md)
+- **模块开发** — [创建与启用](docs/modules/README.md) · [事件 Hook](docs/modules/event-hooks.md) · [群生命周期](docs/modules/group-lifecycle.md) · [连接状态](docs/modules/connection-status.md) · [图床](docs/modules/image-hosting.md)
 
 ## 🛒 插件市场
 

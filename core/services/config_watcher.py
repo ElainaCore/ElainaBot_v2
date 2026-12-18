@@ -21,6 +21,8 @@ class ConfigWatcherService:
                 await cfg.reload_if_changed('bot', 'settings', 'templates')
 
     def start(self):
+        if self._task is not None and not self._task.done():
+            return
         self._task = asyncio.create_task(self())
 
     def stop(self):

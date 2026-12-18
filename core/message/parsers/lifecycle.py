@@ -132,20 +132,17 @@ class GroupJoinRequestParser(LifecycleParser):
         event.content = f'用户 {event.username or event.user_id} 申请加入群聊 {event.group_id}'
 
 
-class GroupMsgRejectParser(LifecycleParser):
-    """群消息拒绝事件解析器"""
+class PrivateMsgSettingParser(LifecycleParser):
+    """用户在机器人资料卡切换单聊主动消息推送。"""
+
+    def __init__(self, enabled):
+        self.enabled = enabled
 
     def parse(self, event, d):
-        self._parse_base(event, d, 'op_member_openid')
-        event.content = f'群 {event.group_id} 拒绝接收消息'
-
-
-class GroupMsgReceiveParser(LifecycleParser):
-    """群消息恢复接收事件解析器"""
-
-    def parse(self, event, d):
-        self._parse_base(event, d, 'op_member_openid')
-        event.content = f'群 {event.group_id} 恢复接收消息'
+        self._parse_base(event, d)
+        event.is_direct = True
+        event.allow_proactive_msg = self.enabled
+        event.content = f'用户 {event.user_id} {"开启" if self.enabled else "关闭"}主动消息推送'
 
 
 class FriendAddParser(LifecycleParser):

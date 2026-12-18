@@ -2,7 +2,7 @@
 
 import hashlib
 
-from core.network.api_errors import read_qq_json, report_http_error
+from core.network.api_errors import qq_error_code, qq_response_ok, read_qq_json, report_http_error
 
 from ._common import BaseBed, detect_mime, run_sync
 
@@ -66,10 +66,9 @@ class Bed(BaseBed):
             result = read_qq_json(response, 'POST', endpoint, appid, required='id')
             if not isinstance(result, dict):
                 return (False, 'QQ频道上传响应格式错误')
-            for key in ('code', 'err_code'):
-                if key in result and str(result[key]) != '0':
-                    return (False, f'QQ频道上传失败 ({result[key]}): {result.get("message", "")}')
-            if response.status_code == 202 or not result.get('id'):
+            if err_code := qq_error_code(result):
+                return (False, f'QQ频道上传失败 ({err_code}): {result.get("message", "")}')
+            if not qq_response_ok(response.status_code, result, required='id'):
                 return (False, 'QQ频道未确认图片上传')
             md5hash = hashlib.md5(image_data).hexdigest().upper()
             return f'https://gchat.qpic.cn/qmeetpic/0/0-0-{md5hash}/0'

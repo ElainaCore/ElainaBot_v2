@@ -5,7 +5,19 @@ import asyncio
 import logging
 import time
 
-from core.network.api_errors import clean_for_log, read_qq_json, report_http_error
+from core.base.retry import ExponentialBackoff
+from core.network.api_errors import (
+    MAX_QQ_RETRIES,
+    QQRetries,
+    clean_for_log,
+    is_qq_server_error,
+    qq_error_code,
+    qq_request_url,
+    qq_response_ok,
+    qq_retry_delay,
+    read_qq_json,
+    report_api_error,
+)
 from core.network.http_compat import AsyncHttpClient
 
 logger = logging.getLogger('ElainaBot.access')
@@ -19,8 +31,11 @@ _API_HOSTS = {
 }
 
 _REFRESH_BUFFER = 60  # 提前刷新秒数
-_MAX_RETRIES = 3
-_RETRY_DELAYS = (3, 6, 12)
+_MAX_RETRIES = MAX_QQ_RETRIES + 1  # 含首次获取凭证
+
+
+class _TokenRejectedError(RuntimeError):
+    """平台拒绝凭证请求时停止本轮后台续期。"""
 
 
 class TokenManager:
@@ -38,6 +53,7 @@ class TokenManager:
         '_api_base',
         '_api_version',
         '_access_token_url',
+        '_api_error_handler',
     )
 
     def __init__(self, appid, secret, *, api_base='', api_version=DEFAULT_API_VERSION):
@@ -49,6 +65,7 @@ class TokenManager:
         openapi_host, token_host = _API_HOSTS[self._api_version]
         self._api_base = str(api_base or openapi_host).rstrip('/')
         self._access_token_url = f'{token_host}/app/getAppAccessToken'
+        self._api_error_handler = None
         # 提前校验: secret 为空或含未解析占位符时立即报错
         if not self.secret or '${' in self.secret:
             raise ValueError(
@@ -90,49 +107,99 @@ class TokenManager:
         await self.get_token()
 
     async def refresh_token(self):
-        """强制刷新 token"""
+        """并发请求遇到同一过期凭证时，共享锁内的刷新结果。"""
+        old_token = self._token
         async with self._lock:
-            await self._refresh()
+            if self._token == old_token or not self._is_valid():
+                await self._refresh()
 
     def _is_valid(self):
         return self._token and time.time() < self._expires_at - _REFRESH_BUFFER
 
+    def bind_api_error_handler(self, handler):
+        self._api_error_handler = handler
+
+    async def _on_direct_response(self, method, endpoint, response, request):
+        """通过 get_client() 直接调用接口时也处理业务错误。"""
+        if self._api_error_handler is None or qq_request_url(endpoint, self._api_base) is None:
+            return
+        if b'err_code' not in response.content:
+            return
+        try:
+            data = response.json()
+        except (ValueError, RecursionError):
+            return
+        if qq_error_code(data):
+            report_api_error(method, str(endpoint), data, appid=self.appid, status=response.status_code)
+            await self._api_error_handler(endpoint, data, **request)
+
     async def get_client(self):
         """获取 HTTP 客户端 (延迟创建, Sender 共享此实例)"""
         if self._client is None or self._client.is_closed:
-            self._client = AsyncHttpClient(base_url=self._api_base, timeout=30.0)
+            self._client = AsyncHttpClient(base_url=self._api_base, timeout=30.0, on_response=self._on_direct_response)
         return self._client
 
     _ensure_client = get_client  # 内部兼容
 
     async def get_bot_profile(self):
         """启动和面板绑定共用的机器人资料请求。"""
-        token = await self.get_token()
+        ok, data = await self.get_api_resource('/users/@me', required='username')
+        return data if ok else {}
+
+    async def get_api_resource(self, endpoint, *, required):
+        """机器人资料和网关发现均在消息发送器之外使用。"""
         client = await self.get_client()
-        response = await client.get('/users/@me', headers={'Authorization': f'QQBot {token}'})
-        if response.status_code != 200:
-            report_http_error(response, 'GET', '/users/@me', self.appid)
-            return {}
-        return read_qq_json(response, 'GET', '/users/@me', self.appid, required='username')
+        options = {'_managed': True} if isinstance(client, AsyncHttpClient) else {}
+        retries = QQRetries()
+        while True:
+            token = await self.get_token()
+            response = await client.get(endpoint, headers={'Authorization': f'QQBot {token}'}, **options)
+            try:
+                data = read_qq_json(response, 'GET', endpoint, self.appid, required=required)
+            except (ValueError, RecursionError):
+                return False, {}
+            if qq_response_ok(response.status_code, data, required=required):
+                return True, data
+            if not await retries.after_error(self, token, qq_error_code(data)):
+                if self._api_error_handler is not None:
+                    await self._api_error_handler(endpoint, data)
+                return False, data
 
     async def _refresh(self):
         payload = {'appId': self.appid, 'clientSecret': self.secret}
         client = await self._ensure_client()
+        options = {'_managed': True} if isinstance(client, AsyncHttpClient) else {}
         last_error = None
         for i in range(_MAX_RETRIES):
+            status = 0
             try:
-                resp = await client.post(self._access_token_url, json=payload, timeout=10)
+                resp = await client.post(self._access_token_url, json=payload, timeout=10, **options)
+                status = resp.status_code
                 data = read_qq_json(resp, 'POST', self._access_token_url, self.appid, required='access_token')
-                if resp.status_code == 200 and 'access_token' in data:
+                if qq_response_ok(status, data, required='access_token'):
+                    expires_at = time.time() + int(data.get('expires_in', 7200))
                     self._token = data['access_token']
-                    self._expires_at = time.time() + int(data.get('expires_in', 7200))
+                    self._expires_at = expires_at
                     logger.info(f'[{self.appid}] Token 已刷新, 有效期 {data.get("expires_in", "?")}s')
                     return
-                last_error = f'HTTP {resp.status_code}: {clean_for_log(data)}'
+                last_error = f'HTTP {status}: {clean_for_log(data)}'
+                code = qq_error_code(data)
+                if not is_qq_server_error(code):
+                    # 网关短暂故障或空响应不能永久关闭后台续期。
+                    if code > 0 or status in (400, 401, 403):
+                        raise _TokenRejectedError(f'Token 获取失败 (appid={self.appid}): {last_error}')
+                    if not 500 <= status < 600:
+                        break
+            except _TokenRejectedError:
+                raise
+            except (ValueError, TypeError, RecursionError) as e:
+                last_error = str(e)
+                if not 500 <= status < 600:
+                    break
             except Exception as e:
                 last_error = str(e)
-            if i < _MAX_RETRIES - 1:
-                await asyncio.sleep(_RETRY_DELAYS[i])
+            if i + 1 < _MAX_RETRIES:
+                await asyncio.sleep(qq_retry_delay(i))
         logger.error(f'[{self.appid}] Token 获取失败: {last_error}')
         raise RuntimeError(f'Token 获取失败 (appid={self.appid}): {last_error}')
 
@@ -142,19 +209,27 @@ class TokenManager:
             self._refresh_task = asyncio.create_task(self._auto_refresh_loop())
 
     async def _auto_refresh_loop(self):
+        retry = ExponentialBackoff(30)
+        wait = 30
         while not self._closed:
             try:
                 ttl = self._expires_at - time.time()
-                wait = max(ttl - _REFRESH_BUFFER, 30)
-                await asyncio.sleep(wait)
+                await asyncio.sleep(max(ttl - _REFRESH_BUFFER, wait))
                 if self._closed:
                     break
-                await self._refresh()
+                # 睡眠期间业务请求可能已经换过凭证，锁内再次检查有效期。
+                await self.get_token()
             except asyncio.CancelledError:
                 raise
+            except _TokenRejectedError as e:
+                logger.error(f'[{self.appid}] 平台拒绝了凭证请求，停止自动刷新: {e}')
+                break
             except Exception as e:
-                logger.warning(f'[{self.appid}] 自动刷新异常: {e}')
-                await asyncio.sleep(30)
+                wait = retry.next_delay()
+                logger.warning(f'[{self.appid}] 自动刷新异常，{wait} 秒后重试: {e}')
+            else:
+                retry.reset()
+                wait = 30
 
     async def close(self):
         self._closed = True

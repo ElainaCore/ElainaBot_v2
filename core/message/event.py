@@ -22,8 +22,7 @@ from core.message.parsers.lifecycle import (
     GroupMemberAddParser,
     GroupMemberRemoveParser,
     GroupMemberRoleChangeParser,
-    GroupMsgReceiveParser,
-    GroupMsgRejectParser,
+    PrivateMsgSettingParser,
     SubscribeStatusParser,
 )
 
@@ -44,15 +43,20 @@ INTERACTION_CREATE = 'INTERACTION_CREATE'
 # 好友
 FRIEND_ADD = 'FRIEND_ADD'
 FRIEND_DEL = 'FRIEND_DEL'
+C2C_MSG_RECEIVE = 'C2C_MSG_RECEIVE'
+C2C_MSG_REJECT = 'C2C_MSG_REJECT'
 
 # 群管理
 GROUP_ADD_ROBOT = 'GROUP_ADD_ROBOT'
 GROUP_DEL_ROBOT = 'GROUP_DEL_ROBOT'
-GROUP_MSG_REJECT = 'GROUP_MSG_REJECT'
-GROUP_MSG_RECEIVE = 'GROUP_MSG_RECEIVE'
 GROUP_BOT_PERMISSION_CHANGE = 'GROUP_BOT_PERMISSION_CHANGE'
 GROUP_BOT_PROACTIVE_MSG_CHANGE = 'GROUP_BOT_PROACTIVE_MSG_CHANGE'
 GROUP_BOT_RECV_SCOPE_CHANGE = 'GROUP_BOT_RECV_SCOPE_CHANGE'
+
+# 仅为旧插件保留可导入的名称。旧事件没有接收范围，不能据此推断新设置。
+GROUP_MSG_REJECT = 'GROUP_MSG_REJECT'
+GROUP_MSG_RECEIVE = 'GROUP_MSG_RECEIVE'
+RETIRED_GROUP_EVENTS = frozenset({GROUP_MSG_REJECT, GROUP_MSG_RECEIVE})
 
 # 群成员
 GROUP_MEMBER_ADD = 'GROUP_MEMBER_ADD'
@@ -99,8 +103,8 @@ LIFECYCLE_TYPES = frozenset(
         FRIEND_DEL,
         GROUP_ADD_ROBOT,
         GROUP_DEL_ROBOT,
-        GROUP_MSG_REJECT,
-        GROUP_MSG_RECEIVE,
+        C2C_MSG_REJECT,
+        C2C_MSG_RECEIVE,
         GROUP_MEMBER_ADD,
         GROUP_MEMBER_REMOVE,
         GROUP_JOIN_REQUEST,
@@ -120,7 +124,7 @@ _MSG_ID_TYPES = frozenset(
         DIRECT_MESSAGE_CREATE,
     }
 )
-_EVENT_ID_TYPES = frozenset({INTERACTION_CREATE, GROUP_ADD_ROBOT, FRIEND_ADD, GROUP_MEMBER_ADD})
+_EVENT_ID_TYPES = frozenset({INTERACTION_CREATE, GROUP_ADD_ROBOT, GROUP_BOT_RECV_SCOPE_CHANGE, FRIEND_ADD, C2C_MSG_RECEIVE})
 
 # 回复端点模板 (event_type -> lambda event: endpoint_str)
 _REPLY_ENDPOINTS = {
@@ -146,8 +150,6 @@ _GROUP_MEMBER_ADD_PARSER = GroupMemberAddParser()
 _GROUP_MEMBER_REMOVE_PARSER = GroupMemberRemoveParser()
 _GROUP_JOIN_REQUEST_PARSER = GroupJoinRequestParser()
 _MESSAGE_PARSER = MessageParser()
-_GROUP_MSG_REJECT_PARSER = GroupMsgRejectParser()
-_GROUP_MSG_RECEIVE_PARSER = GroupMsgReceiveParser()
 _SUBSCRIBE_STATUS_PARSER = SubscribeStatusParser()
 
 # 解析器映射表
@@ -170,8 +172,8 @@ _PARSERS = {
     GROUP_JOIN_REQUEST: _GROUP_JOIN_REQUEST_PARSER,
     FRIEND_ADD: _FRIEND_ADD_PARSER,
     FRIEND_DEL: _FRIEND_DEL_PARSER,
-    GROUP_MSG_REJECT: _GROUP_MSG_REJECT_PARSER,
-    GROUP_MSG_RECEIVE: _GROUP_MSG_RECEIVE_PARSER,
+    C2C_MSG_REJECT: PrivateMsgSettingParser(False),
+    C2C_MSG_RECEIVE: PrivateMsgSettingParser(True),
     SUBSCRIBE_MESSAGE_STATUS: _SUBSCRIBE_STATUS_PARSER,
 }
 
@@ -463,7 +465,9 @@ class Event:
         et = self.event_type
         if et == INTERACTION_CREATE:
             return self._fallback_msg_ep(strict=True) or f'/interactions/{self.message_id}'
-        if et in (GROUP_ADD_ROBOT, FRIEND_ADD, GROUP_MEMBER_ADD):
+        if et in (GROUP_ADD_ROBOT, GROUP_BOT_RECV_SCOPE_CHANGE) and self.group_id and self.event_id:
+            return f'/v2/groups/{self.group_id}/messages'
+        if et in (FRIEND_ADD, C2C_MSG_RECEIVE) and self.event_id:
             return self._fallback_msg_ep()
         return ''
 

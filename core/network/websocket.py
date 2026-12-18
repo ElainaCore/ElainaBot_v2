@@ -18,7 +18,6 @@ from core.base.tasks import spawn
 from core.message.event import Event
 from core.module.connection_status import ConnectionCapabilities, ConnectionStatusManager
 from core.network._ws_overflow import WSOverflow
-from core.network.api_errors import read_qq_json
 
 log = get_logger(SERVICE, 'WebSocket')
 
@@ -30,6 +29,7 @@ _OP_RECONNECT = 7
 _OP_INVALID_SESSION = 9
 _OP_HELLO = 10
 _OP_HEARTBEAT_ACK = 11
+_RECONNECT_INTERVAL = 1
 
 # 事件并发上限, 避免高频事件下 create_task 堆积致 OOM
 _MAX_INFLIGHT_EVENTS = 256
@@ -61,8 +61,6 @@ def websocket_options(config):
     identify = config.get('identify') or {}
     return {
         'custom_url': (config.get('custom_url') or '').strip(),
-        'reconnect_interval': config.get('reconnect_interval', 5),
-        'max_reconnects': config.get('max_reconnects', -1),
         'client_name': str(identify.get('name') or '').strip() or 'ElainaBot',
         'subscribe_channel_events': bool(config.get('subscribe_channel_events', False)),
     }
@@ -81,8 +79,9 @@ class WSClient:
         on_event_received=None,
         connection_status=None,
         bot_generation=None,
-        reconnect_interval=5,
-        max_reconnects=-1,
+        # 兼容直接构造客户端的旧调用，两个参数不再改变重连策略。
+        reconnect_interval=None,
+        max_reconnects=None,
         custom_url='',
         client_name='ElainaBot',
         subscribe_channel_events=False,
@@ -105,8 +104,6 @@ class WSClient:
         self._on_event = on_event
         self._on_event_received = on_event_received
         self._ack_interaction = ack_interaction
-        self._reconnect_interval = reconnect_interval
-        self._max_reconnects = max_reconnects
         self._custom_url = custom_url.strip() if custom_url else ''
         self._client_name = str(client_name).strip() or 'ElainaBot'
         self._subscribe_channel_events = bool(subscribe_channel_events)
@@ -120,7 +117,6 @@ class WSClient:
         self._receive_task = None
         self._closed = False
         self._quiescing = False
-        self._reconnect_count = 0
         self._gateway_url = None
         # 固定 worker 消化事件，避免每条事件创建一个等待信号量的 Task。
         # 每条普通事件占用一个名额，贯穿排队、等待群屏障及实际插件执行。
@@ -182,7 +178,7 @@ class WSClient:
             # 先让创建方登记任务，兼容 eager 工厂在 create_task 内立即执行协程。
             await asyncio.sleep(0)
             while not self._closed and not self._quiescing:
-                opened, failed = False, False
+                opened = False
                 reason = 'socket_eof'
                 self._status.update_context(connection_generation=uuid4().hex, resume_attempt_id=None)
                 self._status.publish('connecting', reason='connect_attempt')
@@ -213,17 +209,14 @@ class WSClient:
                         self._ready_seen = False
                         self._resumed_seen = False
                         self._status.publish('connected', reason='socket_open')
-                        self._reconnect_count = 0
                         reason = await self._handle_connection()
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:
                     if self._closed:
                         break
-                    failed = True
                     reason = 'connection_error'
-                    self._reconnect_count += 1
-                    log.warning(f'[{self._appid}] 连接断开: {e}, {self._reconnect_interval}s 后重连 ({self._reconnect_count})')
+                    log.warning(f'[{self._appid}] 连接断开: {e}')
                 finally:
                     self._ws = None
                     if self._heartbeat_task and not self._heartbeat_task.done():
@@ -234,13 +227,9 @@ class WSClient:
                     self._status.publish('resume_failed', reason=reason)
                     self._resume_pending = False
                 self._status.publish('disconnected' if opened else 'unknown', reason=reason)
-                if failed and 0 < self._max_reconnects <= self._reconnect_count:
-                    log.error(f'[{self._appid}] 达到最大重连次数 {self._max_reconnects}')
-                    self._status.publish('stopped', reason='reconnect_exhausted')
-                    break
                 self._status.publish('reconnecting', reason=reason)
-                if failed:
-                    await asyncio.sleep(self._reconnect_interval)
+                log.info(f'[{self._appid}] {_RECONNECT_INTERVAL} 秒后重连')
+                await asyncio.sleep(_RECONNECT_INTERVAL)
         except asyncio.CancelledError:
             if not self._closed:
                 await self.close(reason='connect_cancelled')
@@ -481,7 +470,6 @@ class WSClient:
                 else:
                     log.warning(f'[{self._appid}] 会话无效但可恢复')
                 self._gateway_url = None
-                await asyncio.sleep(3)
                 return 'invalid_session'
             else:
                 self._status.publish('unknown', reason='unknown_opcode')
@@ -532,7 +520,6 @@ class WSClient:
         if event_type == 'RESUMED':
             if self._resumed_seen:
                 return
-            self._resumed_seen = True
             if not self._resume_pending or self._auth_mode != 'resume':
                 self._status.publish('unknown', reason='unexpected_resumed')
                 return
@@ -541,6 +528,7 @@ class WSClient:
             if not self._resume_provable or type(sequence) is not int or sequence < self._resume_from_sequence:
                 self._status.publish('unknown', reason='unproven_resumed', login_kind='resume')
                 return
+            self._resumed_seen = True
             self._status.publish(
                 'replay_complete',
                 reason='resumed',
@@ -721,11 +709,8 @@ class WSClient:
             return self._gateway_url
 
         url = f'{self._tm.api_base}/gateway/bot'
-        token = await self._tm.get_token()
-        client = await self._tm.get_client()
-        resp = await client.get(url, headers={'Authorization': f'QQBot {token}'})
-        data = read_qq_json(resp, 'GET', url, self._appid, required='url')
-        self._gateway_url = data.get('url', '')
-        if not self._gateway_url:
+        ok, data = await self._tm.get_api_resource(url, required='url')
+        if not ok:
             raise RuntimeError(f'获取网关失败: {data}')
+        self._gateway_url = data['url']
         return self._gateway_url

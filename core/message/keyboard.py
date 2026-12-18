@@ -120,47 +120,6 @@ def _build_subscribe_data(sub):
     return {'template_ids': template_ids}
 
 
-def build_prompt_keyboard(prompt_buttons):
-    """构建 prompt_keyboard 扩展按钮 (最多3个)"""
-    if not prompt_buttons:
-        return None
-    if isinstance(prompt_buttons, dict):
-        return {'keyboard': prompt_buttons}
-    items = [prompt_buttons] if not isinstance(prompt_buttons, list | tuple) else list(prompt_buttons)
-    action = {'type': 2, 'data': 'elaina', 'enter': True}
-    buttons = []
-    for i, btn in enumerate(items[:3]):
-        if isinstance(btn, str):
-            buttons.append(
-                {
-                    'id': str(i + 1),
-                    'render_data': {'label': btn, 'visited_label': btn, 'style': 1},
-                    'action': action,
-                }
-            )
-        elif isinstance(btn, list | tuple):
-            label = btn[0] if btn else ''
-            style = btn[1] if len(btn) > 1 else 1
-            buttons.append(
-                {
-                    'id': str(i + 1),
-                    'render_data': {
-                        'label': label,
-                        'visited_label': label,
-                        'style': style,
-                    },
-                    'action': action,
-                }
-            )
-        elif isinstance(btn, dict):
-            btn.setdefault('id', str(i + 1))
-            btn.setdefault('action', action)
-            buttons.append(btn)
-    if buttons:
-        return {'keyboard': {'content': {'rows': [{'buttons': buttons}]}}}
-    return None
-
-
 _ARK_KEYS = {
     24: (
         '#DESC#',

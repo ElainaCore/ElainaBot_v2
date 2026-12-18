@@ -6,11 +6,11 @@ import json
 
 from core.base.config import cfg
 from core.base.logger import FRAMEWORK, report_error_raw
-from core.message._http import _IGNORE_ERROR_CODES, MSG_TYPE_MEDIA, _is_no_friend, _is_rate_limited, _send_log_context
+from core.message._http import MSG_TYPE_MEDIA, _send_log_context
 from core.message.response import extract_message_id, extract_reference_id
 from core.message.template import tpl
 from core.module.hook import get_hook_manager as _get_hooks
-from core.network.api_errors import clean_for_log
+from core.network.api_errors import clean_for_log, qq_error_code
 
 # 发送失败处理上下文: None=不在链路内, 否则 {'failed': bool} 记录链路内是否再失败 (切断递归)
 _failure_ctx = contextvars.ContextVar('_failure_ctx', default=None)
@@ -150,10 +150,6 @@ class _SenderLogMixin:
         with _send_log_context('消息发送', payload, source):
             success, data = await self.post_json(endpoint, payload)
         if not success:
-            # 请求层已记录响应，忽略码只影响回调和返回值。
-            code = data.get('code') if isinstance(data, dict) else None
-            if code in _IGNORE_ERROR_CODES:
-                return False, None
             await self._handle_send_failure(endpoint, data, event)
             return False, data
 
@@ -179,7 +175,7 @@ class _SenderLogMixin:
         if ctx is not None:
             ctx['failed'] = True
             return False
-        code = data.get('code', '') if isinstance(data, dict) else ''
+        code = qq_error_code(data)
         message = data.get('message', '') if isinstance(data, dict) else str(data)
         ctx = {'failed': False}
         token = _failure_ctx.set(ctx)
@@ -192,12 +188,6 @@ class _SenderLogMixin:
                 }) is None
                 if handled and not ctx['failed']:
                     return True  # 插件已处理且补救成功, 不发模板
-            if _is_rate_limited(data):
-                return False  # 限频错误不回发报错模板 (再发模板只会加剧限频)
-            if _is_no_friend(data):
-                return False  # 失效好友无法接收报错模板
-            if str(code) == '-1':
-                return False  # 网络异常已在请求层自动重试, 不再回发报错模板
             if not cfg.get_bot_setting(self._appid, 'message.send_error_response', True):
                 return False
             if tpl.get_raw('api_error', self._appid) is None:

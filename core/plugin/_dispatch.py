@@ -340,18 +340,6 @@ class _DispatchMixin:
             scene, user_id, et, content, skip_at_other, fallback_stage=False, wait_handlers=wait_handlers,
         ):
             return True
-        alt = handler_content[1:] if handler_content[:1] == '/' else '/' + handler_content
-        if await self._match_handlers(
-            handlers, alt, event, appid, is_non_at, non_at_ok,
-            scene, user_id, et, content, skip_at_other, fallback_stage=False, wait_handlers=wait_handlers,
-        ):
-            return True
-
-        if await self._match_handlers(
-            handlers, handler_content, event, appid, is_non_at, non_at_ok,
-            scene, user_id, et, content, skip_at_other, fallback_stage=True, wait_handlers=wait_handlers,
-        ):
-            return True
 
         # 无匹配 → 默认回复
         should_default: bool = not suppress_reply and (et in ('GROUP_AT_MESSAGE_CREATE', 'C2C_MESSAGE_CREATE') or (is_group_msg and is_at_self))
@@ -360,6 +348,42 @@ class _DispatchMixin:
             if not any(re.search(p, content) for p in excluded if p):
                 await self._run_dispatch_work(appid, event.reply(template_name='default', template_vars={'user_id': user_id}), wait_handlers)
         return False
+
+    def _iter_matches(
+        self, handlers: list[dict[str, Any]], text: str, event: Event, appid: str,
+        scene: int, ignore_at_only: bool, fallback_stage: bool | None,
+    ) -> Iterator[tuple[dict[str, Any], re.Match[str], bool | None]]:
+        """一次筛选。按需继续斜杠兼容和兜底匹配，block 命中后不再调用后续插件。"""
+        retry = []
+        fallbacks = []
+        found = False
+        for h in handlers:
+            allowed = h['_allowed_bots']
+            if allowed is not None and appid not in allowed:
+                continue
+            if h['_smask'] & ~scene or (ignore_at_only and not h.get('ignore_at_check', False)):
+                continue
+            if fallback_stage is not None and _fallback_enabled(self, h, event) != fallback_stage:
+                if not found:
+                    fallbacks.append(h)
+                continue
+            if match := h['compiled'].search(text):
+                found = True
+                yield h, match, fallback_stage
+            elif not found and fallback_stage is False:
+                retry.append(h)
+        if found or fallback_stage is not False:
+            return
+        if retry:
+            alt = text[1:] if text.startswith('/') else '/' + text
+            for h in retry:
+                if match := h['compiled'].search(alt):
+                    found = True
+                    yield h, match, False
+        if not found:
+            for h in fallbacks:
+                if match := h['compiled'].search(text):
+                    yield h, match, True
 
     async def _match_handlers(
         self,
@@ -379,31 +403,15 @@ class _DispatchMixin:
     ) -> bool:
         """内循环: 收集命中的 handler, 遇到 block=True 即停止, 随后顺序执行"""
         matched: list[tuple[dict[str, Any], re.Match[str]]] = []
-        for h in handlers:
-            # 先过滤机器人，避免动态 fallback 读取其他机器人的事件。
-            ab = h['_allowed_bots']
-            if ab is not None and appid not in ab:
-                continue
-            if fallback_stage is not None and _fallback_enabled(self, h, event) != fallback_stage:
-                continue
-            # 仅@其他机器人/用户的消息: 没有 ignore_at_check 的 handler 跳过
-            if skip_at_other and not h.get('ignore_at_check', False):
-                continue
-            # 非AT群消息过滤
-            if is_non_at and not h.get('ignore_at_check', False) and not non_at_ok:
-                continue
-            # 场景先过滤，避免为不适用的插件执行正则。
-            if h['_smask'] & ~scene:
-                continue
-            m: re.Match[str] | None = h['compiled'].search(try_content)
-            if not m:
-                continue
+        ignore_at_only = skip_at_other or (is_non_at and not non_at_ok)
+        matches = self._iter_matches(handlers, try_content, event, appid, scene, ignore_at_only, fallback_stage)
+        for h, m, stage in matches:
             # 权限
             if h['owner_only'] and not self._is_owner(event):
                 if et not in MESSAGE_TYPES and et != INTERACTION_CREATE:
                     # 被过滤的观察器不影响其他插件接收同一条平台通知。
                     continue
-                await self._fire_chain(matched, event, user_id, et, content, wait_handlers, fallback_stage)
+                await self._fire_chain(matched, event, user_id, et, content, wait_handlers, stage)
                 if et in MESSAGE_TYPES and not is_non_at:
                     await self._run_dispatch_work(
                         appid, event.reply(template_name='owner_only', template_vars={'user_id': user_id}),
@@ -415,7 +423,7 @@ class _DispatchMixin:
                 break
         if not matched:
             return False
-        await self._fire_chain(matched, event, user_id, et, content, wait_handlers, fallback_stage)
+        await self._fire_chain(matched, event, user_id, et, content, wait_handlers, stage)
         return True
 
     async def _fire_chain(

@@ -680,7 +680,7 @@ async def handle_delete_remark(request: web.Request):
 
 
 async def handle_refresh_group_info(request: web.Request):
-    """手动更新单群资料及机器人状态。"""
+    """仅手动刷新当前会话时允许复查已退群的群聊。"""
     body = await request.json()
     group_id = str(body.get('group_id') or '').strip()
     appid = body.get('appid', '')
@@ -690,22 +690,32 @@ async def handle_refresh_group_info(request: web.Request):
     if not bot:
         return _bot_unavailable(appid)
     try:
-        result = await bot.sender.refresh_group_info(group_id)
+        result = await bot.sender.refresh_group_info(group_id, allow_left=body.get('allow_left') is True)
     except Exception as e:
         log.warning(f'更新群信息失败 {group_id}: {e}')
         return web.json_response({'success': False, 'message': str(e)}, status=502)
     group_info = result.get('group_info')
     bot_state = result.get('bot_state')
-    if group_info is None and bot_state is None:
+    left_group = bool(result.get('left_group'))
+    removed = bool(result.get('removed'))
+    if removed or left_group or (group_info is None and bot_state is None):
+        errors = result.get('errors') or {}
+        message = '群信息和机器人状态均获取失败'
+        if removed:
+            message = '群已不存在，已跳过更新'
+        elif left_group:
+            message = '机器人当前不在该群，已保留历史资料'
+        elif not errors.get('group_info') and errors.get('bot_state'):
+            message = '无法确认机器人是否在群内，已保留历史资料'
         return web.json_response(
             {
                 'success': False,
-                'message': '群信息和机器人状态均获取失败',
-                'removed': bool(result.get('removed')),
-                'left_group': bool(result.get('left_group')),
-                'errors': result.get('errors', {}),
+                'message': message,
+                'removed': removed,
+                'left_group': left_group,
+                'errors': errors,
             },
-            status=502,
+            status=409 if removed or left_group else 502,
         )
     return web.json_response({'success': True, 'message': '群信息已更新', 'data': result})
 
@@ -727,7 +737,7 @@ async def handle_get_group_announces(request: web.Request):
     )
     if page is None:
         failure = failure or {}
-        code = failure.get('code') or failure.get('err_code')
+        code = failure.get('err_code')
         if str(code) == '11253':
             return error('当前机器人未获群公告查询权限（11253）', status=403, code=11253)
         return error(failure.get('message') or '查询群公告失败', status=502, code=code)
@@ -735,7 +745,7 @@ async def handle_get_group_announces(request: web.Request):
 
 
 async def handle_group_info_auto_refresh_status(request: web.Request):
-    """读取全量群资料定时更新的状态。"""
+    """读取全量群资料更新的进度。"""
     app = _shared._bot_manager
     service = getattr(app, '_group_info_refresh', None)
     if not service:
@@ -744,13 +754,13 @@ async def handle_group_info_auto_refresh_status(request: web.Request):
 
 
 async def handle_group_info_auto_refresh(request: web.Request):
-    """继续或重开一轮全量群资料更新，或关闭自动更新。"""
+    """启动、继续、重新开始或暂停单次全量群资料更新。"""
     body = await json_body(request)
     if body is None or not isinstance(body.get('enabled'), bool):
         return error('enabled 必须是布尔值')
     action = body.get('action')
     if action is not None and (not body['enabled'] or action not in ('resume', 'restart')):
-        return error('开启自动更新时，action 必须是 resume 或 restart')
+        return error('仅启动群信息更新时可指定 action，取值为 resume 或 restart')
     app = _shared._bot_manager
     service = getattr(app, '_group_info_refresh', None)
     if not service:

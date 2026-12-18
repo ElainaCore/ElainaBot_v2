@@ -16,6 +16,7 @@ from aiohttp.web import AppRunner, TCPSite
 
 from core.base.config import cfg
 from core.base.restart import RESTART_RECOVERY_ENV
+from core.base.retry import ExponentialBackoff
 from core.network.api_errors import collect_api_errors, error_message, is_api_error, report_api_error
 
 log = logging.getLogger('ElainaBot.http_server')
@@ -156,7 +157,9 @@ class HttpServer:
         await self._runner.setup()
 
         hosts = host if isinstance(host, list) else [host]
-        deadline = asyncio.get_running_loop().time() + bind_timeout
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + bind_timeout
+        retry = ExponentialBackoff(retry_interval if retry_interval > 0 else 0.1, maximum=1)
         pending = list(hosts)
         restart_recovery = os.environ.pop(RESTART_RECOVERY_ENV, '') == '1'
         while pending:
@@ -181,10 +184,12 @@ class HttpServer:
                 except (psutil.Error, OSError) as e:
                     log.error(f'重启恢复: 清理端口 {port} 失败: {e}')
 
-            if not pending or asyncio.get_running_loop().time() >= deadline:
+            remaining = deadline - loop.time()
+            if not pending or remaining <= 0:
                 break
-            log.info(f'等待端口释放, {retry_interval}s 后重试绑定: {pending}:{port}')
-            await asyncio.sleep(retry_interval)
+            delay = min(remaining, retry.next_delay())
+            log.info(f'等待端口释放, {delay}s 后重试绑定: {pending}:{port}')
+            await asyncio.sleep(delay)
 
         if not self._sites:
             await self._runner.cleanup()

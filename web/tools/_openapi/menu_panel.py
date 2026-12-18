@@ -27,7 +27,7 @@ def _api_error(message):
 
 def _failure(error, *, default='操作失败', status=None):
     if isinstance(error, dict):
-        code = error.get('code', error.get('err_code', -1))
+        code = error.get('err_code', -1)
         message = error.get('message') or error.get('msg') or default
         detail = error
     else:

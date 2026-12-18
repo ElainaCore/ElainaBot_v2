@@ -80,7 +80,12 @@ async def skip_suffix_demo(event, match):
     await event.reply('这条消息不带全局后缀', skip_suffix=True)
 
 
-# ==================== 私聊流式消息 ====================
+# ==================== 私聊自动建议与流式消息 ====================
+
+
+@handler(r'^自动建议$', name='自动建议', desc='点击建议直接发送对应指令', owner_only=True, direct_only=True, event_types=['C2C_MESSAGE_CREATE'])
+async def suggest_prompt_demo(event, match):
+    await event.reply('请选择要体验的消息类型', msg_type=0, suggest_prompt=['强制文本', '强制md', '流式消息'])
 
 
 async def _stream_demo_chunks():
@@ -102,6 +107,7 @@ async def stream_reply_demo(event, match):
     await event.reply_stream(
         _stream_demo_chunks(),
         content_type='markdown' if match.group(1) else 'text',
+        suggest_prompt=['流式消息', 'Markdown流式消息'],
     )
 
 
@@ -250,8 +256,8 @@ async def on_demo_ack(event, match):
 
 @handler(r'', name='用户入群回复', desc='新成员入群处理示例（默认不发送）', event_types=['GROUP_MEMBER_ADD'])
 async def on_group_member_add(event, match):
-    # 如需启用入群欢迎，取消下方示例代码的注释
-    # await event.reply(f"欢迎新成员加入本群！🎉 你的群标识: {event.user_id}")
+    # 入群事件不支持 event_id 被动回复。群允许主动消息时可启用下面的示例。
+    # await event.send_to_group(event.group_id, f"欢迎新成员加入本群！🎉 你的群标识: {event.user_id}")
     pass
 
 
@@ -330,7 +336,7 @@ async def query_my_sharer(event, match):
 async def query_user_profile(event, match):
     profile, error = await event.sender.get_user_info(match.group(1), return_error=True)
     if error is not None:
-        if any(str(error.get(key)) == '40184001' for key in ('code', 'err_code')):
+        if str(error.get('err_code')) == '40184001':
             return await event.reply('查询失败：该用户与机器人没有好友关系')
         return await event.reply('查询用户资料失败')
     allow_proactive = profile.get('allow_proactive_msg')
@@ -411,7 +417,7 @@ async def refresh_group_info(event, match):
 async def query_group_announces(event, match):
     page, error = await event.sender.get_group_announces(event.group_id, limit=5, return_error=True)
     if page is None:
-        return await event.reply(f'查询群公告失败，错误码 {error.get("code") or error.get("err_code") or "未知"}')
+        return await event.reply(f'查询群公告失败，错误码 {error.get("err_code") or "未知"}')
     lines = []
     for item in page['announces']:
         label = '入群须知' if item.get('type') == 'instruction' else '置顶公告' if item.get('pinned') else '群公告'

@@ -15,7 +15,8 @@ def _query_logs_sync(log_type, page_size, offset):
         return [], 0
     rows = shared.query(
         log_type,
-        f'SELECT * FROM log ORDER BY id DESC LIMIT {page_size} OFFSET {offset}',
+        'SELECT * FROM log ORDER BY id DESC LIMIT ? OFFSET ?',
+        (page_size, offset),
     )
     # 用 MAX(id) 估算总数 — id 是 AUTOINCREMENT, 避免全表 COUNT(*) 在大表上的开销
     total_rows = shared.query(log_type, 'SELECT MAX(id) as cnt FROM log')
@@ -28,9 +29,15 @@ async def handle_get_logs(request: web.Request):
     if log_type not in ('message', 'framework', 'error', 'lifecycle'):
         return web.json_response({'error': '无效的日志类型'}, status=400)
 
-    page = int(request.query.get('page', '1'))
-    page_size = int(request.query.get('size', '50'))
+    try:
+        page = int(request.query.get('page', '1'))
+        page_size = min(200, int(request.query.get('size', '50')))
+    except ValueError:
+        return web.json_response({'error': '日志页码和每页条数必须是整数'}, status=400)
     offset = (page - 1) * page_size
+    # SQLite 将负数 LIMIT 视为无上限，且 OFFSET 只支持有符号 64 位整数。
+    if page < 1 or page_size < 1 or offset > 2**63 - 1:
+        return web.json_response({'error': '日志分页参数超出范围'}, status=400)
 
     loop = asyncio.get_running_loop()
     rows, total = await loop.run_in_executor(None, _query_logs_sync, log_type, page_size, offset)
@@ -41,7 +48,7 @@ async def handle_get_logs(request: web.Request):
             'total': total,
             'page': page,
             'page_size': page_size,
-            'total_pages': (total + page_size - 1) // page_size if page_size else 0,
+            'total_pages': (total + page_size - 1) // page_size,
         }
     )
 

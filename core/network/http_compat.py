@@ -83,7 +83,7 @@ class HttpResponse:
 class AsyncHttpClient:
     """统一异步 HTTP 客户端 — httpx 优先, 回退 aiohttp"""
 
-    __slots__ = ('_client', '_is_httpx')
+    __slots__ = ('_client', '_is_httpx', '_on_response')
 
     def __init__(
         self,
@@ -91,8 +91,10 @@ class AsyncHttpClient:
         base_url='',
         timeout=30.0,
         follow_redirects=True,
+        on_response=None,
     ):
         self._is_httpx = HAS_HTTPX
+        self._on_response = on_response
         if self._is_httpx:
             self._client = httpx.AsyncClient(
                 base_url=base_url or '',
@@ -123,7 +125,7 @@ class AsyncHttpClient:
             return self._client.is_closed
         return self._client.closed
 
-    async def request(self, method, url, *, max_response_bytes=None, **kwargs):
+    async def request(self, method, url, *, max_response_bytes=None, _managed=False, **kwargs):
         if max_response_bytes is not None and (type(max_response_bytes) is not int or max_response_bytes < 0):
             raise ValueError('max_response_bytes 必须是非负整数或 None')
         # 后续跳转可能在原 POST 已生效后连接失败，此时不能重放原请求。
@@ -134,10 +136,14 @@ class AsyncHttpClient:
             else:
                 kwargs['trace_request_ctx'] = state
         try:
-            return await self._request_response(method, url, max_response_bytes, kwargs)
+            response = await self._request_response(method, url, max_response_bytes, kwargs)
         except _CONNECT_ERRORS as error:
             error._followed_redirect = bool(state.get('redirect'))
             raise
+        # 有重试或合并处理的调用方自行处理最终结果。直接请求才触发回调。
+        if not _managed and self._on_response is not None:
+            await self._on_response(method, url, response, kwargs)
+        return response
 
     async def _request_response(self, method, url, max_response_bytes, kwargs):
         if self._is_httpx:

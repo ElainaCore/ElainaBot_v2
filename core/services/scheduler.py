@@ -49,6 +49,8 @@ class RestartScheduler:
             self._on_restart()
 
     def start(self):
+        if self._task is not None and not self._task.done():
+            return
         self._task = asyncio.create_task(self())
 
     def stop(self):
