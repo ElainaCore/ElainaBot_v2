@@ -38,6 +38,34 @@ function toggleMsg(i) { expandedMsg.value[i] = !expandedMsg.value[i] }
 function toggleErr(i, type) { expandedErr.value[i] = expandedErr.value[i] === type ? null : type }
 function fmtJson(s) { if (!s) return ''; try { return JSON.stringify(JSON.parse(s), null, 2) } catch { return s } }
 function fmtCtx(v) { if (!v) return '无'; if (typeof v === 'string') try { return JSON.stringify(JSON.parse(v), null, 2) } catch { return v } return JSON.stringify(v, null, 2) }
+function errorLabel({ module_type: type, module_name: name }) {
+  if (type === '框架' && name === 'QQ 接口') name = '开放平台接口'
+  return [type, name].filter(Boolean).join(':')
+}
+function formatErrorPreview(value) {
+  // traceback 也可能是普通异常堆栈，只在列表中预览 JSON 响应。
+  if (typeof value === 'string') {
+    if (!/^\s*[\[{]/.test(value)) return ''
+    try {
+      value = JSON.parse(value, (key, item, context) => {
+        // 保留超过安全整数范围的原始 ID。
+        if (Number.isInteger(item) && !Number.isSafeInteger(item) && context?.source) {
+          return JSON.rawJSON ? JSON.rawJSON(context.source) : context.source
+        }
+        return item
+      })
+    } catch {
+      return ''
+    }
+  }
+  const { message, err_code } = value
+  if (message !== undefined || err_code !== undefined) {
+    const preview = typeof message === 'string' && message.length > 512 ? message.slice(0, 512) + '…' : message
+    return JSON.stringify({ message: preview, err_code })
+  }
+  const text = JSON.stringify(value, (key, item) => key === 'code' || key === 'trace_id' ? undefined : item)
+  return text.length > 512 ? text.slice(0, 512) + '…' : text
+}
 const LEVELS = ['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL']
 const activeLevels = ref(new Set(LEVELS))
 function toggleLevel(lv) {
@@ -91,7 +119,11 @@ const currentLogs = computed(() =>
 )
 
 let seq = 0
-function withId(e) { e._id = ++seq; return e }
+function withId(e) {
+  e._id = ++seq
+  if (e.traceback) e._responsePreview = formatErrorPreview(e.traceback)
+  return e
+}
 function trim(list) { return (Array.isArray(list) ? list.slice(-MAX) : []).map(withId) }
 const logTargets = { message: messages, lifecycle, framework, console: consoles, error: errors }
 
@@ -204,14 +236,17 @@ onUnmounted(() => { off('new_log', onNewLog); if (flushTimer) { clearTimeout(flu
         </template>
         <!-- error -->
         <template v-else>
-          <span class="t-time">{{ e.timestamp }}</span>
-          <span class="t-level error">ERROR</span>
-          <span v-if="e.appid && e.appid !== '0000'" class="t-appid">({{ e.appid }})</span>
-          <span v-if="e.module_type || e.module_name" class="t-source"> [{{ [e.module_type, e.module_name].filter(Boolean).join(':') }}] </span>
-          <div class="t-err-actions">
-            <span :class="['t-expand-btn', { active: expandedErr[e._id] === 'raw' }]" @click="toggleErr(e._id, 'raw')">原始消息</span>
-            <span :class="['t-expand-btn', { active: expandedErr[e._id] === 'payload' }]" @click="toggleErr(e._id, 'payload')">发送内容</span>
-            <span :class="['t-expand-btn', { active: expandedErr[e._id] === 'resp' }]" @click="toggleErr(e._id, 'resp')">响应对象</span>
+          <div class="t-error-line">
+            <span class="t-time">{{ e.timestamp }}</span>
+            <span class="t-level error">ERROR</span>
+            <span v-if="e.appid && e.appid !== '0000'" class="t-appid">({{ e.appid }})</span>
+            <span v-if="e.module_type || e.module_name" class="t-source">[{{ errorLabel(e) }}]</span>
+            <div class="t-err-actions">
+              <span :class="['t-expand-btn', { active: expandedErr[e._id] === 'raw' }]" @click="toggleErr(e._id, 'raw')">原始消息</span>
+              <span :class="['t-expand-btn', { active: expandedErr[e._id] === 'payload' }]" @click="toggleErr(e._id, 'payload')">发送内容</span>
+              <span :class="['t-expand-btn', { active: expandedErr[e._id] === 'resp' }]" @click="toggleErr(e._id, 'resp')">响应对象</span>
+            </div>
+            <span v-if="e._responsePreview" class="t-response-preview">{{ e._responsePreview }}</span>
           </div>
           <div v-if="expandedErr[e._id]" class="t-detail">
             <pre v-if="expandedErr[e._id] === 'raw'" class="t-traceback">{{ e.content || '无' }}</pre>
@@ -424,6 +459,17 @@ onUnmounted(() => { off('new_log', onNewLog); if (flushTimer) { clearTimeout(flu
   word-break:break-all;
   max-height:300px;
   overflow-y:auto
+}
+.t-error-line {
+  display:flex;
+  align-items:center;
+  white-space:nowrap;
+  min-width:max-content
+}
+.t-response-preview {
+  margin-left:10px;
+  font-size:12px;
+  color:var(--text)
 }
 .t-err-actions {
   display:inline-flex;
