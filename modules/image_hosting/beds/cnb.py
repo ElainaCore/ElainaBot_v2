@@ -159,7 +159,7 @@ class Bed(BaseBed):
         if not self.is_available():
             return []
         page_size = min(max(int(page_size or 100), 1), 100)
-        records = []
+        records: list[dict] = []
         page = 1
         seen_pages = set()
         try:

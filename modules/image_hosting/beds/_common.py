@@ -107,8 +107,8 @@ class BaseBed:
     name = ''
     display_name = ''
     priority = 100
-    defaults = {'enabled': False}
-    comments = {}
+    defaults: dict[str, bool | str | int] = {'enabled': False}
+    comments: dict[str, str] = {}
 
     __slots__ = ('_cfg',)
 
@@ -121,5 +121,5 @@ class BaseBed:
     def is_available(self):
         return bool(self._cfg.get('enabled'))
 
-    async def upload(self, image_data, **kwargs):
+    async def upload(self, image_data, /):
         raise NotImplementedError

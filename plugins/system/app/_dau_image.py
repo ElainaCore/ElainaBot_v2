@@ -3,8 +3,12 @@
 import os
 from functools import lru_cache
 from io import BytesIO
+from typing import TYPE_CHECKING
 
 from ._shared import mask_id
+
+if TYPE_CHECKING:
+    from PIL.ImageFont import FreeTypeFont
 
 # ==================== 配色 ====================
 _BG_TOP = (11, 92, 255)  # 头图渐变起
@@ -124,7 +128,7 @@ def _find_font():
     return _font_file
 
 
-_font_cache = {}
+_font_cache: dict[tuple[int, bool], 'FreeTypeFont'] = {}
 
 
 def _font(size, bold=False):
@@ -133,7 +137,8 @@ def _font(size, bold=False):
     key = (size, bold)
     f = _font_cache.get(key)
     if f is None:
-        f = ImageFont.truetype(_font_bold_file if bold else _font_file, size)
+        path = _find_font()
+        f = ImageFont.truetype((_font_bold_file if bold else None) or path, size)
         _font_cache[key] = f
     return f
 

@@ -140,7 +140,7 @@ def _slice_changelog(commits, current_version):
     cur = (current_version or '')[:8]
     if not cur or cur == 'unknown':
         return commits
-    out = []
+    out: list[dict] = []
     for c in commits:
         if (c.get('sha') or '').startswith(cur):
             return out

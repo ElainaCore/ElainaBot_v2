@@ -101,6 +101,8 @@ class Bed(BaseBed):
             dim = get_image_dimensions(file_bytes) or (300, 300)
             cos_key = self._gen_key(filename, custom_path, user_id, dim)
 
+            if self._client is None:
+                return (False, 'COS 未初始化')
             self._client.put_object(
                 Bucket=self._cfg['bucket_name'],
                 Body=BytesIO(file_bytes),
@@ -129,6 +131,8 @@ class Bed(BaseBed):
 
     def _delete_sync(self, cos_key):
         try:
+            if self._client is None:
+                return False
             self._client.delete_object(
                 Bucket=self._cfg['bucket_name'], Key=cos_key)
             return True

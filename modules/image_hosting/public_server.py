@@ -32,7 +32,9 @@ def detach(hosting) -> None:
 async def _handle_image(request: web.Request):
     """无鉴权读取自身图床文件，模块停用或文件不存在时返回 404。"""
     bed = _hosting.get_bed('self_hosted') if _hosting else None
-    path = bed.resolve_file(request.query.get('filename', '')) if bed else None
+    if bed is None:
+        raise web.HTTPNotFound()
+    path = bed.resolve_file(request.query.get('filename', ''))
     if path is None:
         raise web.HTTPNotFound()
     return web.FileResponse(path, headers=bed.response_headers())
