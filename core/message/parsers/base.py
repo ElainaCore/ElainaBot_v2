@@ -40,6 +40,15 @@ class MessageUtils:
         return None
 
     @staticmethod
+    def _media_url(value):
+        if not isinstance(value, str):
+            return ''
+        url = html.unescape(value).strip()
+        if url.startswith(('http://', 'https://')) and not any(char.isspace() for char in url):
+            return url
+        return ''
+
+    @staticmethod
     def video_attachment_label(attachments):
         """取第一个可用的视频 URL，转为面板识别的媒体标记。"""
         if not isinstance(attachments, list):
@@ -47,11 +56,27 @@ class MessageUtils:
         for att in attachments:
             if not isinstance(att, dict) or not str(att.get('content_type') or '').lower().startswith('video/'):
                 continue
-            url = att.get('url')
-            if isinstance(url, str):
-                url = html.unescape(url).strip()
-                if url.startswith(('http://', 'https://')) and not any(char.isspace() for char in url):
-                    return f'[视频]{url}'
+            if url := MessageUtils._media_url(att.get('url')):
+                return f'[视频]{url}'
+        return ''
+
+    @staticmethod
+    def media_attachment_label(attachments):
+        """面板只展示一个媒体附件，保留已有的视频优先级。"""
+        if not isinstance(attachments, list) or not attachments:
+            return ''
+        if video := MessageUtils.video_attachment_label(attachments):
+            return video
+        for att in attachments:
+            if not isinstance(att, dict):
+                continue
+            content_type = str(att.get('content_type') or '').lower()
+            if content_type != 'voice' and not content_type.startswith('audio/'):
+                continue
+            # QQ 的原始语音通常是 AMR，优先使用浏览器可播放的 WAV。
+            url = MessageUtils._media_url(att.get('voice_wav_url')) or MessageUtils._media_url(att.get('url'))
+            if url:
+                return f'[语音]{url}'
         return ''
 
     @staticmethod

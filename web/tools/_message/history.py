@@ -44,7 +44,7 @@ def _decode(value, scope):
         raise ValueError('无效的历史消息游标') from exc
 
 
-def _restore_video_content(row):
+def _restore_media_content(row):
     raw = row.get('raw_message')
     if row.get('direction') != 'receive' or row.get('content') or not raw or not raw.lstrip().startswith('{'):
         return
@@ -54,7 +54,7 @@ def _restore_video_content(row):
         return
     data = payload.get('d', payload)
     if isinstance(data, dict):
-        row['content'] = MessageUtils.video_attachment_label(data.get('attachments')) or row['content']
+        row['content'] = MessageUtils.media_attachment_label(data.get('attachments')) or row['content']
 
 
 def _read(inst, kind, day, sql, params, *, include_raw=True):
@@ -67,7 +67,7 @@ def _read(inst, kind, day, sql, params, *, include_raw=True):
         rows = []
         for entry in conn.execute(sql, params):
             row = dict(entry)
-            _restore_video_content(row)
+            _restore_media_content(row)
             if not include_raw:
                 raw = row.pop('raw_message', '')
                 row['recalled'] = raw == '[recalled]'
