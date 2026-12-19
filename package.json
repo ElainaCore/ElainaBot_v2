@@ -9,6 +9,7 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@gezhi-io/tikzkit": "1.1.0",
     "@mathjax/mathjax-bbm-font-extension": "4.1.3",
     "@mathjax/mathjax-bboldx-font-extension": "4.1.3",
     "@mathjax/mathjax-dsfont-font-extension": "4.1.3",

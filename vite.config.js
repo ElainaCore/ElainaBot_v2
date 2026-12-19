@@ -4,6 +4,25 @@ import vue from '@vitejs/plugin-vue'
 export default defineConfig({
   plugins: [vue()],
   base: '/web/',
+  worker: {
+    plugins: () => [{
+      name: 'message-tikz',
+      configResolved(config) {
+        // 只为绘图线程保留 BigInt，并转义依赖里的多行字符串，避免换行符转换。
+        config.esbuild = {
+          ...config.esbuild,
+          supported: { ...config.esbuild.supported, bigint: true, 'template-literal': false }
+        }
+      },
+      load(id) {
+        // 聊天图形使用系统字体，清理 SVG 时会移除样式，不打包内嵌字体。
+        if (id.endsWith('/@gezhi-io/tikzkit/src/fonts/index.js')) {
+          return 'export const fontFamiliesInMarkup = () => [], fontStyleSheet = () => ""'
+        }
+      }
+    }],
+    rollupOptions: { output: { entryFileNames: 'assets/[name].js' } }
+  },
   server: {
     proxy: {
       '/api': 'http://localhost:8080',

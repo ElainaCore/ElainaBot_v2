@@ -3,11 +3,11 @@ import { mathjax } from '@mathjax/src/js/mathjax.js'
 import { browserAdaptor } from '@mathjax/src/js/adaptors/browserAdaptor.js'
 import { RegisterHTMLHandler } from '@mathjax/src/js/handlers/html.js'
 import { TeX } from '@mathjax/src/js/input/tex.js'
-import { Configuration } from '@mathjax/src/js/input/tex/Configuration.js'
-import { CommandMap } from '@mathjax/src/js/input/tex/TokenMap.js'
-import TexError from '@mathjax/src/js/input/tex/TexError.js'
 import { SVG } from '@mathjax/src/js/output/svg.js'
-import { SvgMpadded } from '@mathjax/src/js/output/svg/Wrappers/mpadded.js'
+import { MessagePadded } from './messageTexBoxes'
+import { MessageColors } from './messageTexColors'
+import './messageTexCommands'
+import { renderTikz } from './messageTikz'
 import { MathJaxTexFont } from '@mathjax/mathjax-tex-font/js/svg.js'
 import { MathJaxBbmFontExtension } from '@mathjax/mathjax-bbm-font-extension/js/svg.js'
 import { MathJaxBboldxFontExtension } from '@mathjax/mathjax-bboldx-font-extension/js/svg.js'
@@ -48,57 +48,9 @@ const packages = [
   'base', 'ams', 'amscd', 'bbm', 'bboldx', 'bbox', 'begingroup', 'boldsymbol',
   'braket', 'bussproofs', 'cancel', 'cases', 'centernot', 'color', 'colortbl', 'dsfont',
   'empheq', 'enclose', 'extpfeil', 'gensymb', 'mathtools', 'mhchem', 'newcommand',
-  'physics', 'textcomp', 'textmacros', 'unicode', 'units', 'upgreek', 'verb', 'message-rotatebox'
+  'physics', 'textcomp', 'textmacros', 'unicode', 'units', 'upgreek', 'verb',
+  'message-boxes', 'message-commands'
 ]
-
-new CommandMap('message-rotatebox', {
-  rotatebox(parser, name) {
-    const value = parser.GetArgument(name).trim()
-    const degrees = Number(value)
-    if (!/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(value) || !Number.isFinite(degrees)) {
-      throw new TexError('InvalidRotation', '%1 的旋转角度必须是数字', name)
-    }
-    const box = parser.create('node', 'mpadded', [parser.ParseArg(name)])
-    box.setProperty('messageRotation', degrees % 360)
-    parser.Push(box)
-  }
-})
-Configuration.create('message-rotatebox', { handler: { macro: ['message-rotatebox'] } })
-
-class MessagePadded extends SvgMpadded {
-  computeBBox(bbox, recompute) {
-    const angle = this.node.getProperty('messageRotation')
-    if (angle == null) return super.computeBBox(bbox, recompute)
-
-    // MathJax 的 SVG 坐标轴向上。以左侧基线为原点旋转四角，再把最左端移回盒子起点。
-    const { w, h, d } = this.childNodes[0].getOuterBBox()
-    const radians = angle * Math.PI / 180
-    const cos = Math.cos(radians)
-    const sin = Math.sin(radians)
-    const corners = [[0, -d], [0, h], [w, -d], [w, h]]
-    const xs = corners.map(([x, y]) => x * cos - y * sin)
-    const ys = corners.map(([x, y]) => x * sin + y * cos)
-    this.shiftX = -Math.min(...xs)
-    bbox.w = Math.max(...xs) + this.shiftX
-    bbox.h = Math.max(0, ...ys)
-    bbox.d = -Math.min(0, ...ys)
-  }
-
-  toSVG(parents) {
-    const angle = this.node.getProperty('messageRotation')
-    if (angle == null) return super.toSVG(parents)
-    this.getBBox()
-    const [parent] = this.standardSvgNodes(parents)
-    const group = this.svg('g', { transform: `rotate(${angle})` })
-    this.adaptor.append(parent, group)
-    this.place(this.shiftX, 0, group)
-    this.addChildren([group])
-    // 中文沿用消息字体，避免小字号的衬线笔画在旋转后几乎不可见。
-    for (const text of group.querySelectorAll('text[font-family="serif"]')) {
-      if (/\p{Script=Han}/u.test(text.textContent)) text.removeAttribute('font-family')
-    }
-  }
-}
 
 RegisterHTMLHandler(browserAdaptor())
 const fontData = new MathJaxTexFont()
@@ -109,21 +61,36 @@ for (const extension of [MathJaxBbmFontExtension, MathJaxBboldxFontExtension, Ma
 export function typesetMessageLatex(elements) {
   const svgOutput = new SVG({ fontData, fontCache: 'none', mtextInheritFont: true })
   svgOutput.factory.setNodeClass('mpadded', MessagePadded)
+  const tex = new TeX({
+    packages, tags: 'ams',
+    textmacros: { packages: ['text-base', 'message-boxes', 'message-text'] },
+    formatError(_jax, error) { throw error }
+  })
+  tex.parseOptions.packageData.get('color').model = new MessageColors()
   const latex = mathjax.document(document, {
-    InputJax: new TeX({ packages, tags: 'ams', formatError(_jax, error) { throw error } }),
+    InputJax: tex,
     OutputJax: svgOutput,
     compileError(_document, _item, error) { throw error }
   })
   for (const element of elements) {
     const source = element.dataset.messageLatex
     const display = element.classList.contains('md-latex-display')
+    if (/^\s*\\(?:begin\s*\{(?:tikzpicture|tikzcd|circuitikz|axis|semilogxaxis|semilogyaxis|loglogaxis|polaraxis)\}|tikz\b|usetikzlibrary\b|usepgfplotslibrary\b)/.test(source)) {
+      renderTikz(element, source)
+      continue
+    }
     try {
       const output = latex.convert(source, {
         display,
+        containerWidth: element.parentElement?.clientWidth || null,
         family: getComputedStyle(element).fontFamily
       })
-      // The only inline CSS needed for these SVGs is the baseline offset.
-      const baseline = output.firstElementChild?.style.verticalAlign
+      // MathJax 将长除号等路径的笔宽放在样式中。只保留数值，样式本身仍会被移除。
+      for (const path of output.querySelectorAll('path[style]')) {
+        const width = path.style.strokeWidth
+        if (/^\d+(?:\.\d+)?(?:px)?$/.test(width)) path.setAttribute('stroke-width', parseFloat(width))
+      }
+      const baselines = Array.from(output.querySelectorAll('svg'), svg => svg.style.verticalAlign)
       const fragment = DOMPurify.sanitize(output, {
         RETURN_DOM_FRAGMENT: true,
         ADD_TAGS: ['mjx-container'],
@@ -131,8 +98,12 @@ export function typesetMessageLatex(elements) {
         FORBID_ATTR: ['style', 'id', 'name', 'href', 'xlink:href']
       })
       const math = fragment.firstElementChild
-      const svg = math?.querySelector('svg')
-      if (svg && /^-?[\d.]+ex$/.test(baseline)) svg.style.verticalAlign = baseline
+      math.querySelectorAll('svg').forEach((svg, i) => {
+        if (/^-?[\d.]+ex$/.test(baselines[i])) svg.style.verticalAlign = baselines[i]
+      })
+      for (const text of math.querySelectorAll('text[font-family="serif"]')) {
+        if (/\p{Script=Han}/u.test(text.textContent)) text.removeAttribute('font-family')
+      }
       for (const node of math.querySelectorAll('[fill], [stroke]')) {
         for (const attr of ['fill', 'stroke']) {
           const value = node.getAttribute(attr)
