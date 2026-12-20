@@ -334,15 +334,23 @@ async def test_panel_cleanup_unregisters_logging(tmp_path, app, monkeypatch):
     monkeypatch.setattr(setup._panel_api, 'set_context', Mock())
     monkeypatch.setattr(console, 'install', Mock())
     monkeypatch.setattr(console, '_callbacks', [])
-    handlers = logging.getLogger('ElainaBot').handlers
-    before = list(handlers), list(logger._error_callbacks)
+    panel_logger = logging.getLogger('ElainaBot')
+    before_handlers = list(panel_logger.handlers)
+    before_callbacks = list(logger._error_callbacks)
     for _ in range(2):
         panel = web.Application()
         setup.setup_web(panel, app, str(tmp_path))
         runner = web.AppRunner(panel)
         await runner.setup()
-        await runner.cleanup()
-        assert (handlers, logger._error_callbacks) == before
+        try:
+            assert len(panel_logger.handlers) == len(before_handlers) + 1
+            assert isinstance(panel_logger.handlers[-1], setup._WebPanelLogHandler)
+            assert len(logger._error_callbacks) == len(before_callbacks) + 1
+        finally:
+            await runner.cleanup()
+        # Python 3.13.18 的 removeHandler 会替换列表，清理后需重新读取。
+        assert panel_logger.handlers == before_handlers
+        assert logger._error_callbacks == before_callbacks
 
 
 @pytest.mark.parametrize('shutdown', [False, True])
