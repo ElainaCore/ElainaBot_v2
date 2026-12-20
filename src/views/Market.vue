@@ -170,6 +170,7 @@ const matched = computed(() => {
     list = list.filter(
       (i) =>
         (i.name || '').toLowerCase().includes(q) ||
+        (i._displayName || '').toLowerCase().includes(q) ||
         (i.description || '').toLowerCase().includes(q) ||
         (i.author || '').toLowerCase().includes(q) ||
         (i.tags || []).some((t) => t.toLowerCase().includes(q))
@@ -186,7 +187,7 @@ const filtered = computed(() => {
   if (status.value === 'installed') list = list.filter((item) => item.installed)
   if (status.value === 'updates') list = list.filter((item) => item.has_update)
   if (sort.value === 'name')
-    return [...list].sort((a, b) => a.name.localeCompare(b.name, 'zh-CN', { numeric: true }))
+    return [...list].sort((a, b) => a._displayName.localeCompare(b._displayName, 'zh-CN', { numeric: true }))
   if (sort.value === 'official')
     return [...list].sort(
       (a, b) =>
@@ -284,6 +285,7 @@ async function fetchList() {
       items.value = (res.data.data || []).map((i) => ({
         ...i,
         _type: normType(i),
+        _displayName: (typeof i.display_name === 'string' && i.display_name.trim()) || i.name,
         _installing: false,
         _uninstalling: false,
         _avatarLoaded: false,
@@ -322,7 +324,7 @@ async function previewItem(item) {
   }
   Object.assign(preview, {
     show: true,
-    name: item.name,
+    name: item._displayName,
     github: item.github,
     branch: item.branch || 'main',
     files: [],
@@ -361,7 +363,7 @@ async function install(item) {
       branch: item.branch || 'main',
     })
     if (res.data.success) {
-      msg.success(res.data.message || `${item.name} 安装成功`)
+      msg.success(res.data.message || `${item._displayName} 安装成功`)
       await fetchList()
     } else msg.error(res.data.message || '安装失败')
   } catch {
@@ -375,7 +377,7 @@ function uninstall(item) {
   if (itemBusy(item)) return
   dialog.warning({
     title: '卸载插件',
-    content: `确定要卸载插件 “${item.name}” 吗？卸载后插件目录会被删除，此操作不可恢复。`,
+    content: `确定要卸载插件 “${item._displayName}” 吗？卸载后插件目录会被删除，此操作不可恢复。`,
     positiveText: '确定卸载',
     negativeText: '取消',
     onPositiveClick: async () => {
@@ -383,7 +385,7 @@ function uninstall(item) {
       try {
         const res = await axios.post('/api/market/uninstall', { name: item.name, type: item._type })
         if (res.data.success) {
-          msg.success(res.data.message || `${item.name} 已卸载`)
+          msg.success(res.data.message || `${item._displayName} 已卸载`)
           await fetchList()
         } else msg.error(res.data.message || '卸载失败')
       } catch {
@@ -654,7 +656,7 @@ onUnmounted(() => {
                 :key="item._type + ':' + item.name + ':' + (item.github || '') + ':' + (item.path || '')"
                 class="m-card"
                 :class="{ 'm-card-update': item.has_update }"
-                :aria-label="item.name"
+                :aria-label="item._displayName"
               >
                 <div class="m-card-head">
                   <div class="m-card-icon" :class="'type-' + item._type">
@@ -679,7 +681,11 @@ onUnmounted(() => {
                   </div>
                   <div class="m-card-info">
                     <div class="m-card-name-row">
-                      <h3 class="m-card-name" :title="item.name">{{ item.name }}</h3>
+                      <h3
+                        class="m-card-name"
+                        :class="{ 'm-card-alias': item._displayName !== item.name }"
+                        :title="item.name"
+                      >{{ item._displayName }}</h3>
                       <span v-if="isOfficial(item)" class="m-official" title="官方插件" aria-label="官方插件"
                         ><SvgIcon name="shield" :size="12"
                       /></span>
@@ -733,14 +739,14 @@ onUnmounted(() => {
                     target="_blank"
                     rel="noopener noreferrer"
                     class="market-icon-button m-repository"
-                    :aria-label="'打开 ' + item.name + ' 的仓库'"
+                    :aria-label="'打开 ' + item._displayName + ' 的仓库'"
                     title="GitHub 仓库"
                     ><SvgIcon name="github" :size="14"
                   /></a>
                   <button
                     v-if="item.github"
                     class="market-icon-button"
-                    :aria-label="'查看 ' + item.name + ' 的文档'"
+                    :aria-label="'查看 ' + item._displayName + ' 的文档'"
                     title="查看文档"
                     @click="previewItem(item)"
                   >
@@ -749,7 +755,7 @@ onUnmounted(() => {
                   <button
                     v-if="item.installed"
                     class="market-icon-button m-uninstall"
-                    :aria-label="'卸载 ' + item.name"
+                    :aria-label="'卸载 ' + item._displayName"
                     :title="
                       item._type !== 'module' && item.name === 'system' ? '系统插件不可卸载' : '卸载插件'
                     "
@@ -767,7 +773,7 @@ onUnmounted(() => {
                     :class="{ update: item.has_update, reinstall: item.installed && !item.has_update }"
                     :disabled="itemBusy(item)"
                     :aria-label="
-                      (item.has_update ? '更新 ' : item.installed ? '重新安装 ' : '安装 ') + item.name
+                      (item.has_update ? '更新 ' : item.installed ? '重新安装 ' : '安装 ') + item._displayName
                     "
                     @click="install(item)"
                   >

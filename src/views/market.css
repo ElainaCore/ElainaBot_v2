@@ -582,6 +582,14 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.m-card-alias {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
 .m-official {
   display: inline-flex;
   flex-shrink: 0;
