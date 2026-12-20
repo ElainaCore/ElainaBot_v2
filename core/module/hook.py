@@ -43,9 +43,20 @@ class HookManager:
 
     def unregister_owner(self, owner):
         """注销某个 owner 的所有 hook"""
+        self._remove_hooks(lambda entry: entry[1] == owner)
+
+    def unregister_plugin(self, owns):
+        """按插件注册时的身份注销，避免误删同名模块的回调。"""
+        self._remove_hooks(lambda entry: owns(entry[4]))
+        for manager in (self.group_lifecycle, self.connection_status):
+            for subscription in tuple(manager._subscriptions.values()):
+                if owns(subscription._plugin_scope):
+                    subscription._close('unloaded')
+
+    def _remove_hooks(self, matches):
         for name in list(self._hooks):
             orig = self._hooks[name]
-            filtered = [e for e in orig if e[1] != owner]
+            filtered = [e for e in orig if not matches(e)]
             if len(filtered) == len(orig):
                 continue
             self._sorted.pop(name, None)

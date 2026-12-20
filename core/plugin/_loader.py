@@ -11,7 +11,7 @@ import time
 import core.plugin.context as _ctx_mod
 from core.base.logger import FRAMEWORK, PLUGIN, get_logger, report_error
 from core.base.pip_helper import install_requirements as _install_deps
-from core.base.tasks import finish_in_thread
+from core.base.tasks import finish_in_thread, shutdown_thread, wait_for_cleanup
 from core.plugin.bot_scope import plugin_bot_scope
 from core.plugin.context import PluginContext, PluginInfo
 from core.plugin.decorators import (
@@ -25,6 +25,7 @@ log = get_logger(FRAMEWORK, '插件管理')
 
 _ENTRY_NAMES = frozenset({'index.py', 'app.py', 'main.py'})
 _SOURCE_SETTLE_DELAY = 0.25
+_SHUTDOWN_HOOK_TIMEOUT = 3
 
 
 def _clear_pending():
@@ -45,11 +46,19 @@ def _collect_pending(file_name=''):
     )
 
 
-async def _run_hooks(manager, funcs, name, *, strict=False, strict_hooks=None):
-    for func, is_coro, file_name in funcs:
+async def _run_hooks(manager, funcs, name, *, strict=False, strict_hooks=None, shutdown=False):
+    for hook in funcs:
+        # 兼容旧版 SDK 模块直接注册的 (callback, is_coro)。
+        func, is_coro, file_name = (*hook, '') if len(hook) == 2 else hook
         try:
             with plugin_bot_scope(manager, name, file_name):
-                await func() if is_coro else await finish_in_thread(func)
+                if shutdown:
+                    work = func() if is_coro else shutdown_thread(func)
+                    await wait_for_cleanup(work, _SHUTDOWN_HOOK_TIMEOUT)
+                elif is_coro:
+                    await func()
+                else:
+                    await finish_in_thread(func)
         except Exception as e:
             report_error(PLUGIN, name, e)
             if strict and (strict_hooks is None or func in strict_hooks):
@@ -198,6 +207,8 @@ class _LoaderMixin:
                 all_unload.extend(ul)
                 all_ic.extend(ic)
             except Exception as e:
+                self._clear_registrations(name, fname)
+                sys.modules.pop(mod_name, None)
                 report_error(PLUGIN, f'{name}/{fname}', e)
                 if strict and (strict_files is None or fname in strict_files):
                     _clear_pending()
@@ -257,20 +268,38 @@ class _LoaderMixin:
             self._rebuild_handler_list()
             return True
 
-    async def _unload_plugin(self, name):
+    async def unload_all(self):
+        """所有机器人排空后按加载的逆序卸载，最后统一清理分发索引。"""
+        async with self._lock:
+            try:
+                for name in reversed(tuple(self._plugins)):
+                    await self._unload_plugin(name, shutdown=True)
+            finally:
+                self._rebuild_handler_list()
+
+    async def _unload_plugin(self, name, *, shutdown=False):
         plugin = self._plugins.pop(name, None)
         if not plugin:
             return
         try:
-            await _run_hooks(self, plugin.on_unload_funcs, name)
+            await _run_hooks(self, plugin.on_unload_funcs, name, shutdown=shutdown)
         finally:
             self._clear_imports(name)
 
-    @staticmethod
-    def _clear_imports(name):
-        from core.plugin.web_pages import clear_routes_by_owner
+    def _clear_registrations(self, name, file_name=None):
+        from core.base.config import cfg
+        from core.module.hook import get_hook_manager
+        from core.plugin.web_pages import clear_plugin_registrations
 
-        clear_routes_by_owner(name)
+        def owns(scope):
+            return scope is not None and scope[0] is self and scope[1] == name and (file_name is None or scope[2] == file_name)
+
+        cfg.remove_plugin_callbacks(owns)
+        get_hook_manager().unregister_plugin(owns)
+        clear_plugin_registrations(owns)
+
+    def _clear_imports(self, name):
+        self._clear_registrations(name)
         prefix = f'plugins.{name}'
         parent = sys.modules.get('plugins')
         module = sys.modules.get(prefix)

@@ -2,9 +2,9 @@
 
 import contextlib
 import threading
-import time
 from datetime import datetime, timedelta
 
+from core.base.cache import ExpiringCache
 from core.storage.lifecycle_stats import (
     LIFECYCLE_COUNTS_SQL,
     compute_lifecycle_counts,
@@ -14,7 +14,7 @@ from web.tools._bots import iter_bots
 from web.tools._stats import context
 from web.tools._stats.hourly import _aggregate_hourly
 
-_TOTALS_CACHE: dict[tuple[int, str], tuple[float, dict[str, int]]] = {}
+_TOTALS_CACHE = ExpiringCache(128, unit_bytes=4096, adaptive=True)
 _TOTALS_LOCK = threading.Lock()
 _METRICS = ('total_messages', 'private_messages', 'received_messages', 'sent_messages', 'active_users', 'active_groups')
 
@@ -166,18 +166,15 @@ def _gather_totals(appid_filter):
     # COUNT 在百万用户数据上仍需读索引；图表、概览及并发页面共享同一次计数。
     key = (id(context.bot_manager), appid_filter)
     with _TOTALS_LOCK:
-        now = time.monotonic()
         entry = _TOTALS_CACHE.get(key)
-        if entry and now - entry[0] < 10:
-            return entry[1]
-        for expired in [k for k, (ts, _) in _TOTALS_CACHE.items() if now - ts >= 10]:
-            _TOTALS_CACHE.pop(expired, None)
+        if entry is not None:
+            return entry
         totals = {
             'total_users': _count_table(appid_filter, 'users'),
             'total_groups': _count_table(appid_filter, 'groups_users'),
             'total_friends': _count_table(appid_filter, 'members'),
         }
-        _TOTALS_CACHE[key] = (time.monotonic(), totals)
+        _TOTALS_CACHE.put(key, totals, 10)
         return totals
 
 

@@ -1,12 +1,12 @@
 """统计 HTTP 接口：短缓存、相同请求合并，数据库读取在工作线程执行。"""
 
 import asyncio
-import time
 from datetime import datetime
 from typing import Any
 
 from aiohttp import web
 
+from core.base.cache import ExpiringCache
 from web.tools._stats import context
 from web.tools._stats.gather import (
     _gather_active,
@@ -20,7 +20,7 @@ from web.tools._stats.gather import (
     _gather_totals,
 )
 
-_cache: dict[tuple[object, ...], tuple[float, dict[str, Any]]] = {}
+_cache = ExpiringCache(256, unit_bytes=16384, adaptive=True)
 _inflight: dict[tuple[object, ...], asyncio.Task[dict[str, Any]]] = {}
 _CACHE_TTL = 10
 
@@ -33,9 +33,8 @@ def set_context(bot_manager, base_dir=''):
 async def _query_cached(gatherer, *args, force=False):
     # 日期进入 key，跨零点不会复用前一天的今日统计。
     key = (id(context.bot_manager), gatherer, datetime.now().strftime('%Y-%m-%d'), *args)
-    entry = _cache.get(key)
-    if not force and entry and time.monotonic() < entry[0]:
-        return entry[1]
+    if not force and (entry := _cache.get(key)) is not None:
+        return entry
     task = _inflight.get(key)
     if task is None:
         task = asyncio.create_task(asyncio.to_thread(gatherer, *args))
@@ -48,10 +47,7 @@ async def _query_cached(gatherer, *args, force=False):
             result = done.result()
             data = result.get('data', result)
             ttl = 1 if data.get('pending') else _CACHE_TTL
-            now = time.monotonic()
-            for expired in [k for k, (until, _) in _cache.items() if until <= now]:
-                _cache.pop(expired, None)
-            _cache[key] = (now + ttl, result)
+            _cache.put(key, result, ttl)
 
         task.add_done_callback(finished)
     # 浏览器取消请求不撤销工作，也不让下一个请求重复启动同一次读取。

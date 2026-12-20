@@ -27,19 +27,25 @@ _RESTART_STATUS_FILE = _PLUGIN_DIR / 'data' / 'restart_status.json'
 
 # ==================== 私信调试消息 ====================
 
+# 先匹配整段公式，避免把 \textcolor、\neq、\rotatebox 和公式换行 \\ 当作普通文本转义。
+_DM_FORMULA_OR_ESCAPE = re.compile(
+    r'\$\$.*?\$\$'
+    r'|\$(?![\s$])(?:\\[^\n]|[^\\$\n])+(?<!\s)\$(?!\d)'
+    r'|\\\(.*?\\\)|\\\[.*?\\\]'
+    r'|\\begin\s*\{(?P<env>[A-Za-z]+\*?)\}.*?\\end\s*\{(?P=env)\}'
+    r'|\\(?:eq)?ref\s*\{[^{}\n]+\}'
+    r'|\\[ntr]|\\\\(?![ntr])',  # 保持原有顺序，先处理换行、制表符和回车，再合并反斜杠。
+    re.S,
+)
+_DM_ESCAPES = {r'\n': '\n', r'\t': '\t', r'\r': '\r', r'\\': '\\'}
+
 
 @handler(r'^dm(.+)$', name='DM调试', desc='dm+内容 发送调试消息', owner_only=True)
 async def send_dm(event, match):
     # 使用原始内容，使用户提及标记可以原样发送
     m = re.match(r'^dm(.+)$', event.raw_content or '', re.S)
     content = (m.group(1) if m else match.group(1)).strip()
-    if not content:
-        await reply(event, f'<@{event.user_id}>\n❌ 消息内容不能为空\n💡 使用格式：dm+消息内容')
-        return
-
-    # 处理转义字符
-    for old, new in [('\\n', '\n'), ('\\t', '\t'), ('\\r', '\r'), ('\\\\', '\\')]:
-        content = content.replace(old, new)
+    content = _DM_FORMULA_OR_ESCAPE.sub(lambda m: _DM_ESCAPES.get(m[0], m[0]), content)
 
     # 解析按钮配置，字段依次为文字、数据、类型、回车和样式
     button_pattern = r'按钮\s*\[([^\]]+)\]'
@@ -66,13 +72,13 @@ async def send_dm(event, match):
                     )
             if row:
                 button_rows.append(row)
-        if button_rows:
-            from core.message.keyboard import build_keyboard
-
-            buttons = build_keyboard(button_rows, event.appid)
+        buttons = button_rows or None
         content = message_content
 
-    await reply(event, f'<@{event.user_id}>\n{content}', buttons=buttons)
+    if not content:
+        await reply(event, '❌ 消息内容不能为空\n💡 使用格式：dm+消息内容')
+        return
+    await reply(event, content, buttons=buttons)
 
 
 # ==================== 重启 ====================

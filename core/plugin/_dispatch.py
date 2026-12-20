@@ -56,6 +56,49 @@ def _strip_leading_bot_name_at(content, bot_name):
     return content.replace(prefix, '').strip()
 
 
+# 仅为注册时可证明首词固定的表达式建索引，所有候选仍由原正则确认。
+# 同时考虑去除或补上一个斜杠的重试。索引只保留注册信息，不记录消息正文。
+_LITERAL_COMMAND = re.compile(r'\^(?:[/#]\??|\(\?:#\|/\)\?)?(\w{1,64})(?:\$|\\b|\\s\+\(\.[+*]\)\$)')
+_FIRST_WORD = re.compile(r'/?[/#]?(\w{1,64})\b')
+
+
+def _command_index(handlers):
+    if len(handlers) < 8:
+        return None
+    common = []
+    commands = {}
+    for h in handlers:
+        pattern = h.get('compiled')
+        if (isinstance(pattern, re.Pattern) and pattern.flags in (re.UNICODE, re.UNICODE | re.DOTALL)
+                and not callable(h.get('fallback')) and (match := _LITERAL_COMMAND.fullmatch(pattern.pattern))):
+            commands.setdefault(match[1], []).append((len(common), h))
+        else:
+            common.append(h)
+    return (common, commands) if len(commands) >= 8 else None
+
+
+def _command_candidates(index, text):
+    common, commands = index
+    word = _FIRST_WORD.match(text)
+    matches = commands.get(word[1]) if word else None
+    if not matches:
+        return common
+    # 在原顺序的通用规则之间插回命令，保持相同优先级、block 和兜底语义。
+    if len(matches) == 1:
+        offset, handler = matches[0]
+        result = common.copy()
+        result.insert(offset, handler)
+        return result
+    result = []
+    start = 0
+    for offset, handler in matches:
+        result.extend(common[start:offset])
+        result.append(handler)
+        start = offset
+    result.extend(common[start:])
+    return result
+
+
 # ==================== Mixin ====================
 
 
@@ -75,6 +118,7 @@ class _DispatchMixin:
         super().__init__()
         self._detached_sync: dict[int, tuple[str, asyncio.Future]] = {}
         self._dispatch_calls: dict[str, dict[asyncio.Future, asyncio.Task | None]] = {}
+        self._command_indexes: dict[int, Any] = {}
         self._retiring_bots: set[str] = set()
         self._retired_senders: WeakSet[MessageSender] = WeakSet()
 
@@ -193,6 +237,10 @@ class _DispatchMixin:
         self._et_merged = {
             et: list(_merge_by_priority(any_et, specific))
             for et, specific in by_et.items()
+        }
+        self._command_indexes = {
+            id(handlers): index for handlers in (any_et, *self._et_merged.values())
+            if (index := _command_index(handlers)) is not None
         }
 
     def _handlers_for(self, et: str, *, explicit_only: bool = False) -> list[dict[str, Any]]:
@@ -363,10 +411,14 @@ class _DispatchMixin:
                 continue
             if h['_smask'] & ~scene or (ignore_at_only and not h.get('ignore_at_check', False)):
                 continue
-            if fallback_stage is not None and _fallback_enabled(self, h, event) != fallback_stage:
-                if not found:
-                    fallbacks.append(h)
-                continue
+            if fallback_stage is not None:
+                fallback = h.get('fallback', False)
+                if callable(fallback):
+                    fallback = _evaluate_fallback(self, h, event, fallback)
+                if bool(fallback) != fallback_stage:
+                    if not found:
+                        fallbacks.append(h)
+                    continue
             if match := h['compiled'].search(text):
                 found = True
                 yield h, match, fallback_stage
@@ -404,6 +456,8 @@ class _DispatchMixin:
         """内循环: 收集命中的 handler, 遇到 block=True 即停止, 随后顺序执行"""
         matched: list[tuple[dict[str, Any], re.Match[str]]] = []
         ignore_at_only = skip_at_other or (is_non_at and not non_at_ok)
+        if self._command_indexes and (index := self._command_indexes.get(id(handlers))):
+            handlers = _command_candidates(index, try_content)
         matches = self._iter_matches(handlers, try_content, event, appid, scene, ignore_at_only, fallback_stage)
         for h, m, stage in matches:
             # 权限
@@ -515,6 +569,9 @@ class _DispatchMixin:
     # ---------- 日志服务 ----------
 
     def _get_log_service(self, event: Event) -> Any:
+        sender = getattr(event, '_sender', None)
+        if isinstance(sender, MessageSender) and sender._appid == event.appid and sender._log_service is not None:
+            return sender._log_service
         app = _DispatchMixin._cached_app
         if app is None:
             try:
@@ -525,19 +582,15 @@ class _DispatchMixin:
                 return None
             if app is None:
                 return None
-            _DispatchMixin._cached_app = app
         bot = app.get_bot(event.appid)
         return bot.log_service if bot else None
 
 
-def _fallback_enabled(manager, h: dict[str, Any], event: Event) -> bool:
-    """Resolve a static fallback flag or a per-event configuration predicate."""
-    value = h.get('fallback', False)
-    if not callable(value):
-        return bool(value)
+def _evaluate_fallback(manager, h: dict[str, Any], event: Event, predicate) -> bool:
+    """仅动态兜底条件需要切换插件身份。"""
     try:
         with plugin_bot_scope(manager, h.get('_plugin', ''), h.get('_file', '')):
-            return bool(value(event))
+            return bool(predicate(event))
     except Exception as error:
         report_error(PLUGIN, h.get('_plugin', '?'), error)
         return True

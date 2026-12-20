@@ -6,11 +6,11 @@ import json
 import logging
 import threading
 from collections import deque
-from datetime import datetime
 
 from aiohttp import WSMsgType, web
 
 import web.auth as auth
+from core.base.logger import now_str
 from core.base.metrics import counter
 from core.base.tasks import spawn
 
@@ -29,6 +29,7 @@ class WSBroadcast:
     def __init__(self):
         self._clients: set = set()
         self._sse_queues: set = set()
+        self._sse_tasks: set[asyncio.Task] = set()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._pending = deque(maxlen=_BROADCAST_QUEUE_MAX)
         self._lock = threading.Lock()
@@ -127,7 +128,7 @@ class WSBroadcast:
         if not self.has_clients():
             return
         if 'timestamp' not in entry:
-            entry['timestamp'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+            entry['timestamp'] = now_str()
         self.schedule_broadcast('new_log', {'log_type': log_type, **entry})
 
     def push_system_info(self, data: dict):
@@ -141,6 +142,9 @@ class WSBroadcast:
         if self._drain_task and not self._drain_task.done():
             self._drain_task.cancel()
         self._drain_task = None
+        for task in self._sse_tasks:
+            task.cancel()
+        self._sse_tasks.clear()
         with self._lock:
             self._clients.clear()
             self._sse_queues.clear()
@@ -253,34 +257,41 @@ async def handle_sse(request: web.Request) -> web.StreamResponse:
 
     queue: asyncio.Queue[str] = asyncio.Queue(maxsize=256)
     stream_task = asyncio.current_task()
+    assert stream_task is not None
 
     def disconnect():
         _broadcast.sse_queues.discard(queue)
         # 停止正在等待队列或网络写入的流，随后由 aiohttp 正常结束响应。
-        if stream_task is not None:
-            stream_task.cancel()
+        stream_task.cancel()
+
+    async def write(chunk):
+        async with asyncio.timeout(_WS_SEND_TIMEOUT):
+            await resp.write(chunk)
 
     with auth.watch_session(request, disconnect) as active:
         if not active:
             return resp
         _broadcast._loop = asyncio.get_running_loop()
         _broadcast.sse_queues.add(queue)
+        _broadcast._sse_tasks.add(stream_task)
         log.debug(f'SSE 客户端已连接 (WS:{len(_broadcast.clients)} SSE:{len(_broadcast.sse_queues)})')
         try:
-            await resp.write(b'data: {"type":"init","data":{}}\n\n')
+            await write(b'data: {"type":"init","data":{}}\n\n')
             while queue in _broadcast.sse_queues:
                 try:
-                    payload = await asyncio.wait_for(queue.get(), timeout=25)
-                    if queue in _broadcast.sse_queues:
-                        await resp.write(f'data: {payload}\n\n'.encode())
+                    async with asyncio.timeout(25):
+                        payload = await queue.get()
                 except TimeoutError:
-                    await resp.write(b': keepalive\n\n')
+                    await write(b': keepalive\n\n')
+                else:
+                    await write(f'data: {payload}\n\n'.encode())
         except asyncio.CancelledError:
             pass
         except Exception as e:
             log.debug(f'SSE 连接异常: {e}')
         finally:
             _broadcast.sse_queues.discard(queue)
+            _broadcast._sse_tasks.discard(stream_task)
             log.debug(f'SSE 客户端已断开 (WS:{len(_broadcast.clients)} SSE:{len(_broadcast.sse_queues)})')
 
     return resp

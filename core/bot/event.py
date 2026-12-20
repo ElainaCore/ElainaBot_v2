@@ -3,13 +3,16 @@
 
 import asyncio
 import json
+import sys
 import time
-from collections import OrderedDict
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import partial
 from itertools import islice
+from weakref import WeakValueDictionary
 
+from core.base.cache_budget import CacheBudget
 from core.base.config import cfg
 from core.base.logger import FRAMEWORK, get_logger, now_str, report_error
 from core.base.tasks import spawn
@@ -38,18 +41,20 @@ from core.message.event import (
 )
 from core.message.parsers import IdentityHelper
 from core.message.parsers.base import MessageUtils
+from core.storage._base import PendingLogWritesError
 
 log = get_logger(FRAMEWORK, '事件处理')
 
 _USER_CACHE_TTL = 3600
 _DEDUP_TTL = 300
 _FULL_ACCESS_CACHE_TTL = 1800
-_FULL_ACCESS_CACHE_MAX = 10000
+_FULL_ACCESS_CACHE_INITIAL = 10000
 _TRACK_WORKERS = 8  # 用户追踪后台 worker 数
 _TRACK_QUEUE_MAX = 5000  # 排队和处理中的不同追踪键共用容量
 _TRACK_DEDUP_TTL = 60  # 同键群消息追踪去重窗口(秒): 追踪任务对同键幂等, 短时重复直接跳过
 _CACHE_PRUNE_INTERVAL = 1.0
 _CACHE_PRUNE_BATCH = 2048
+_TRACK_CACHE_INITIAL = 100_000  # 两个追踪缓存各自的初始容量。淘汰后可重查数据库，事件去重不提前淘汰。
 
 
 _today_cache = ('', 0.0)  # (date_str, valid_until_epoch)
@@ -67,14 +72,54 @@ def _today_str():
     return _today_cache[0]
 
 
-def _remember_expiry(cache, key, ttl):
-    # 同一缓存的 TTL 固定，续期时移至末尾，使过期项集中在队首。
+class _TrackingCache(dict):
+    """仅存可从数据库恢复的追踪标记。消息去重表不参与容量控制。"""
+
+    def __init__(self, limit, unit_bytes, *, ttl=0):
+        super().__init__()
+        self.budget = CacheBudget(self, limit, adaptive=True, unit_bytes=unit_bytes, ttl=ttl)
+        self.rescan_at = float('inf')
+        self.reordered_until = 0.0
+
+    def touch(self, key):
+        self.budget.hits += 1
+        # 只在可能发生淘汰时重排热键，不改变原过期时间。
+        if len(self) * 4 >= self.budget.capacity * 3:
+            expiry = self.pop(key)
+            self[key] = expiry
+            if expiry < self.rescan_at:
+                self.rescan_at = expiry
+            if expiry > self.reordered_until:
+                self.reordered_until = expiry
+
+    def _cache_usage(self):
+        return len(self)
+
+    def _trim_cache(self, count):
+        excess = len(self) - self.budget.capacity
+        for key in tuple(islice(self, min(count, excess))):
+            del self[key]
+
+
+def _remember_expiry(cache, key, ttl, *, capacity=None, now=None):
+    budget = cache.budget
+    limit = budget.capacity if capacity is None else min(capacity, budget.capacity)
+    budget.miss(key)
+    # 等待数据库期间可能有其他任务写入同一键，续期时仍应移到队尾。
     cache.pop(key, None)
-    cache[key] = time.time() + ttl
+    if len(cache) >= limit:
+        if len(cache) > limit:
+            return  # 正在巡检分批缩容
+        batch = max(1, min(_CACHE_PRUNE_BATCH, limit // 50))
+        oldest_keys = tuple(islice(cache, batch))
+        budget.evicted_batch(oldest_keys)
+        for oldest in oldest_keys:
+            del cache[oldest]
+    cache[key] = (time.time() if now is None else now) + ttl
 
 
 def _prune_expired_entries(cache, now, limit=_CACHE_PRUNE_BATCH):
-    """只清理已过期的前缀。达到上限时，下次事件继续处理。"""
+    """热路径仅清理过期前缀，已重排的冷键由巡检补扫。"""
     expired = []
     for key, expiry in cache.items():
         if expiry > now:
@@ -84,7 +129,37 @@ def _prune_expired_entries(cache, now, limit=_CACHE_PRUNE_BATCH):
             break
     for key in expired:
         del cache[key]
+    if expired and not cache:
+        cache.clear()  # 删除最后一个条目不会自动释放 dict 的哈希表。
     return len(expired) == limit
+
+
+async def _expire_idle_cache(cache, now):
+    while _prune_expired_entries(cache, now):
+        await asyncio.sleep(0)
+    if isinstance(cache, _TrackingCache) and now >= cache.rescan_at:
+        # 只有重排过的键可能到期时才复制键列表。先重置时间，使扫描期间
+        # 新发生的访问也能登记下一次复核时间。
+        until = cache.reordered_until
+        cache.rescan_at = float('inf')
+        if until <= now:
+            cache.reordered_until = 0.0
+        keys = list(cache)
+        for offset in range(0, len(keys), _CACHE_PRUNE_BATCH):
+            for key in keys[offset:offset + _CACHE_PRUNE_BATCH]:
+                expiry = cache.get(key, 0)
+                if expiry <= now:
+                    cache.pop(key, None)
+                elif expiry <= until and expiry < cache.rescan_at:
+                    cache.rescan_at = expiry
+            await asyncio.sleep(0)
+    # 洪峰过后即使只剩几个活跃键，dict 也可能保留整张稀疏表。
+    # 只在巡检时压缩明显稀疏的大表，避免正常负载反复扩容。
+    if isinstance(cache, dict) and sys.getsizeof(cache, 0) > max(1024 * 1024, len(cache) * 128):
+        remaining = dict(cache)
+        cache.clear()
+        cache.update(remaining)
+        await asyncio.sleep(0)
 
 
 @dataclass(slots=True)
@@ -160,21 +235,23 @@ class EventHandlerMixin:
 
     def _init_event_state(self):
         self._dedup = {}
-        self._known_users = {}
+        self._known_users = _TrackingCache(_TRACK_CACHE_INITIAL, 224, ttl=_USER_CACHE_TTL)
         self._cache_clean_ts = 0
-        self._group_locks = {}
-        self._full_access_cache = OrderedDict()  # {(appid, group_id): expire_ts}
+        self._group_locks = WeakValueDictionary()
+        self._full_access_cache = _TrackingCache(_FULL_ACCESS_CACHE_INITIAL, 224, ttl=_FULL_ACCESS_CACHE_TTL)
         # 用户追踪后台队列 (有界, 背压): 替代每条消息 create_task 无界堆积
         self._track_queue = None
         self._track_workers = []
         self._track_waiting = 0
         self._track_stopped = False
+        self._track_closing = asyncio.Event()
+        self._track_deferred = {}  # 仅停机时暂存无法落盘的已接收任务，按机器人移交
         self._track_idle = {}
         self._track_disk_counts = {}
         self._track_disk_writes = {}
         self._track_disk_workers = {}
         self._track_disk_dirty = set()
-        self._track_recent = {}  # {去重键: 过期时间} 同键短时跳过
+        self._track_recent = _TrackingCache(_TRACK_CACHE_INITIAL, 320)  # {去重键: 过期时间} 同键短时跳过
         self._track_recent_purge = 0.0
         self._track_jobs = {}  # {(appid, uid, gid): 轻量合并任务}
 
@@ -202,16 +279,19 @@ class EventHandlerMixin:
                 active_date = stamp.astimezone().date().isoformat() if stamp.tzinfo else stamp.date().isoformat()
             except (ValueError, OverflowError, OSError):
                 pass
+        username = getattr(event, 'username', '') or ''
+        is_bot = bool(getattr(event, 'is_bot', False))
+        member_role = event.member_role or ''
         recent_key = None
         if event.is_group and gid:
             # 追踪对同(用户/群/角色/当天)幂等, 同键短时重复无新信息, 跳过以削减洪峰任务量
-            recent_key = (appid, event.user_id, gid, active_date, event.member_role or '',
-                          bool(getattr(event, 'username', '')), bool(getattr(event, 'is_bot', False)))
+            recent_key = (appid, event.user_id, gid, active_date, member_role, bool(username), is_bot)
             now = time.time()
             if now >= self._track_recent_purge:
                 more = _prune_expired_entries(self._track_recent, now)
                 self._track_recent_purge = now if more else now + _CACHE_PRUNE_INTERVAL
             if self._track_recent.get(recent_key, 0) > now:
+                self._track_recent.touch(recent_key)
                 return
 
         needs_welcome = (event.event_type != GROUP_MESSAGE_CREATE and self._known_users.get((appid, uid), 0) <= time.time()
@@ -221,9 +301,9 @@ class EventHandlerMixin:
             appid=str(appid),
             uid=uid,
             gid=gid,
-            username=getattr(event, 'username', '') or '',
-            member_role=event.member_role or '',
-            is_bot=bool(getattr(event, 'is_bot', False)),
+            username=username,
+            member_role=member_role,
+            is_bot=is_bot,
             is_direct=bool(event.is_direct),
             reply_event={field: getattr(event, field, None) for field in _WELCOME_FIELDS} if needs_welcome else None,
             active_date=active_date,
@@ -235,13 +315,14 @@ class EventHandlerMixin:
         elif (len(self._track_jobs) < _TRACK_QUEUE_MAX and not self._track_disk_counts.get(item.appid)
               and item.appid not in self._track_disk_writes):
             self._track_jobs[key] = item
-            count, idle = self._track_idle.get(item.appid) or (0, asyncio.Event())
+            # 正常追踪只维护计数，等到有停机等待者时才需要 Event。
+            count, idle = self._track_idle.get(item.appid, (0, None))
             self._track_idle[item.appid] = count + 1, idle
             self._track_queue.put_nowait(item)
         else:
             return self._admit_track_on_disk(item, recent_key)
         if recent_key is not None:
-            _remember_expiry(self._track_recent, recent_key, _TRACK_DEDUP_TTL)
+            _remember_expiry(self._track_recent, recent_key, _TRACK_DEDUP_TTL, now=now)
 
     async def _admit_track_on_disk(self, item, recent_key):
         self._track_waiting += 1
@@ -254,7 +335,8 @@ class EventHandlerMixin:
                     break
                 except Exception as exc:
                     log.warning('[%s] 用户追踪暂存失败，%d 秒后重试: %s', item.appid, delay, exc)
-                    await asyncio.sleep(delay)
+                    if await self._defer_on_shutdown(item, delay, overflow=True):
+                        return
                     delay = min(delay * 2, 60)
             if recent_key is not None:
                 _remember_expiry(self._track_recent, recent_key, _TRACK_DEDUP_TTL)
@@ -264,11 +346,42 @@ class EventHandlerMixin:
                 self._track_disk_writes.pop(item.appid)
             self._track_waiting -= 1
 
+    async def _defer_on_shutdown(self, item, delay, *, overflow):
+        # 平时维持原有背压。开始停机时唤醒重试中的 worker 和阻塞在暂存上的入口。
+        try:
+            async with asyncio.timeout(delay):
+                await self._track_closing.wait()
+        except TimeoutError:
+            return False
+        self._track_deferred.setdefault(item.appid, deque()).append((item, overflow))
+        return True
+
+    async def _flush_deferred_tracking(self, pending):
+        """只确认成功的前缀。失败时保留当前项和剩余项，交给持久化重试。"""
+        while pending:
+            item, overflow = pending[0]
+            try:
+                if not overflow:
+                    try:
+                        await self._track_user(item, durable=True)
+                    except Exception:
+                        await self._persist_track(item)
+                else:
+                    await self._persist_track(item)
+            except Exception as exc:
+                raise PendingLogWritesError(f'[{item.appid}] 仍有 {len(pending)} 条用户追踪未写入: {exc}') from exc
+            pending.popleft()
+
     async def _track_worker(self):
         q = self._track_queue
         while True:
             job = await q.get()
             try:
+                # 一个库已确认无法写入，停机期间后续积压也交给它自己的重试，
+                # 避免大量同库任务逐个等待 SQLite 超时，耗尽公共 worker。
+                if self._track_deferred and job.appid in self._track_deferred:
+                    self._track_deferred[job.appid].append((job, False))
+                    continue
                 delay = 1
                 while True:
                     version = job.version
@@ -283,7 +396,8 @@ class EventHandlerMixin:
                             await self._persist_track(job)
                         except Exception:
                             log.exception('[%s] 无法暂存失败的用户追踪，%d 秒后重试', job.appid, delay)
-                            await asyncio.sleep(delay)
+                            if await self._defer_on_shutdown(job, delay, overflow=False):
+                                break
                             delay = min(delay * 2, 60)
                             continue
                     if version == job.version:
@@ -293,7 +407,8 @@ class EventHandlerMixin:
                 count, idle = self._track_idle[job.appid]
                 if count == 1:
                     self._track_idle.pop(job.appid)
-                    idle.set()
+                    if idle is not None:
+                        idle.set()
                 else:
                     self._track_idle[job.appid] = count - 1, idle
                 q.task_done()
@@ -311,6 +426,8 @@ class EventHandlerMixin:
              (item.username, item.active_date, item.member_role, int(item.is_bot), int(item.is_direct),
               json.dumps(item.reply_event) if item.reply_event else '', item.active_date, item.uid, item.gid)),
         ))
+        if self._track_closing.is_set():
+            return  # 已提交至 track_overflow，下次启动回灌，避免重启已排空的消费者。
         self._track_disk_counts[item.appid] = self._track_disk_counts.get(item.appid, 0) + inserted
         self._wake_track_disk(item.bot)
 
@@ -356,7 +473,11 @@ class EventHandlerMixin:
     async def _finish_bot_tracking(self, bot):
         pending = self._track_idle.get(bot.appid)
         if pending:
-            await pending[1].wait()
+            count, idle = pending
+            if idle is None:
+                idle = asyncio.Event()
+                self._track_idle[bot.appid] = count, idle
+            await idle.wait()
         task = self._track_disk_workers.get(bot.appid)
         if task:
             task.cancel()
@@ -364,6 +485,9 @@ class EventHandlerMixin:
             self._track_disk_workers.pop(bot.appid)
         self._track_disk_dirty.discard(bot.appid)
         self._track_disk_counts.pop(bot.appid, None)
+        deferred = self._track_deferred.pop(bot.appid, None)
+        if deferred:
+            return partial(self._flush_deferred_tracking, deferred)
 
     def _message_content(self, event):
         content = MessageUtils.sanitize_content(event.raw_content, keep_at=True) or event.content or ''
@@ -402,6 +526,7 @@ class EventHandlerMixin:
             'message',
             {
                 **log_data,
+                'timestamp': stamp,
                 'appid': appid,
                 'bot_name': bot.name,
                 'bot_qq': getattr(bot, 'robot_qq', '') or '',
@@ -581,8 +706,8 @@ class EventHandlerMixin:
         """记录实际收到全量消息的群，返回未能入队的写入。"""
         now = time.time()
         cache_key = (bot.appid, group_id)
-        expire = self._full_access_cache.get(cache_key)
-        if expire and now < expire:
+        if self._full_access_cache.get(cache_key, 0) > now:
+            self._full_access_cache.touch(cache_key)
             return
         op = (
             'INSERT INTO groups_users (group_id, is_full_access, in_group) VALUES (?, 1, 1) '
@@ -592,9 +717,7 @@ class EventHandlerMixin:
         )
         if not bot.log_service.db_queue(*op):
             return op
-        _remember_expiry(self._full_access_cache, cache_key, _FULL_ACCESS_CACHE_TTL)
-        if len(self._full_access_cache) > _FULL_ACCESS_CACHE_MAX:
-            self._full_access_cache.popitem(last=False)
+        _remember_expiry(self._full_access_cache, cache_key, _FULL_ACCESS_CACHE_TTL, now=now)
 
     def _record_bot_admin(self, bot, group_id):
         """记录机器人在该群为管理员，返回未能入队的写入。"""
@@ -642,7 +765,7 @@ class EventHandlerMixin:
         if raw_event:
             raw_json = json.dumps(raw_event, ensure_ascii=False)
             entry['extra'] = raw_json
-        spawn(bot.log_service.add('lifecycle', entry))
+        bot.log_service.add_sync('lifecycle', entry)
         web_entry = {'appid': bot.appid, 'bot_name': bot.name, **entry}
         if raw_event:
             web_entry['raw_message'] = entry['extra']
@@ -858,18 +981,16 @@ class EventHandlerMixin:
         more_users = _prune_expired_entries(self._known_users, now)
         more_groups = _prune_expired_entries(self._full_access_cache, now)
         self._cache_clean_ts = now if more_users or more_groups else now + _CACHE_PRUNE_INTERVAL
-        self._prune_group_locks()
 
-    def _prune_group_locks(self):
-        # 群锁只在占位/建群竞态时需要, 空闲后分批回收。
-        for group_id in list(islice(self._group_locks, _CACHE_PRUNE_BATCH)):
-            lock = self._group_locks.get(group_id)
-            if (
-                lock is not None
-                and not lock.locked()
-                and not getattr(lock, '_waiters', None)
-            ):
-                self._group_locks.pop(group_id, None)
+    async def _expire_idle_event_caches(self):
+        """无新消息或已停用的机器人也应释放过期数据。固定截止时间，分批让出事件循环。"""
+        now = time.time()
+        for cache in (self._track_recent, self._known_users, self._full_access_cache):
+            await _expire_idle_cache(cache, now)
+        for appid, dedup in tuple(self._dedup.items()):
+            await _expire_idle_cache(dedup._seen, now)
+            if not dedup._seen and self._dedup.get(appid) is dedup:
+                del self._dedup[appid]
 
     async def _track_user(self, item, *, durable=False):
         uid = item.uid
@@ -880,6 +1001,8 @@ class EventHandlerMixin:
 
         user_key = (item.appid, uid)
         known = self._known_users.get(user_key, 0) > now
+        if known:
+            self._known_users.touch(user_key)
         welcome_enabled = (
             not known
             and item.reply_event is not None
@@ -892,16 +1015,19 @@ class EventHandlerMixin:
                        "WHERE excluded.name <> '' AND (users.name = '' OR users.name IS NULL)")
                 if durable or not bot.log_service.db_queue(sql, (uid, item.username)):
                     await bot.log_service.db_execute(sql, (uid, item.username))
-                if not known:
+                if not known and not self._track_stopped:
                     _remember_expiry(self._known_users, user_key, _USER_CACHE_TTL)
             await self._run_side_tasks(item)
             return
 
         # 群成员写回在后台并行进行，不阻塞新用户欢迎。
         side_task = asyncio.create_task(self._run_side_tasks(item))
+        registered = False
         try:
             total = await bot.log_service.register_user_for_welcome(uid, item.username)
-            _remember_expiry(self._known_users, user_key, _USER_CACHE_TTL)
+            registered = True
+            if not self._track_stopped:
+                _remember_expiry(self._known_users, user_key, _USER_CACHE_TTL)
             if total is not None:
                 reply_event = Event()
                 for name, value in item.reply_event.items():
@@ -912,7 +1038,7 @@ class EventHandlerMixin:
                     template_vars={'user_id': uid, 'user_count': str(total)},
                 )
         except Exception as e:
-            if durable:
+            if durable or not registered:
                 raise
             report_error(FRAMEWORK, '新用户欢迎', e, context={'appid': item.appid})
         finally:

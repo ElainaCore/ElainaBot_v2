@@ -83,7 +83,7 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
         self._data_pending = []
         self._message_stats_loop = None
         self._message_stats_jobs = {}
-        self._c2c_openids = ExpiringCache(4096)
+        self._c2c_openids = ExpiringCache(4096, adaptive=True)
 
     async def start(self):
         """启动日志服务"""

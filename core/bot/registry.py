@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable
 
 from core.base.config import cfg
 from core.base.logger import SYSTEM, report_error
@@ -24,6 +25,8 @@ class BotRegistry:
                  recover_tracking=None, finish_tracking=None, plugin_manager=None):
         self._bots: dict[str, BotInstance] = {}
         self._stopping: dict[str, BotInstance] = {}  # 尚未完成停止的实例，保留其刷盘队列以便重试。
+        # 已排空的机器人仍需在关闭日志服务之前提交的追踪任务。
+        self._tracking_flushes: dict[str, Callable[[], Awaitable[None]]] = {}
         self._lifecycle_lock = asyncio.Lock()
         self._closing = False
         self._log_base = log_base
@@ -173,7 +176,8 @@ class BotRegistry:
             elif failures:
                 raise RuntimeError('；'.join(f'{appid}: {error}' for appid, error in failures.items()))
 
-    async def _stop_one(self, appid):
+    async def _drain_one(self, appid):
+        """完成事件、插件调用与追踪后移交实例，尚未关闭数据库。"""
         if appid not in self._stopping:
             await self.webhook.drain(appid, retire=True)
             bot = self._bots[appid]
@@ -187,7 +191,9 @@ class BotRegistry:
                 deadline = asyncio.timeout(None if self._closing else _HOT_STOP_WORK_TIMEOUT)
                 try:
                     async with deadline:
-                        await self._finish_tracking(bot)
+                        flush = await self._finish_tracking(bot)
+                        if flush is not None:
+                            self._tracking_flushes[appid] = flush
                 except TimeoutError as exc:
                     if not deadline.expired():
                         raise
@@ -195,6 +201,13 @@ class BotRegistry:
             elif self._plugin_manager is not None:
                 await self._plugin_manager.wait_for_sync_handlers(appid)
             self._stopping[appid] = self._bots.pop(appid)
+
+    async def _stop_one(self, appid):
+        await self._drain_one(appid)
+        flush = self._tracking_flushes.get(appid)
+        if flush is not None:
+            await flush()
+            del self._tracking_flushes[appid]
         await self._stopping[appid].stop()
         self._stopping.pop(appid)
 
@@ -306,9 +319,17 @@ class BotRegistry:
             results = await asyncio.gather(*drains.values(), return_exceptions=True)
             check_stop_results('事件入口', drains, results)
 
-    async def shutdown(self):
+    async def drain_work(self):
+        """停机时先排空所有机器人，持久化失败只需重试已移交的实例。"""
         self._closing = True
         async with self._lifecycle_lock:
-            appids = tuple(self._bots.keys() | self._stopping.keys())
+            appids = tuple(self._bots)
+            results = await asyncio.gather(*(self._drain_one(appid) for appid in appids), return_exceptions=True)
+            check_stop_results('机器人工作', appids, results)
+
+    async def shutdown(self, *, drained_only=False):
+        self._closing = True
+        async with self._lifecycle_lock:
+            appids = tuple(self._stopping) if drained_only else tuple(self._bots.keys() | self._stopping.keys())
             results = await asyncio.gather(*(self._stop_one(appid) for appid in appids), return_exceptions=True)
             check_stop_results('机器人注册表', appids, results)

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from core.base.logger import FRAMEWORK, get_logger
-from core.base.tasks import finish_in_thread, spawn
+from core.base.tasks import finish_in_thread
 from core.message._http import (
     _MAX_MEDIA_DOWNLOAD,
     MessageType,
@@ -35,12 +35,18 @@ class _MediaSendMixin:
     # 宿主类 (MessageSender) 提供的属性/方法声明
     _appid: str
     _ensure_client: Callable[[], Awaitable[Any]]
+    _recall_tasks: set[asyncio.Task] | None
 
     def _maybe_auto_recall(self, event, data, delay):
-        if delay and data:
-            mid = extract_message_id(data)
-            if mid:
-                spawn(self._auto_recall(event, mid, delay))
+        tasks = self._recall_tasks
+        if not delay or tasks is None or not (mid := extract_message_id(data)):
+            return
+        # 等待期间只需撤回地址和日志来源。分发结束后 Event 会被清理或复用。
+        template = getattr(event, 'recall_endpoint', '')
+        if template:
+            task = asyncio.create_task(self._auto_recall(template, mid, getattr(event, '_reply_plugin_name', ''), delay))
+            tasks.add(task)
+            task.add_done_callback(tasks.discard)
 
     async def download_media(self, url: str, *, silent: bool = False):
         try:
@@ -282,10 +288,10 @@ class _MediaSendMixin:
             self._maybe_auto_recall(event, data, auto_delete_time)
         return data
 
-    async def _auto_recall(self, event, message_id, delay):
+    async def _auto_recall(self, template, message_id, handler, delay):
         try:
             await asyncio.sleep(delay)
-            await self.recall(event, message_id)
+            await self._recall_message(template, message_id, handler)
         except Exception as e:
             log.debug(f'自动撤回失败: {e}')
 

@@ -9,6 +9,7 @@ import logging.handlers
 import os
 import queue
 import sys
+import time
 import traceback
 from datetime import datetime
 
@@ -32,11 +33,18 @@ _error_callbacks: list = []
 _framework_callbacks: list = []
 
 
+_last_stamp = (None, '')
+
+
 def now_str():
-    """当前时间字符串 'YYYY-MM-DD HH:MM:SS' (全框架复用)"""
-    return datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-
-
+    """同一秒内的消息共用时间字符串。按实际时间取值，系统校时后立即生效。"""
+    global _last_stamp
+    second = time.time_ns() // 1_000_000_000
+    cached_second, stamp = _last_stamp
+    if cached_second != second:
+        stamp = datetime.fromtimestamp(second).isoformat(' ', 'seconds')
+        _last_stamp = (second, stamp)
+    return stamp
 
 
 def _fire(callbacks, data):
@@ -297,6 +305,12 @@ def report_error_raw(module_type, module_name, content='', tb='', context='', ap
 def on_error(callback):
     """注册错误回调"""
     _error_callbacks.append(callback)
+
+
+def off_error(callback):
+    """注销指定的错误回调。"""
+    with contextlib.suppress(ValueError):
+        _error_callbacks.remove(callback)
 
 
 def on_framework_log(callback):

@@ -4,14 +4,17 @@ import contextlib
 import re
 import sys
 import threading
+from collections import deque
 from datetime import datetime
 
 MAX_LINES = 500
+MAX_LINE_CHARS = 16 * 1024
+_TRUNCATED = '…（已截断）'
 
 _ANSI_RE = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
 _LEVEL_RE = re.compile(r' - (DEBUG|INFO|WARNING|ERROR|CRITICAL)\s*-? ')
 
-_lines: list[dict] = []
+_lines: deque[dict] = deque(maxlen=MAX_LINES)
 _lock = threading.Lock()
 _callbacks: list = []
 _installed = False
@@ -26,6 +29,7 @@ class _Tee:
         self._raw = raw
         self._name = stream_name
         self._buf = ''
+        self._buf_lock = threading.Lock()
 
     def write(self, s):
         with contextlib.suppress(Exception):
@@ -37,10 +41,23 @@ class _Tee:
     def _capture(self, s):
         if not isinstance(s, str):
             s = str(s)
-        self._buf += s
-        while '\n' in self._buf:
-            line, self._buf = self._buf.split('\n', 1)
+        # 原始流照常写入。面板只保留行首，丢弃超长行的剩余部分直到换行。
+        start = 0
+        while start < len(s):
+            end = s.find('\n', start)
+            stop = len(s) if end == -1 else end
+            with self._buf_lock:
+                # 多保留一个字符作为截断标记，整行只拼接一次提示。
+                space = MAX_LINE_CHARS + 1 - len(self._buf)
+                if space:
+                    self._buf += s[start:min(stop, start + space)]
+                if end == -1:
+                    break
+                line, self._buf = self._buf, ''
+            if len(line) > MAX_LINE_CHARS:
+                line = line[:MAX_LINE_CHARS - len(_TRUNCATED)] + _TRUNCATED
             _emit(self._name, line)
+            start = end + 1
 
     def flush(self):
         with contextlib.suppress(Exception):
@@ -81,15 +98,13 @@ def _emit(stream, line):
         # 无等级标记的续行 (如 traceback) 继承同流上一行的等级
         level = _last_level.get(stream, 'ERROR' if stream == 'stderr' else 'INFO')
     entry = {
-        'timestamp': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+        'timestamp': datetime.now().isoformat(' ', 'seconds'),
         'stream': stream,
         'level': level,
         'content': text,
     }
     with _lock:
         _lines.append(entry)
-        if len(_lines) > MAX_LINES:
-            del _lines[: len(_lines) - MAX_LINES]
     _tls.busy = True
     try:
         for cb in _callbacks:

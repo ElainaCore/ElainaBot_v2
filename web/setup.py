@@ -14,7 +14,7 @@ import web.api as _panel_api
 import web.auth as _auth
 import web.ws as _ws
 from core.base import console as _console
-from core.base.logger import on_error
+from core.base.logger import off_error, on_error
 from core.storage.log import SharedLogService
 
 log = logging.getLogger('ElainaBot.web')
@@ -41,7 +41,7 @@ class _WebPanelLogHandler(logging.Handler):
             msg = record.getMessage()
             level = record.levelname
             entry = {
-                'timestamp': datetime.fromtimestamp(record.created).strftime('%Y-%m-%d %H:%M:%S'),
+                'timestamp': datetime.fromtimestamp(record.created).isoformat(' ', 'seconds'),
                 'content': msg,
                 'source': record.name,
                 'level': level,
@@ -135,14 +135,21 @@ def setup_web(app: web.Application, bot_manager, base_dir: str) -> str | None:
                 },
             )
 
-        on_error(_push_error)
-
         _console.install()
         _console.on_line(_push_console_line)
 
         _handler = _WebPanelLogHandler(_ws)
         _handler.setLevel(logging.INFO)
-        logging.getLogger('ElainaBot').addHandler(_handler)
+        logger = logging.getLogger('ElainaBot')
+
+        async def _detach_logging(_app):
+            off_error(_push_error)
+            logger.removeHandler(_handler)
+            _handler.close()
+
+        app.on_cleanup.append(_detach_logging)
+        on_error(_push_error)
+        logger.addHandler(_handler)
     except Exception as e:
         logging.getLogger('ElainaBot.web').debug(f'面板日志推送安装失败: {e}')
     app.router.add_routes(_panel_api.get_routes())

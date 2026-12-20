@@ -8,7 +8,7 @@ from core.storage.group_profile import GROUP_RECORD_COLUMNS
 
 log = logging.getLogger('ElainaBot.web.message')
 
-_nickname_cache = ExpiringCache(8192)
+_nickname_cache = ExpiringCache(8192, adaptive=True)
 _CACHE_TIMEOUT = 86400
 _base_dir: str = ''
 _bot_manager: Any = None

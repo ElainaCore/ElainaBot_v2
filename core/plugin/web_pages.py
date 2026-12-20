@@ -26,6 +26,7 @@ def register_page(
         'html': html,
         'html_file': html_file,
         'icon': icon,
+        '_scope': current_plugin_scope(),
     }
 
 
@@ -36,7 +37,7 @@ def unregister_page(key: str):
 
 def get_pages() -> list:
     """获取所有已注册页面 (不含 html 内容)"""
-    return [{k: v for k, v in p.items() if k not in ('html', 'html_file')} for p in _registry.values()]
+    return [{k: v for k, v in p.items() if k not in ('html', 'html_file', '_scope')} for p in _registry.values()]
 
 
 def get_page_html(key: str) -> str | None:
@@ -110,8 +111,16 @@ def get_routes() -> list:
     return [{k: v for k, v in r.items() if k not in ('handler', '_scope')} for r in _routes.values()]
 
 
+def clear_plugin_registrations(owns):
+    """只清除仍由当前插件或文件持有的页面和路由。"""
+    for registry in (_registry, _routes):
+        for key, entry in tuple(registry.items()):
+            if owns(entry.get('_scope')):
+                del registry[key]
+
+
 def clear_routes_by_owner(owner: str) -> int:
-    """注销某插件注册的全部路由 (插件卸载时由框架自动调用); 返回清理数量。"""
+    """注销某插件注册的全部路由，返回清理数量。"""
     keys = [k for k, v in _routes.items() if v.get('owner') == owner]
     for k in keys:
         _routes.pop(k, None)

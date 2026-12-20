@@ -118,6 +118,7 @@ class Application(EventHandlerMixin):
 
         # 核心组件
         self._bot_registry = None
+        self._bot_config_callback = None
         self._plugin_manager: PluginManager | None = None
         self._module_manager: ModuleManager | None = None
         self._hook_manager = HookManager()
@@ -286,7 +287,8 @@ class Application(EventHandlerMixin):
         self._group_info_refresh = GroupInfoRefreshService(self, self._path('data', 'web', 'group_info_refresh.json'))
         await self._group_info_refresh.start()
 
-        cfg.on_change('bot', self._bot_registry.on_config_change)
+        self._bot_config_callback = self._bot_registry.on_config_change
+        cfg.on_change('bot', self._bot_config_callback)
 
         # 7) DAU 统计
         self._dau_service = DAUService(log_base)
@@ -354,9 +356,14 @@ class Application(EventHandlerMixin):
     # ===== 关闭 =====
 
     async def shutdown(self, *, retry_storage=False):
+        global _app
         log.info('正在关闭...')
         self._wait_for_plugin_threads = retry_storage
+        self._track_closing.set()
 
+        if self._bot_config_callback is not None:
+            cfg.off_change('bot', self._bot_config_callback)
+            self._bot_config_callback = None
         if self._plugin_manager:
             self._plugin_manager.stop_watcher()
 
@@ -379,13 +386,19 @@ class Application(EventHandlerMixin):
             try:
                 await self._bot_registry.stop_receiving()
             except Exception as exc:
-                # registry.shutdown 会逐个重试入口排空，并报告仍未关闭的机器人。
+                # 后续按机器人分别重试排空，仍未退出的入口会在停机结果中上报。
                 log.warning('部分事件入口未退出，将在关闭各机器人时重试: %s', exc)
+        # 已接收的事件和追踪先排空。即使没有插件，后台 worker 也应在刷盘重试前退出。
+        # 只有资源关闭进入持久化重试，重试期间不重复执行卸载回调。
+        has_plugins = self._plugin_manager and self._plugin_manager.plugins
+        unload = self._drain_and_unload if has_plugins or self._track_queue is not None else None
+        shutdown_modules = self._module_manager and self._module_manager.shutdown
         cleanup = (
             (self._dau_service and self._dau_service.stop, False),
             (self._statistics_service and self._statistics_service.stop, False),
+            (unload, False),
             (self._shutdown_bots, True),
-            (self._module_manager and self._module_manager.shutdown, False),
+            (shutdown_modules, False),
             (self._shared_log and self._shared_log.shutdown, True),
         )
         storage_tasks = []
@@ -393,15 +406,22 @@ class Application(EventHandlerMixin):
             if close is None:
                 continue
             try:
-                if persistent:
+                if close in (unload, shutdown_modules):
+                    # 每个卸载回调单独计时，不能在插件仍使用依赖时关闭模块。
+                    await close()
+                elif persistent:
                     # 保留正在刷盘的任务。单个库被占用时，其他组件仍能按序开始关闭。
                     first = asyncio.create_task(close())
                     storage_tasks.append((close, first))
-                    await asyncio.wait({first}, timeout=3)
+                    if not self._track_stopped:
+                        await asyncio.wait({first}, timeout=3)
                 else:
                     await asyncio.wait_for(close(), timeout=3)
-            except TimeoutError:
-                log.warning(f'关闭超时(3s), 跳过: {close}')
+            except TimeoutError as exc:
+                if close in (unload, shutdown_modules):
+                    failures.append(exc)
+                else:
+                    log.warning(f'关闭超时(3s), 跳过: {close}')
             except Exception as exc:
                 failures.append(exc)
 
@@ -416,6 +436,12 @@ class Application(EventHandlerMixin):
                 raise result
         if failures:
             raise ExceptionGroup('关闭未完成', failures)
+        if _app is self:
+            from core.bot import manager
+
+            _app = None
+            if manager._bot_manager_ref is self:
+                manager._bot_manager_ref = None
         log.info('已关闭')
 
     @staticmethod
@@ -437,25 +463,45 @@ class Application(EventHandlerMixin):
     async def _finish_bot_work(self, bot):
         if self._plugin_manager:
             await self._plugin_manager.wait_for_sync_handlers(bot.appid, timeout=None if self._wait_for_plugin_threads else 5)
-        await self._finish_bot_tracking(bot)
+        return await self._finish_bot_tracking(bot)
+
+    async def _drain_and_unload(self):
+        if isinstance(self._bot_registry, BotRegistry):
+            # 将原本在机器人关闭时的最后一次排空提前，成功后仍按顺序卸载插件。
+            try:
+                await self._bot_registry.drain_work()
+            except (RuntimeError, TimeoutError) as exc:
+                log.warning('部分机器人仍有事件未退出，卸载插件前重试: %s', exc)
+                await self._bot_registry.drain_work()
+        await self._drain_track_queue()
+        if self._plugin_manager and self._plugin_manager.plugins:
+            await self._plugin_manager.unload_all()
 
     async def _shutdown_bots(self):
+        if isinstance(self._bot_registry, BotRegistry) and self._plugin_manager and self._plugin_manager.plugins:
+            # 排空仍失败。仅刷写已移交的实例，保留活动入口和插件供下次停机重试。
+            await self._bot_registry.shutdown(drained_only=True)
+            return
         if self._bot_registry is not None:
             await self._bot_registry.shutdown()
-        # 各机器人已排空事件和追踪。第一次关闭入口失败时，重试期间仍能接纳已收到的事件。
-        await self._drain_track_queue()
+        if not self._track_stopped:
+            await self._drain_track_queue()
 
     async def _drain_track_queue(self):
         """所有入口排空后停止公共追踪 worker。"""
         queue = self._track_queue
-        if queue is None:
-            self._track_stopped = True
-            return
         self._track_stopped = True
-        await queue.join()
-        for worker in self._track_workers:
-            worker.cancel()
-        await asyncio.gather(*self._track_workers, return_exceptions=True)
+        if queue is not None:
+            await queue.join()
+            for worker in self._track_workers:
+                worker.cancel()
+            await asyncio.gather(*self._track_workers, return_exceptions=True)
+            self._track_workers.clear()
+            self._track_queue = None
+        self._dedup.clear()
+        self._known_users.clear()
+        self._track_recent.clear()
+        self._full_access_cache.clear()
 
     # ===== Webhook / Health (桥接到 manager 兼容) =====
 

@@ -121,6 +121,7 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
         '_group_record_revision',
         '_reply_log_cb',
         '_reply_plugin_name',
+        '_recall_tasks',
     )
 
     def __init__(self, token_manager):
@@ -134,10 +135,11 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
         self._group_member_sync_locks = WeakValueDictionary()
         # 群记录读缓存: 插件可能在每条消息上调用 get_group_record, 用短 TTL
         # 有界缓存吸收重复读, 不持有长期状态
-        self._group_record_cache = ExpiringCache(4096, max_entries=512)
+        self._group_record_cache = ExpiringCache(4096, max_entries=512, unit_bytes=512, adaptive=True)
         self._group_record_revision = 0
         self._reply_log_cb = None
         self._reply_plugin_name = ''
+        self._recall_tasks = set()
         self._media_dir = ''
         self._material_upload_lock = asyncio.Lock()
         bind_error_handler = getattr(token_manager, 'bind_api_error_handler', None)
@@ -680,14 +682,24 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
             return False, {'message': 'no interaction_id'}
         return await self.put(f'/interactions/{iid}', json={'code': code})
 
+    async def close(self):
+        tasks, self._recall_tasks = self._recall_tasks, None
+        if tasks:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        await super().close()
+
     async def recall(self, event, message_id=None):
         mid = message_id or event.message_id
         if not mid:
             return False
-        template = event.recall_endpoint
+        return await self._recall_message(event.recall_endpoint, mid, getattr(event, '_reply_plugin_name', ''))
+
+    async def _recall_message(self, template, mid, handler):
         if not template:
             return False
-        details = {'handler': getattr(event, '_reply_plugin_name', '') or '未知', 'message_id': str(mid)}
+        details = {'handler': handler or '未知', 'message_id': str(mid)}
         with _send_log_context('消息撤回', details):
             success, _ = await self.delete(template.format(message_id=mid))
         return success

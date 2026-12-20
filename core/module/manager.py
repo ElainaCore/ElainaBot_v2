@@ -15,9 +15,11 @@ from core.base.context import BaseContext
 from core.base.logger import EXTENSION, get_logger, report_error
 from core.base.pip_helper import install_requirements as _install_deps
 from core.base.python_source import read_dict_assignment
+from core.base.tasks import shutdown_thread, wait_for_cleanup
 from core.module.hook import get_hook_manager
 
 log = get_logger(EXTENSION, '管理器')
+_SHUTDOWN_TIMEOUT = 3
 
 
 async def _await_if_coro(result):
@@ -170,6 +172,7 @@ class ModuleManager:
         self._hook_manager = hook_manager or get_hook_manager()
         self._modules = {}  # {name: ModuleInfo}
         self._lock = asyncio.Lock()
+        self._closing = False
         self._enabled_file = os.path.join(self._dir, 'modules_enabled.json')
         self._enabled_map = self._load_enabled_map()  # {name: bool}
 
@@ -283,6 +286,8 @@ class ModuleManager:
     async def enable(self, name, _skip_deps=False, _persist=True):
         """启用模块"""
         async with self._lock:
+            if self._closing:
+                return False
             info = self._modules.get(name)
             if not info:
                 log.warning(f'模块不存在: {name}')
@@ -332,9 +337,10 @@ class ModuleManager:
                     await _await_if_coro(teardown_fn())
             except Exception as e:
                 report_error(EXTENSION, name, e)
-            self._hook_manager.unregister_owner(info.display_name or name)
-            info.instance = info.ctx = None
-            self._forget_imports(name)
+            finally:
+                self._hook_manager.unregister_owner(info.display_name or name)
+                info.module = info.instance = info.ctx = None
+                self._forget_imports(name)
             if _persist:
                 self.set_module_enabled_persist(name, False)
                 log.info(f'模块 [{info.display_name or name}] 已禁用')
@@ -438,11 +444,38 @@ class ModuleManager:
         entry = os.path.join(mod_dir, 'main.py')
         return read_dict_assignment(entry, '__module_meta__') or dict(_DEFAULT_MANIFEST)
 
+    @staticmethod
+    async def _shutdown_hook(teardown):
+        if asyncio.iscoroutinefunction(teardown):
+            await teardown()
+        else:
+            await _await_if_coro(await shutdown_thread(teardown))
+
     async def shutdown(self):
-        """关闭所有已启用模块 (不改变持久化状态, 重启后按用户设置恢复)"""
-        running = [n for n, i in self._modules.items() if i.instance is not None]
-        display_names = [self._modules[n].display_name or n for n in running]
-        for name in running:
-            await self.disable(name, _persist=False)
+        """在锁内摘除模块，逐个在锁外执行清理。保留持久化的启用状态。"""
+        self._closing = True
+        display_names = []
+        for name in tuple(self._modules):
+            # 等待已经开始的手动启停。锁超时应上报，不能把仍启用的模块当作已停止。
+            async with asyncio.timeout(_SHUTDOWN_TIMEOUT), self._lock:
+                info = self._modules.get(name)
+                if not info or info.instance is None:
+                    continue
+                display_name = info.display_name or name
+                info.ctx._close_subscriptions()
+                self._hook_manager.unregister_owner(display_name)
+                module = info.module
+                info.module = info.instance = info.ctx = None
+            try:
+                teardown = getattr(module, 'teardown', None)
+                if teardown:
+                    await wait_for_cleanup(self._shutdown_hook(teardown), _SHUTDOWN_TIMEOUT)
+                display_names.append(display_name)
+            except TimeoutError:
+                log.warning('模块 [%s] 停机超时，继续关闭其他模块', display_name)
+            except Exception as exc:
+                report_error(EXTENSION, name, exc)
+            finally:
+                self._forget_imports(name)
         if display_names:
             log.info(f'已停止 {len(display_names)} 个模块: {", ".join(display_names)}')

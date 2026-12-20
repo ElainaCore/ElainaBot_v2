@@ -273,7 +273,10 @@ class ConfigManager:
             await loop.run_in_executor(None, self._maybe_reload, name)
 
     def _fire_callbacks(self, name, data):
-        for cb, scope in self._callbacks.get(name, []):
+        # 配置可从后台线程刷新，插件可能同时在事件循环上卸载。
+        with self._rw_lock:
+            callbacks = tuple(self._callbacks.get(name, ()))
+        for cb, scope in callbacks:
             try:
                 with use_plugin_scope(scope):
                     cb(_visible_config(name, data))
@@ -284,16 +287,27 @@ class ConfigManager:
 
     def on_change(self, name, callback):
         """注册配置变更回调: callback(new_data_dict)"""
-        self._callbacks.setdefault(name, []).append((callback, current_plugin_scope()))
+        with self._rw_lock:
+            self._callbacks.setdefault(name, []).append((callback, current_plugin_scope()))
 
     def off_change(self, name, callback=None):
         """移除回调, callback=None 移除该文件所有回调"""
-        if callback is None:
-            self._callbacks.pop(name, None)
+        with self._rw_lock:
+            if callback is None:
+                self._callbacks.pop(name, None)
+            elif cbs := self._callbacks.get(name):
+                self._callbacks[name] = [(cb, ctx) for cb, ctx in cbs if cb is not callback]
+
+    def remove_plugin_callbacks(self, owns):
+        if not self._ready:
             return
-        cbs = self._callbacks.get(name)
-        if cbs:
-            self._callbacks[name] = [(cb, ctx) for cb, ctx in cbs if cb is not callback]
+        with self._rw_lock:
+            for name, entries in tuple(self._callbacks.items()):
+                remaining = [(cb, scope) for cb, scope in entries if not owns(scope)]
+                if remaining:
+                    self._callbacks[name] = remaining
+                else:
+                    del self._callbacks[name]
 
     # ------ 写入 / 补全 ------
 
