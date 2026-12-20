@@ -45,6 +45,11 @@ from core.storage._base import PendingLogWritesError
 
 log = get_logger(FRAMEWORK, '事件处理')
 
+_TRACK_USER_SQL = (
+    'INSERT INTO users (user_id, name) VALUES (?, ?) '
+    'ON CONFLICT(user_id) DO UPDATE SET name=excluded.name '
+    "WHERE excluded.name <> '' AND (users.name = '' OR users.name IS NULL)"
+)
 _USER_CACHE_TTL = 3600
 _DEDUP_TTL = 300
 _FULL_ACCESS_CACHE_TTL = 1800
@@ -199,6 +204,29 @@ _WELCOME_FIELDS = ('appid', 'event_type', 'message_id', 'event_id', 'user_id', '
                    'group_id', 'channel_id', 'guild_id', 'is_group', 'is_direct', 'is_channel')
 
 
+_DEDUP_SHARD_THRESHOLD = 131_072
+_DEDUP_SWEEP = 5  # 分散过期回收，命中仍逐个检查原始 TTL。
+_DEDUP_SHARDS = 64  # 2 的幂，按键的哈希低位分散扩容和清理
+
+
+class _DedupBuckets:
+    """高负载机器人的去重表。每次只清一片，仍用完整 ID 判断重复。"""
+
+    __slots__ = ('tables', 'cursor')
+
+    def __init__(self, seen):
+        self.tables = tables = tuple({} for _ in range(_DEDUP_SHARDS))
+        self.cursor = 0
+        for key, expiry in seen.items():
+            tables[hash(key) & (_DEDUP_SHARDS - 1)][key] = expiry
+
+    def __len__(self):
+        return sum(map(len, self.tables))
+
+    def __contains__(self, key):
+        return key in self.tables[hash(key) & (_DEDUP_SHARDS - 1)]
+
+
 class _EventDedup:
     """轻量 TTL 去重"""
 
@@ -211,23 +239,78 @@ class _EventDedup:
 
     def is_dup(self, *ids) -> bool:
         now = time.time()
-        large = len(self._seen) > 5000 and now >= self._next_size_purge
+        seen = self._seen
+        if isinstance(seen, _DedupBuckets):
+            return self._is_dup_sharded(seen, ids, now)
+        large = len(seen) > 5000 and now >= self._next_size_purge
         if large or now >= self._next_purge:
-            more = _prune_expired_entries(self._seen, now, _CACHE_PRUNE_BATCH * (4 if large else 1))
+            more = _prune_expired_entries(seen, now, _CACHE_PRUNE_BATCH * (4 if large else 1))
             self._next_purge = now if more else now + _CACHE_PRUNE_INTERVAL
             if large:
                 self._next_size_purge = now + 60
+            if not more and len(seen) >= _DEDUP_SHARD_THRESHOLD:
+                self._seen = _DedupBuckets(seen)
+                return self._is_dup_sharded(self._seen, ids, now)
         # 批量回收可能滞后。先逐个检查所有 ID，再登记整条事件，避免同一事件自碰撞。
         for eid in ids:
-            if eid and (expiry := self._seen.get(eid)) is not None:
+            if eid and (expiry := seen.get(eid)) is not None:
                 if expiry > now:
                     return True
-                del self._seen[eid]
+                del seen[eid]
         expires = now + _DEDUP_TTL
         for eid in ids:
             if eid:
-                self._seen[eid] = expires
+                seen[eid] = expires
         return False
+
+    def _is_dup_sharded(self, seen, ids, now) -> bool:
+        tables = seen.tables
+        if now >= self._next_purge:
+            more = _prune_expired_entries(tables[seen.cursor], now)
+            if not more:
+                seen.cursor = (seen.cursor + 1) % _DEDUP_SHARDS
+                self._next_purge = max(self._next_purge, now - _DEDUP_SWEEP) + _DEDUP_SWEEP / _DEDUP_SHARDS
+        if len(ids) == 3 and ids[2] is None and ids[0] and ids[1]:
+            # 群消息通常有两个 ID，复用定位结果，避免对同一组键重复计算哈希。
+            first, second, _ = ids
+            a = tables[hash(first) & (_DEDUP_SHARDS - 1)]
+            b = tables[hash(second) & (_DEDUP_SHARDS - 1)]
+            if (left := a.get(first)) is not None and left > now:
+                return True
+            if (right := b.get(second)) is not None and right > now:
+                return True
+            if left is not None:
+                del a[first]
+            if right is not None and first != second:
+                del b[second]
+            a[first] = b[second] = now + _DEDUP_TTL
+            return False
+        for eid in ids:
+            if eid:
+                table = tables[hash(eid) & (_DEDUP_SHARDS - 1)]
+                expiry = table.get(eid)
+                if expiry is not None:
+                    if expiry > now:
+                        return True
+                    del table[eid]
+        expires = now + _DEDUP_TTL
+        for eid in ids:
+            if eid:
+                tables[hash(eid) & (_DEDUP_SHARDS - 1)][eid] = expires
+        return False
+
+    async def expire(self, now):
+        seen = self._seen
+        if isinstance(seen, dict):
+            await _expire_idle_cache(seen, now)
+        else:
+            for table in seen.tables:
+                await _expire_idle_cache(table, now)
+                await asyncio.sleep(0)
+            # 洪峰过去后恢复单表。按到期时间合并，防止跨片打乱过期前缀。
+            if len(seen) < _DEDUP_SHARD_THRESHOLD // 8 and self._seen is seen:
+                live = (item for table in seen.tables for item in table.items())
+                self._seen = dict(sorted(live, key=lambda item: item[1]))
 
 
 class EventHandlerMixin:
@@ -416,7 +499,9 @@ class EventHandlerMixin:
 
     async def _persist_track(self, item):
         # 同键保留最近非空字段；旧版本的消费者只可确认自己读取的修订。
-        inserted = await item.bot.log_service.db_execute_ops((
+        logs = item.bot.log_service
+        persist = getattr(logs, 'write_track_overflow', logs.db_execute_ops)
+        inserted = await persist((
             ('INSERT OR IGNORE INTO track_overflow(uid,gid) VALUES (?,?)', (item.uid, item.gid)),
             ("""UPDATE track_overflow SET username=COALESCE(NULLIF(?,''),username),
                 role=CASE WHEN ?>=active_date THEN COALESCE(NULLIF(?,''),role) ELSE role END,
@@ -443,6 +528,28 @@ class EventHandlerMixin:
         if task is None or task.done():
             self._track_disk_workers[bot.appid] = asyncio.create_task(self._run_track_disk(bot))
 
+    async def _replay_group_batch(self, bot, rows):
+        """仅纯群聊追踪合并提交。欢迎消息、私聊唤醒和旧适配器保留逐条处理。"""
+        replay = getattr(bot.log_service, 'replay_group_tracking', None)
+        if replay is None or any(
+            not r['gid'] or r['gid'] == 'c2c' or not r['uid'] or r['welcome'] or r['is_direct']
+            for r in rows
+        ):
+            return False
+        removed = await replay(rows, _TRACK_USER_SQL)
+        if removed is None:
+            return False
+        self._track_disk_counts[bot.appid] = max(0, self._track_disk_counts.get(bot.appid, 0) - removed)
+        now = time.time()
+        self._prune_event_caches(now)
+        for row in rows:
+            key = (bot.appid, row['uid'])
+            if self._known_users.get(key, 0) > now:
+                self._known_users.touch(key)
+            elif not self._track_stopped:
+                _remember_expiry(self._known_users, key, _USER_CACHE_TTL, now=now)
+        return True
+
     async def _run_track_disk(self, bot):
         await asyncio.sleep(0)
         delay = 1
@@ -453,6 +560,9 @@ class EventHandlerMixin:
                 if not rows and bot.appid not in self._track_disk_dirty:
                     self._track_disk_counts.pop(bot.appid, None)
                     return
+                if len(rows) > 1 and await self._replay_group_batch(bot, rows):
+                    delay = 1
+                    continue
                 for row in rows:
                     item = _TrackItem(bot, bot.appid, row['uid'], row['gid'], row['username'], row['role'],
                                       bool(row['is_bot']), bool(row['is_direct']),
@@ -988,7 +1098,7 @@ class EventHandlerMixin:
         for cache in (self._track_recent, self._known_users, self._full_access_cache):
             await _expire_idle_cache(cache, now)
         for appid, dedup in tuple(self._dedup.items()):
-            await _expire_idle_cache(dedup._seen, now)
+            await dedup.expire(now)
             if not dedup._seen and self._dedup.get(appid) is dedup:
                 del self._dedup[appid]
 
@@ -1010,11 +1120,8 @@ class EventHandlerMixin:
         )
         if not welcome_enabled:
             if durable or item.username or not known:
-                sql = ('INSERT INTO users (user_id, name) VALUES (?, ?) '
-                       'ON CONFLICT(user_id) DO UPDATE SET name=excluded.name '
-                       "WHERE excluded.name <> '' AND (users.name = '' OR users.name IS NULL)")
-                if durable or not bot.log_service.db_queue(sql, (uid, item.username)):
-                    await bot.log_service.db_execute(sql, (uid, item.username))
+                if durable or not bot.log_service.db_queue(_TRACK_USER_SQL, (uid, item.username)):
+                    await bot.log_service.db_execute(_TRACK_USER_SQL, (uid, item.username))
                 if not known and not self._track_stopped:
                     _remember_expiry(self._known_users, user_key, _USER_CACHE_TTL)
             await self._run_side_tasks(item)

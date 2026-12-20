@@ -467,7 +467,8 @@ class ModuleManager:
                 module = info.module
                 info.module = info.instance = info.ctx = None
             try:
-                teardown = getattr(module, 'teardown', None)
+                # 支持进程退出时立即释放连接池。热重载、手动停用仍调用原 teardown。
+                teardown = getattr(module, 'teardown_on_shutdown', None) or getattr(module, 'teardown', None)
                 if teardown:
                     await wait_for_cleanup(self._shutdown_hook(teardown), _SHUTDOWN_TIMEOUT)
                 display_names.append(display_name)

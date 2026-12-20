@@ -81,6 +81,7 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
         self._data_write_queue = _BatchQueue(maxsize=_QUEUE_MAXSIZE)
         self._flush_queues['_data'] = self._data_write_queue
         self._data_pending = []
+        self._track_batch = None
         self._message_stats_loop = None
         self._message_stats_jobs = {}
         self._c2c_openids = ExpiringCache(4096, adaptive=True)
@@ -415,6 +416,42 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
                     return rows[0]['openid']
         return None
 
+    async def write_track_overflow(self, ops):
+        """同一轮事件循环的溢出写入共用事务。每个调用者等待提交并获得自己的新增数。"""
+        if not self._accepting:
+            raise RuntimeError('SQLite 日志服务正在关闭')
+        if self._track_batch is None:
+            rows = []
+            task = self._track_io(asyncio.create_task(self._commit_track_batch(rows)))
+            self._track_batch = rows, task
+        else:
+            rows, task = self._track_batch
+        index = len(rows)
+        rows.append(ops)
+        if len(rows) >= 64:
+            self._track_batch = None
+        try:
+            return (await asyncio.shield(task))[index]
+        except (sqlite3.IntegrityError, sqlite3.DataError, sqlite3.ProgrammingError, OverflowError):
+            # 整批已回滚，隔离单条异常，其他用户仍能入队。
+            return await self.db_execute_ops(ops)
+
+    async def _commit_track_batch(self, rows):
+        await asyncio.sleep(0)
+        if self._track_batch is not None and self._track_batch[0] is rows:
+            self._track_batch = None
+        path = self._resolve_db_path('data')
+
+        def commit():
+            inserted = []
+            with self._transaction(path, 'data') as conn:
+                for insert, update in rows:
+                    inserted.append(conn.execute(*insert).rowcount)
+                    conn.execute(*update)
+            return inserted
+
+        return await self._run_write(path, commit, draining=True)
+
     async def read_track_overflow(self, *, count=False):
         """使用已初始化的连接，区分无待办数据与读盘失败。"""
         path = self._resolve_db_path('data')
@@ -426,6 +463,34 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
                 cursor.row_factory = sqlite3.Row
                 return cursor.execute('SELECT * FROM track_overflow ORDER BY rowid LIMIT 32').fetchall()
         return await self._run_write(path, read)
+
+    async def replay_group_tracking(self, rows, user_sql):
+        """一页普通群消息在同一事务中登记并确认。单条数据异常时回到原逐条路径。"""
+        path = self._resolve_db_path('data')
+
+        def replay():
+            added = removed = 0
+            with self._transaction(path, 'data') as conn:
+                for row in rows:
+                    uid, gid = row['uid'], row['gid']
+                    conn.execute(user_sql, (uid, row['username']))
+                    ops = self._member_ops(gid, uid, row['active_date'], row['role'], '', row['is_bot'], keep_extra=True)
+                    added += conn.execute(*ops[0]).rowcount
+                    for op in ops[1:]:
+                        conn.execute(*op)
+                    removed += conn.execute(
+                        'DELETE FROM track_overflow WHERE uid=? AND gid=? AND revision=?',
+                        (uid, gid, row['revision']),
+                    ).rowcount
+            counter('group_member_writes', len(rows))
+            if added:
+                counter('group_member_new', added)
+            return removed
+
+        try:
+            return await self._run_write(path, replay)
+        except (sqlite3.IntegrityError, sqlite3.DataError):
+            return None
 
     def _db_execute_sync(self, sql, params):
         with self._transaction(self._resolve_db_path('data'), 'data') as conn:

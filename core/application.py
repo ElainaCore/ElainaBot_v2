@@ -142,6 +142,8 @@ class Application(EventHandlerMixin):
         self._stop_event: asyncio.Event | None = None
         self._restart_requested = False
         self._wait_for_plugin_threads = False
+        self._shutdown_job: asyncio.Future[None] | None = None
+        self._storage_failure: asyncio.Future[str] | None = None
 
         # 日志回调 (替代模块级全局列表)
         self._error_callbacks: list[Callable[[dict], None]] = []
@@ -195,6 +197,11 @@ class Application(EventHandlerMixin):
 
     async def start(self):
         global _app
+        if self._shutdown_job is not None and self._shutdown_job.done():
+            # 嵌入方可以重用已正常关闭的 Application，新一轮需重新接收追踪任务。
+            self._shutdown_job = None
+            self._init_event_state()
+            self._restart_requested = False
         _app = self
         asyncio.get_running_loop().set_default_executor(PluginContextExecutor(thread_name_prefix='asyncio'))
 
@@ -356,6 +363,42 @@ class Application(EventHandlerMixin):
     # ===== 关闭 =====
 
     async def shutdown(self, *, retry_storage=False):
+        """同一实例只有一个停机流程。等待者取消不影响发起者，失败后可重试。"""
+        job = self._shutdown_job
+        if job is not None:
+            failure = self._storage_failure
+            if not retry_storage and failure is not None and not job.done():
+                # 主流程可以继续退避重试，不要求一次性关闭的调用者无限等待。
+                await asyncio.wait((job, failure), return_when=asyncio.FIRST_COMPLETED)
+                if not job.done():
+                    raise ExceptionGroup('关闭未完成', [PendingLogWritesError(failure.result())])
+            try:
+                return await asyncio.shield(job)
+            except ExceptionGroup as exc:
+                if not retry_storage or failure is not None or exc.split(PendingLogWritesError)[1] is not None:
+                    raise
+                # 原调用只尝试了一次，要求可靠退出的调用者接管剩余写入。
+                return await self.shutdown(retry_storage=True)
+
+        loop = asyncio.get_running_loop()
+        self._shutdown_job = job = loop.create_future()
+        self._storage_failure = loop.create_future() if retry_storage else None
+        try:
+            await self._shutdown_once(retry_storage)
+        except BaseException as exc:
+            self._shutdown_job = None
+            if isinstance(exc, asyncio.CancelledError):
+                job.cancel()
+            else:
+                job.set_exception(exc)
+                job.exception()  # 没有并发等待者时，发起者仍直接接收原异常。
+            raise
+        else:
+            job.set_result(None)
+        finally:
+            self._storage_failure = None
+
+    async def _shutdown_once(self, retry_storage):
         global _app
         log.info('正在关闭...')
         self._wait_for_plugin_threads = retry_storage
@@ -444,8 +487,7 @@ class Application(EventHandlerMixin):
                 manager._bot_manager_ref = None
         log.info('已关闭')
 
-    @staticmethod
-    async def _finish_persistent_shutdown(close, retry, first):
+    async def _finish_persistent_shutdown(self, close, retry, first):
         delay = 2
         attempt = first
         while True:
@@ -455,6 +497,9 @@ class Application(EventHandlerMixin):
             except PendingLogWritesError as exc:
                 if not retry:
                     raise
+                failure = self._storage_failure
+                if failure is not None and not failure.done():
+                    failure.set_result(str(exc))
                 log.error(f'关闭未完成: {exc}；请检查存储与服务状态，{delay} 秒后重试')
             await asyncio.sleep(delay)
             delay = min(delay * 2, 60)
