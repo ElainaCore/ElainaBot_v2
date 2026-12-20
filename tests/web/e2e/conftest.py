@@ -26,19 +26,6 @@ def dist_dir():
     pytest.skip('No SPA dist found')
 
 
-_SPA_MIME = {
-    '.js': 'application/javascript',
-    '.css': 'text/css',
-    '.html': 'text/html',
-    '.json': 'application/json',
-    '.svg': 'image/svg+xml',
-    '.png': 'image/png',
-    '.ico': 'image/x-icon',
-    '.woff': 'font/woff',
-    '.woff2': 'font/woff2',
-}
-
-
 @pytest.fixture
 async def e2e_app(dist_dir, api_config_dir):
     """创建完整的 aiohttp 应用, 包含 API 路由 + SPA 静态文件 + 测试 API"""
@@ -47,6 +34,7 @@ async def e2e_app(dist_dir, api_config_dir):
     import web.api as _api
     import web.auth as _auth
     from core.base.config import ConfigManager
+    from web.setup import _disable_sendfile_on_windows, _make_spa_handler, _redirect_to_web
 
     # 重置并初始化
     ConfigManager._instance = None
@@ -65,37 +53,10 @@ async def e2e_app(dist_dir, api_config_dir):
     # API 路由
     app.router.add_routes(_api.get_routes())
 
-    # SPA 静态文件
-    async def spa_handler(request: web.Request):
-        path = request.match_info.get('path', '')
-        if not path or path == '/':
-            path = 'index.html'
-
-        file_path = os.path.join(dist_dir, path.replace('/', os.sep))
-        file_path = os.path.normpath(file_path)
-
-        # 安全检查
-        if not file_path.startswith(os.path.normpath(dist_dir)):
-            return web.Response(status=403)
-
-        if os.path.isfile(file_path):
-            ext = os.path.splitext(file_path)[1].lower()
-            ct = _SPA_MIME.get(ext)
-            return web.FileResponse(file_path, headers={'Content-Type': ct} if ct else {})
-
-        # SPA fallback: 所有路径返回 index.html
-        index = os.path.join(dist_dir, 'index.html')
-        if os.path.isfile(index):
-            return web.FileResponse(index, headers={'Content-Type': 'text/html'})
-
-        return web.Response(text='Not Found', status=404)
-
-    # /web/ -> /web/index.html
-    async def _redirect_web(_request):
-        raise web.HTTPFound('/web/')
-
-    app.router.add_get('/web', _redirect_web)
-    app.router.add_get('/web/{path:.*}', spa_handler)
+    # 与正式面板共用资源选择、压缩协商与缓存逻辑。
+    _disable_sendfile_on_windows()
+    app.router.add_get('/web', _redirect_to_web)
+    app.router.add_get('/web/{path:.*}', _make_spa_handler(dist_dir))
 
     # 媒体文件
     media_dir = os.path.join(api_config_dir, 'data', 'media')
