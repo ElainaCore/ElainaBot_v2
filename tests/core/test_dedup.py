@@ -143,3 +143,57 @@ async def test_c2c_message_index_dedup_is_scoped_to_sender(monkeypatch):
         }))
 
     assert [call.args[1].raw_user_id for call in pipeline.await_args_list] == ['user-1', 'user-2']
+
+
+def test_sharded_multi_id_matches_exact_ttl_reference(monkeypatch):
+    import random
+
+    from core.bot import event
+
+    monkeypatch.setattr(event, '_DEDUP_SHARD_THRESHOLD', 32)
+    monkeypatch.setattr(event, 'time', SimpleNamespace(time=lambda: now))
+    dedup = _EventDedup()
+    rng = random.Random(71019)
+    expected = {}
+    now = 10_000
+    for i in range(8000):
+        now += rng.choice((0, .05, .1, .2, .4))
+        first = str(rng.randrange(8000))
+        second = str(rng.randrange(8000)) if i % 5 else first
+        extra = ('c2c_msg_idx', str(i % 3), str(i % 691)) if i % 4 == 0 else None
+        ids = (first if i % 11 else '', second, extra)
+        duplicate = any(k and expected.get(k, 0) > now for k in ids)
+        assert dedup.is_dup(*ids) == duplicate
+        if not duplicate:
+            for k in ids:
+                if k:
+                    expected[k] = now + event._DEDUP_TTL
+    assert isinstance(dedup._seen, event._DedupBuckets)
+    assert all(key in dedup._seen for key, expiry in expected.items() if expiry > now)
+
+
+async def test_dedup_sharded_idle_expiry_returns_to_single_dict(monkeypatch):
+    from core.bot import event
+
+    monkeypatch.setattr(event, '_DEDUP_SHARD_THRESHOLD', 64)
+    monkeypatch.setattr(event, 'time', SimpleNamespace(time=lambda: now))
+    h = EventHandlerMixin()
+    h._init_event_state()
+    dedup = h._dedup['bot'] = _EventDedup()
+    now = 20000
+    for i in range(512):
+        assert not dedup.is_dup(str(i), 'other-' + str(i), None)
+    now += 1
+    assert dedup.is_dup('other-1')
+    assert isinstance(dedup._seen, event._DedupBuckets)
+    now += event._DEDUP_TTL - 1
+    assert not dedup.is_dup('other-1', 'other-1', None)
+    assert dedup.is_dup('unseen', 'other-1', None)
+    assert 'unseen' not in dedup._seen
+    assert not dedup.is_dup('unseen')
+    await h._expire_idle_event_caches()
+    assert isinstance(dedup._seen, dict)
+    assert set(dedup._seen) == {'unseen', 'other-1'}
+    now += event._DEDUP_TTL
+    await h._expire_idle_event_caches()
+    assert not h._dedup

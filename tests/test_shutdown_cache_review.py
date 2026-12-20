@@ -586,3 +586,121 @@ async def test_failed_welcome_registration_is_retried_without_duplicate_reply(ap
     await reg.shutdown()
     logs.register_user_for_welcome.assert_awaited_once_with('new', 'name')
     sender.reply.assert_awaited_once()
+
+
+async def test_concurrent_shutdown_waits_for_plugin_and_closes_dependencies_once(app, tmp_path):
+    reg = app._bot_registry = BotRegistry(str(tmp_path), finish_tracking=app._finish_bot_work, plugin_manager=app.plugin_manager)
+    bot = reg._bots['a'] = SimpleNamespace(appid='a', sender=None, ws_client=None, stop=AsyncMock())
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def unload():
+        entered.set()
+        await release.wait()
+
+    app.plugin_manager.plugins['first'].on_unload_funcs = [(unload, True)]
+    owner = asyncio.create_task(app.shutdown())
+    await asyncio.wait_for(entered.wait(), 1)
+    waiters = [asyncio.create_task(app.shutdown()) for _ in range(64)]
+    try:
+        await asyncio.sleep(0)
+        waiters[0].cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiters[0]
+        await asyncio.sleep(0.02)
+        assert not any(t.done() for t in [owner, *waiters[1:]])
+        bot.stop.assert_not_awaited()
+        app._module_manager.shutdown.assert_not_awaited()
+        app._shared_log.shutdown.assert_not_awaited()
+    finally:
+        release.set()
+        await asyncio.wait_for(asyncio.gather(owner, *waiters[1:]), 2)
+    await app.shutdown()
+    bot.stop.assert_awaited_once()
+    app._module_manager.shutdown.assert_awaited_once()
+    app._shared_log.shutdown.assert_awaited_once()
+
+
+async def test_nonretry_caller_observes_managed_storage_failure(app):
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def offline():
+        entered.set()
+        await release.wait()
+        raise PendingLogWritesError('disk full')
+
+    app._shared_log.shutdown.side_effect = offline
+    owner = asyncio.create_task(app.shutdown(retry_storage=True))
+    await asyncio.wait_for(entered.wait(), 1)
+    follower = asyncio.create_task(app.shutdown())
+    await asyncio.sleep(0)
+    release.set()
+    try:
+        for waiter in (follower, app.shutdown()):
+            with pytest.raises(ExceptionGroup) as group:
+                await asyncio.wait_for(waiter, 1)
+            assert isinstance(group.value.exceptions[0], PendingLogWritesError)
+        assert not owner.done()
+        app._shared_log.shutdown.assert_awaited_once()
+    finally:
+        app._shared_log.shutdown.side_effect = None
+        await asyncio.wait_for(owner, 4)
+    assert app._shared_log.shutdown.await_count == 2
+    app._module_manager.shutdown.assert_awaited_once()
+
+
+async def test_managed_caller_retries_after_one_shot_storage_failure(app):
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def fail_once():
+        entered.set()
+        await release.wait()
+        raise PendingLogWritesError('offline')
+
+    app._shared_log.shutdown.side_effect = fail_once
+    owner = asyncio.create_task(app.shutdown())
+    await entered.wait()
+    follower = asyncio.create_task(app.shutdown(retry_storage=True))
+    await asyncio.sleep(0)
+    app._shared_log.shutdown.side_effect = None
+    release.set()
+    with pytest.raises(ExceptionGroup):
+        await owner
+    await asyncio.wait_for(follower, 1)
+    assert app._shared_log.shutdown.await_count == 2
+
+
+async def test_module_stop_hook_only_used_for_process_shutdown(app, tmp_path):
+    manager = app._module_manager = ModuleManager(tmp_path / 'modules', app.hook_manager)
+    directory = tmp_path / 'modules' / 'roles'
+    directory.mkdir(parents=True)
+    (directory / 'main.py').write_text('def setup(ctx): pass', encoding='utf-8')
+    manager.discover()
+    for stopping in (False, True):
+        assert await manager.enable('roles', _skip_deps=True, _persist=False)
+        mod = manager.get_module('roles')
+        mod.teardown = AsyncMock()
+        mod.teardown_on_shutdown = AsyncMock()
+        if stopping:
+            await app.shutdown()
+            mod.teardown.assert_not_awaited()
+            mod.teardown_on_shutdown.assert_awaited_once()
+        else:
+            await manager.disable('roles', _persist=False)
+            mod.teardown.assert_awaited_once()
+            mod.teardown_on_shutdown.assert_not_awaited()
+
+
+async def test_completed_shutdown_does_not_mask_next_lifecycle(app, monkeypatch):
+    await app.shutdown()
+    assert app._track_stopped and app._track_closing.is_set()
+    monkeypatch.setattr('core.application._app', None)
+    monkeypatch.setattr('core.bot.manager._bot_manager_ref', None)
+    monkeypatch.setattr(asyncio.get_running_loop(), 'set_default_executor', Mock())
+    monkeypatch.setattr('core.application.PluginContextExecutor', Mock())
+    monkeypatch.setattr('core.application.cfg.init', Mock(side_effect=RuntimeError('stop before loading config')))
+    with pytest.raises(RuntimeError, match='stop before loading config'):
+        await app.start()
+    assert not app._track_stopped and not app._track_closing.is_set()
+    app._shared_log = SimpleNamespace(shutdown=AsyncMock())
+    await app.shutdown()
+    app._shared_log.shutdown.assert_awaited_once()

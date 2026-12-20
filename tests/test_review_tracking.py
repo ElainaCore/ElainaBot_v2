@@ -164,3 +164,122 @@ async def test_full_message_queue_retains_matched_command(tracker, tmp_path, mon
     user = await stats.get_user_stats('bot', 'user')
     assert user['total_messages'] == 1
     assert user['command_stats'] == {'Matched': 1}
+
+
+async def test_group_tracking_replay_preserves_new_revision_and_member_metadata(tmp_path, tracker, monkeypatch):
+    logs = LogService(str(tmp_path), 'bot')
+    bot = SimpleNamespace(appid='bot', log_service=logs)
+    tracker._track_disk_counts['bot'] = 2
+    try:
+        await logs.group_member_set('g', 'old', '2026-12-17', 'admin', 'metadata')
+        await logs.db_execute("""INSERT INTO track_overflow(uid,gid,username,role,active_date,is_bot,revision)
+            VALUES ('old','g','A','member','2026-12-15',0,1), ('fresh','g','B','member','2026-12-15',1,1)""")
+        original = logs.replay_group_tracking
+        receipts = []
+
+        async def race(rows, sql):
+            await logs.db_execute("UPDATE track_overflow SET revision=2, role='admin', active_date='2026-12-18' WHERE uid='fresh'")
+            removed = await original(rows, sql)
+            receipts.append(removed)
+            return removed
+
+        monkeypatch.setattr(logs, 'replay_group_tracking', race)
+        await asyncio.wait_for(tracker._run_track_disk(bot), 3)
+        assert receipts == [1]
+        assert not await logs.read_track_overflow(count=True)
+        assert await logs.db_fetch_value("SELECT user_id FROM bots") == 'fresh'
+        assert await logs.db_fetch_value("SELECT COUNT(*) FROM groups_users") == 1
+        assert await logs.db_fetch_value("SELECT COUNT(*) FROM users WHERE name IN ('A','B')") == 2
+        assert logs.query_data('SELECT user_id, last_active, member_role, extra FROM group_members ORDER BY user_id') == [
+            dict(user_id='fresh', last_active='2026-12-18', member_role='admin', extra=''),
+            dict(user_id='old', last_active='2026-12-17', member_role='admin', extra='metadata'),
+        ]
+        assert set(tracker._known_users) == {('bot', 'old'), ('bot', 'fresh')}
+    finally:
+        await logs.shutdown()
+
+
+async def test_group_tracking_failed_batch_rollback_and_individual_retry(tmp_path, tracker, monkeypatch):
+    logs = LogService(str(tmp_path), 'bot')
+    bot = SimpleNamespace(appid='bot', log_service=logs)
+    tracker._track_disk_counts['bot'] = 2
+    try:
+        await logs.db_execute("INSERT INTO track_overflow(uid,gid) VALUES ('first','g'), ('second','g')")
+        await logs.db_execute("""CREATE TRIGGER stop_second BEFORE INSERT ON users
+            WHEN NEW.user_id='second' BEGIN SELECT RAISE(ABORT,'rejected'); END""")
+        original = logs.replay_group_tracking
+        observed = []
+
+        async def fault(rows, sql):
+            result = await original(rows, sql)
+            observed.append((result, await logs.read_track_overflow(count=True),
+                             await logs.db_fetch_value('SELECT COUNT(*) FROM users'),
+                             await logs.db_fetch_value('SELECT COUNT(*) FROM group_members'), len(tracker._known_users)))
+            await logs.db_execute('DROP TRIGGER stop_second')
+            return result
+
+        monkeypatch.setattr(logs, 'replay_group_tracking', fault)
+        await asyncio.wait_for(tracker._run_track_disk(bot), 3)
+        assert observed == [(None, 2, 0, 0, 0)]
+        assert not await logs.read_track_overflow(count=True)
+        assert await logs.db_fetch_value("SELECT COUNT(*) FROM users") == 2
+        assert await logs.db_fetch_value("SELECT COUNT(*) FROM group_members") == 2
+    finally:
+        await logs.shutdown()
+
+
+def _spill_ops(uid):
+    return (
+        ('INSERT OR IGNORE INTO track_overflow(uid,gid) VALUES (?,?)', (uid, 'g')),
+        ('UPDATE track_overflow SET revision=revision+1 WHERE uid=? AND gid=?', (uid, 'g')),
+    )
+
+
+async def test_spill_batch_confirms_individual_inserts_and_survives_cancel(tmp_path, monkeypatch):
+    logs = LogService(str(tmp_path), 'bot')
+    transaction = Mock(wraps=logs._transaction)
+    monkeypatch.setattr(logs, '_transaction', transaction)
+    try:
+        tasks = [asyncio.create_task(logs.write_track_overflow(_spill_ops(str(i % 70)))) for i in range(145)]
+        await asyncio.sleep(0)
+        tasks[0].cancel()
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        assert isinstance(results[0], asyncio.CancelledError)
+        assert results[1:] == [1] * 69 + [0] * 75
+        assert transaction.call_count == 3
+        assert logs._track_batch is None
+        assert await logs.read_track_overflow(count=True) == 70
+        assert await logs.db_fetch_value('SELECT sum(revision) FROM track_overflow') == 145
+        assert await logs.db_fetch_value("SELECT revision FROM track_overflow WHERE uid='0'") == 3
+    finally:
+        await logs.shutdown()
+
+
+async def test_spill_failing_row_does_not_reject_other_users(tmp_path):
+    logs = LogService(str(tmp_path), 'bot')
+    try:
+        await logs.db_execute("""CREATE TRIGGER stop_bad BEFORE INSERT ON track_overflow
+            WHEN NEW.uid='bad' BEGIN SELECT RAISE(ABORT,'rejected'); END""")
+        results = await asyncio.gather(*(logs.write_track_overflow(_spill_ops(uid))
+                                         for uid in ('first', 'bad', 'last')), return_exceptions=True)
+        assert results[0] == results[2] == 1
+        assert isinstance(results[1], sqlite3.IntegrityError)
+        assert await logs.read_track_overflow(count=True) == 2
+        assert await logs.db_fetch_value('SELECT sum(revision) FROM track_overflow') == 2
+    finally:
+        await logs.shutdown()
+
+
+async def test_shutdown_waits_for_accepted_spill_even_if_all_callers_cancel(tmp_path):
+    logs = LogService(str(tmp_path), 'bot')
+    tasks = [asyncio.create_task(logs.write_track_overflow(_spill_ops(str(i)))) for i in range(12)]
+    await asyncio.sleep(0)
+    for task in tasks:
+        task.cancel()
+    await asyncio.wait_for(logs.shutdown(), 3)
+    await asyncio.gather(*tasks, return_exceptions=True)
+    assert logs._track_batch is None and not logs._io_futures
+    with closing(sqlite3.connect(tmp_path / 'bot' / 'data.db')) as db:
+        assert db.execute('SELECT count(*) FROM track_overflow').fetchone()[0] == 12
+    with pytest.raises(RuntimeError, match='关闭'):
+        await logs.write_track_overflow(_spill_ops('late'))

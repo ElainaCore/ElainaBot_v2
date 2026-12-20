@@ -424,3 +424,36 @@ async def test_avatar_pressure_keeps_copies_and_refetches_only_missing_rooms(mon
         assert fetch.call_count == 82
     finally:
         sys.modules.pop('avatar_probe.render_utils', None)
+
+
+async def test_datastore_shutdown_waits_for_both_pools_without_delayed_tasks(modules_dir, tmp_path, monkeypatch):
+    target = tmp_path / 'modules' / 'datastore'
+    shutil.copytree(modules_dir / 'datastore', target, ignore=shutil.ignore_patterns('data', '__pycache__'))
+    manager = ModuleManager(target.parent)
+    manager.discover()
+    monkeypatch.setattr(ModuleContext, 'ensure_config', lambda *a, **kw: {'mysql_enabled': False, 'redis_enabled': False})
+    try:
+        assert await manager.enable('datastore', _skip_deps=True, _persist=False)
+        pools, timers = [], []
+        for kind in ('mysql', 'redis'):
+            mod = importlib.import_module('modules.datastore.' + kind + '.main')
+            pool = SimpleNamespace(close=AsyncMock(), is_available=lambda: True)
+            pools.append((mod, pool))
+            mod._holder.update(sig=mod._sig({}), pool=pool)
+            mod.schedule_close()
+            timer = mod._holder['pending_close']
+            assert await mod.get_pool({}, Mock()) is pool
+            await asyncio.gather(timer, return_exceptions=True)
+            pool.close.assert_not_awaited()
+            mod.schedule_close()
+            timers.append(mod._holder['pending_close'])
+            mod.schedule_close()
+            assert mod._holder['pending_close'] is timers[-1]
+        await manager.shutdown()
+        await manager.shutdown()
+        assert all(t.done() for t in timers)
+        for mod, pool in pools:
+            pool.close.assert_awaited_once()
+            assert mod._holder == {'pool': None, 'pending_close': None, 'sig': None}
+    finally:
+        ModuleManager._forget_imports('datastore')
