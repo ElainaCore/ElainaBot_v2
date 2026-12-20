@@ -1,8 +1,10 @@
 """QQ 消息、事件及 OpenAPI 失败路径。只使用模拟响应和临时 SQLite 库。"""
 
 import json
+import runpy
+import sys
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
@@ -52,6 +54,46 @@ def event(sender, name='C2C_MESSAGE_CREATE', **body):
 
 def payloads(sender):
     return [call.kwargs['json'] for call in sender._client.request.await_args_list]
+
+
+@pytest.fixture
+def dm_handler(monkeypatch):
+    from core.plugin import decorators
+
+    monkeypatch.setattr(decorators, '_pending_handlers', [])
+    monkeypatch.setattr(decorators, '_pending_on_load', [])
+    # 插件加载测试可能已将 plugins 包绑定到临时目录。
+    with patch.dict(sys.modules):
+        sys.modules.pop('plugins', None)
+        runpy.run_module('plugins.system.app.admin')
+    return next(h for h in decorators._pending_handlers if h['func'].__name__ == 'send_dm')
+
+
+@pytest.mark.parametrize(('raw', 'expected'), [
+    ('dm你好', '你好'),
+    ('dm<@other> 你好', '<@other> 你好'),
+    ('dm按钮[(确认,ok)]', '❌ 消息内容不能为空\n💡 使用格式：dm+消息内容'),
+])
+async def test_dm_does_not_mention_sender(sender, dm_handler, raw, expected):
+    source = event(sender, id='message', author={'user_openid': 'user'}, content=raw)
+    await dm_handler['func'](source, dm_handler['compiled'].match(source.content))
+    body, = payloads(sender)
+    assert body['markdown']['content'] == expected
+
+
+@pytest.mark.parametrize('formula', [
+    r'$$\textcolor{#FF0000}{纯红色}$$',
+    r'$\rotatebox{30}{\text{甲}}\neq\tau$',
+    r'\(\times\) 与 \[\rightleftarrows\]',
+    r'\begin{aligned}\text{甲}\\' '\n' r'\text{乙}\end{aligned} \ref{例}',
+])
+async def test_dm_preserves_latex_and_decodes_surrounding_text(sender, dm_handler, formula):
+    raw = r'dm前文\n' + formula + r'\t后文\r\\末尾\\n续行按钮[(确认,ok)]'
+    source = event(sender, id='message', author={'user_openid': 'user'}, content=raw)
+    await dm_handler['func'](source, dm_handler['compiled'].match(source.content))
+    body, = payloads(sender)
+    assert body['markdown']['content'] == f'前文\n{formula}\t后文\r\\末尾\\\n续行'
+    assert body['keyboard']['content']['rows'][0]['buttons'][0]['action']['data'] == 'ok'
 
 
 @pytest.mark.parametrize('field', ['prompt_buttons', 'prompt_keyboard'])
