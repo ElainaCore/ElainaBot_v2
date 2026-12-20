@@ -747,10 +747,10 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
             written = 0
             for offset in range(0, len(ids), 900):
                 page = ids[offset:offset + 900]
-                marks = ','.join('?' for _ in page)
                 existing = conn.execute(
-                    f'SELECT user_id,last_active,member_role,extra FROM group_members '
-                    f'WHERE group_id=? AND user_id IN ({marks})', (group_id, *page),
+                    'SELECT user_id, last_active, member_role, extra FROM group_members '
+                    'WHERE group_id=? AND user_id IN (SELECT value FROM json_each(?))',
+                    (group_id, json.dumps(page, ensure_ascii=False)),
                 )
                 rows = merge_member_page_rows(group_id, {uid: updates[uid] for uid in page}, existing)
                 conn.executemany(self._MEMBER_SET_SQL, rows)
