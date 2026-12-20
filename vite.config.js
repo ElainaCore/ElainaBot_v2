@@ -1,8 +1,29 @@
+import { readFileSync, unlinkSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { gzipSync } from 'node:zlib'
 import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
 
+// 面板服务按原 URL 返回 gzip 或解压后的内容。独立静态部署用 --mode static。
+function compressPanelAssets() {
+  return {
+    name: 'compress-panel-assets',
+    apply: (_, env) => env.command === 'build' && env.mode !== 'static',
+    writeBundle({ dir }, bundle) {
+      for (const name of Object.keys(bundle)) {
+        if (!/^assets\/.+\.(js|css)$/.test(name) || name === 'assets/index.js') continue
+        const path = join(dir, name)
+        const data = readFileSync(path)
+        if (data.length < 128 * 1024) continue
+        writeFileSync(path + '.gz', gzipSync(data, { level: 9 }))
+        unlinkSync(path)
+      }
+    }
+  }
+}
+
 export default defineConfig({
-  plugins: [vue()],
+  plugins: [vue(), compressPanelAssets()],
   base: '/web/',
   worker: {
     plugins: () => [{
