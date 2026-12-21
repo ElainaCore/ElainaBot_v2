@@ -7,7 +7,6 @@ import { SVG } from '@mathjax/src/js/output/svg.js'
 import { MessagePadded } from './messageTexBoxes'
 import { MessageColors } from './messageTexColors'
 import './messageTexCommands'
-import { renderTikz } from './messageTikz'
 import { MathJaxTexFont } from '@mathjax/mathjax-tex-font/js/svg.js'
 import { MathJaxBbmFontExtension } from '@mathjax/mathjax-bbm-font-extension/js/svg.js'
 import { MathJaxBboldxFontExtension } from '@mathjax/mathjax-bboldx-font-extension/js/svg.js'
@@ -75,10 +74,6 @@ export function typesetMessageLatex(elements) {
   for (const element of elements) {
     const source = element.dataset.messageLatex
     const display = element.classList.contains('md-latex-display')
-    if (/^\s*\\(?:begin\s*\{(?:tikzpicture|tikzcd|circuitikz|axis|semilogxaxis|semilogyaxis|loglogaxis|polaraxis)\}|tikz\b|usetikzlibrary\b|usepgfplotslibrary\b)/.test(source)) {
-      renderTikz(element, source)
-      continue
-    }
     try {
       const output = latex.convert(source, {
         display,

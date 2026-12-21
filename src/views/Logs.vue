@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed, watch, onMounted, onUnmounted, nextTick } from 'vue'
+import { ref, shallowRef, computed, watch, onMounted, onUnmounted, nextTick } from 'vue'
 import { useAppStore } from '../stores/app'
 import { on, off } from '../utils/ws'
 import axios from '../utils/axios'
@@ -14,7 +14,9 @@ const TABS = [
 ]
 const tab = ref('message')
 const autoScroll = ref(true)
-const messages = ref([]), framework = ref([]), errors = ref([]), lifecycle = ref([]), logins = ref([]), consoles = ref([])
+// 日志条目写入后只读，以整个批次更新，避免为每行及其上下文创建响应式代理。
+const messages = shallowRef([]), framework = shallowRef([]), errors = shallowRef([])
+const lifecycle = shallowRef([]), logins = shallowRef([]), consoles = shallowRef([])
 const logContainer = ref(null)
 const expandedRaw = ref({})
 const expandedErr = ref({})
@@ -131,13 +133,25 @@ let pendingLogs = []
 let flushTimer = null
 function flushLogs() {
   flushTimer = null
-  const batch = pendingLogs
-  pendingLogs = []
-  for (const { type, entry } of batch) {
-    const arr = logTargets[type]
-    arr.value.push(withId(entry))
-    if (arr.value.length > MAX) arr.value.splice(0, arr.value.length - MAX)
+  const batches = new Map()
+  for (const { type, entry } of pendingLogs) {
+    const target = logTargets[type]
+    if (!batches.has(target)) batches.set(target, [])
+    batches.get(target).push(withId(entry))
   }
+  pendingLogs = []
+  for (const [target, batch] of batches) {
+    replaceLogs(target, target.value.concat(batch))
+  }
+}
+function replaceLogs(target, rows) {
+  for (let i = 0; i < rows.length - MAX; i++) {
+    const id = rows[i]._id
+    delete expandedMsg.value[id]
+    delete expandedRaw.value[id]
+    delete expandedErr.value[id]
+  }
+  target.value = rows.length > MAX ? rows.slice(-MAX) : rows
 }
 function pushLog(type, entry) {
   if (!logTargets[type]) return
@@ -151,7 +165,7 @@ function clearAll() { messages.value = []; framework.value = []; errors.value = 
 function setInitial(target, rows, startId) {
   if (!rows) return
   const live = target.value.filter(e => e._id > startId)
-  target.value = [...trim(rows), ...live].slice(-MAX)
+  replaceLogs(target, [...trim(rows), ...live])
 }
 async function fetchRecent(type) {
   const startId = seq

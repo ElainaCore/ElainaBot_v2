@@ -263,6 +263,14 @@ const directionOptions = [
   { value: 'received', label: '收到' },
   { value: 'sent', label: '发出' }
 ]
+const latexTool = {
+  label: '插入 LaTeX 公式',
+  title: '插入 LaTeX 公式（Shift + 点击插入独立公式）',
+  symbol: '∑',
+  sample: 'E=mc^2',
+  prefix: '$',
+  suffix: '$'
+}
 const markdownTools = [
   { label: '加粗', symbol: 'B', prefix: '**', suffix: '**', sample: '加粗文字', class: 'tool-bold' },
   { label: '斜体', symbol: 'I', prefix: '*', suffix: '*', sample: '斜体文字', class: 'tool-italic' },
@@ -277,7 +285,8 @@ const markdownTools = [
     prefix: '![',
     suffix: '](https://example.com/image.png)',
     sample: '图片描述'
-  }
+  },
+  latexTool
 ]
 const visibleMessages = computed(() => {
   const query = messageSearch.value.trim().toLocaleLowerCase()
@@ -433,17 +442,29 @@ async function toggleSearch() {
     searchRef.value?.focus()
   } else messageSearch.value = ''
 }
-async function insertMarkdown(tool) {
+async function insertMarkdown(tool, shiftKey) {
   showPreview.value = false
   await nextTick()
   const editor = editorRef.value
   if (!editor) return
   const start = editor.selectionStart,
     end = editor.selectionEnd
-  const selection = msgText.value.slice(start, end) || tool.sample
-  const prefix = (tool.block && start > 0 && msgText.value[start - 1] !== '\n' ? '\n' : '') + tool.prefix
-  msgText.value =
-    msgText.value.slice(0, start) + prefix + selection + (tool.suffix || '') + msgText.value.slice(end)
+  const text = msgText.value
+  const selection = text.slice(start, end) || tool.sample
+  let { prefix, suffix = '', block } = tool
+  if (tool === latexTool) {
+    if (shiftKey || selection.includes('\n')) {
+      block = true
+      prefix = '$$\n'
+      suffix = '\n$$' + (end < text.length && text[end] !== '\n' ? '\n' : '')
+    } else if (/^\s|\s$/.test(selection) || text[start - 1] === '$' || /[\d$]/.test(text[end] || '')) {
+      // 单美元符号紧贴空白、数字或相邻公式时无法正确分隔。
+      prefix = '\\('
+      suffix = '\\)'
+    }
+  }
+  if (block && start > 0 && text[start - 1] !== '\n') prefix = '\n' + prefix
+  msgText.value = text.slice(0, start) + prefix + selection + suffix + text.slice(end)
   await nextTick()
   editor.focus()
   editor.setSelectionRange(start + prefix.length, start + prefix.length + selection.length)
@@ -2589,12 +2610,12 @@ onUnmounted(() => {
                           v-for="tool in markdownTools"
                           :key="tool.label"
                           type="button"
-                          :title="tool.label"
+                          :title="tool.title || tool.label"
                           :aria-label="tool.label"
                           :disabled="sending"
                           :class="tool.class"
                           @mousedown.prevent
-                          @click="insertMarkdown(tool)"
+                          @click="insertMarkdown(tool, $event.shiftKey)"
                         >
                           <SvgIcon v-if="tool.icon" :name="tool.icon" :size="15" />
                           <span v-else>{{ tool.symbol }}</span>

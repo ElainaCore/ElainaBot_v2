@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onUnmounted, ref, watchEffect } from 'vue'
 import { renderMessageMarkdown, safeResourceUrl } from '../../utils/messageMarkdown'
+import { isTikz, renderTikzBatch } from '../../utils/messageTikz'
 import { copyText } from '../../utils/clipboard'
 
 const props = defineProps({
@@ -17,11 +18,24 @@ watchEffect((onCleanup) => {
   if (!html.value.includes(' data-message-latex=')) return
   const formulas = contentRoot.value?.querySelectorAll('[data-message-latex]')
   if (!formulas?.length) return
+  const math = [], diagrams = []
+  for (const element of formulas) {
+    const group = isTikz(element.dataset.messageLatex) ? diagrams : math
+    group.push(element)
+  }
+  const release = diagrams.length ? renderTikzBatch(diagrams) : null
   let active = true
-  onCleanup(() => { active = false })
+  onCleanup(() => {
+    active = false
+    release?.()
+  })
+  if (!math.length) {
+    emit('media-load')
+    return
+  }
   import('../../utils/messageLatex').then(({ typesetMessageLatex }) => {
     if (!active) return
-    typesetMessageLatex(formulas)
+    typesetMessageLatex(math)
     emit('media-load')
   }).catch(() => {
     // Leave the original LaTeX visible if the renderer could not be loaded.

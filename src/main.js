@@ -2,10 +2,9 @@ import { createApp } from 'vue'
 import { createPinia } from 'pinia'
 import {
   create,
-  NAvatar, NButton, NCard, NConfigProvider, NDataTable, NDescriptions, NDescriptionsItem,
-  NDialogProvider, NEmpty, NForm, NFormItem, NInput, NMessageProvider, NModal,
-  NNotificationProvider, NPagination, NPopconfirm, NPopover, NRadioButton, NRadioGroup,
-  NSpin, NSwitch, NTag, NText, NTooltip, NTree,
+  NAvatar, NButton, NCard, NConfigProvider, NDescriptions, NDescriptionsItem,
+  NDialogProvider, NEmpty, NInput, NMessageProvider, NModal, NNotificationProvider,
+  NPopover, NSpin, NSwitch, NTag, NText,
 } from 'naive-ui'
 import './assets/global.css'
 import './assets/design.css'
@@ -20,10 +19,9 @@ app.use(createPinia())
 app.use(router)
 app.use(create({
   components: [
-    NAvatar, NButton, NCard, NConfigProvider, NDataTable, NDescriptions, NDescriptionsItem,
-    NDialogProvider, NEmpty, NForm, NFormItem, NInput, NMessageProvider, NModal,
-    NNotificationProvider, NPagination, NPopconfirm, NPopover, NRadioButton, NRadioGroup,
-    NSpin, NSwitch, NTag, NText, NTooltip, NTree,
+    NAvatar, NButton, NCard, NConfigProvider, NDescriptions, NDescriptionsItem,
+    NDialogProvider, NEmpty, NInput, NMessageProvider, NModal, NNotificationProvider,
+    NPopover, NSpin, NSwitch, NTag, NText,
   ],
 }))
 app.mount('#app')

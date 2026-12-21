@@ -3,8 +3,29 @@ import DOMPurify from 'dompurify'
 let worker
 let idleTimer
 let queue = Promise.resolve()
+let activeBatches = 0
+let cancelDraw
+
+export function isTikz(source) {
+  return /^\s*\\(?:begin\s*\{(?:tikzpicture|tikzcd|circuitikz|axis|semilogxaxis|semilogyaxis|loglogaxis|polaraxis)\}|tikz\b|usetikzlibrary\b|usepgfplotslibrary\b)/.test(source)
+}
+
+// 同一轮 DOM 更新可能同时卸载和挂载多条消息，最后一处预览消失后才回收。
+export function renderTikzBatch(elements) {
+  activeBatches++
+  for (const element of elements) renderTikz(element, element.dataset.messageLatex)
+  return () => {
+    activeBatches--
+    if (!activeBatches) queueMicrotask(() => {
+      if (activeBatches) return
+      cancelDraw?.()
+      stopWorker()
+    })
+  }
+}
 
 function stopWorker() {
+  clearTimeout(idleTimer)
   worker?.terminate()
   worker = null
 }
@@ -14,14 +35,17 @@ function draw(source) {
   worker ??= new Worker(new URL('./messageTikz.worker.js', import.meta.url), { type: 'module' })
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => fail('TikZ 绘图超时'), 6000)
+    cancelDraw = () => fail('绘图已取消')
     function fail(message) {
       clearTimeout(timer)
+      cancelDraw = null
       stopWorker()
       reject(new Error(message))
     }
     worker.onerror = () => fail('TikZ 绘图引擎加载失败')
     worker.onmessage = ({ data }) => {
       clearTimeout(timer)
+      cancelDraw = null
       worker.onmessage = worker.onerror = null
       idleTimer = setTimeout(stopWorker, 30000)
       if (data.error) reject(new Error(data.error))
@@ -32,7 +56,7 @@ function draw(source) {
 }
 
 // 整页只启动一个绘图线程。消息滚出虚拟列表或草稿已修改时跳过失效任务。
-export function renderTikz(element, source) {
+function renderTikz(element, source) {
   queue = queue.then(async () => {
     if (!element.isConnected) return
     const svg = await draw(source)
@@ -54,6 +78,7 @@ export function renderTikz(element, source) {
     element.classList.add('md-latex-rendered')
     element.dispatchEvent(new Event('load'))
   }).catch(error => {
+    if (!element.isConnected) return
     element.title = error.message || 'TikZ 绘图失败'
     element.classList.add('md-latex-error')
   })

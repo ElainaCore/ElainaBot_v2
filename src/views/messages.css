@@ -1205,7 +1205,7 @@
 .format-toolbar {
   display: flex;
   align-items: center;
-  flex-shrink: 0;
+  min-width: 0;
   gap: 1px;
   color: var(--text2);
 }
@@ -1290,6 +1290,9 @@
   align-items: center;
   gap: 8px;
   min-width: 0;
+}
+.composer-footer-right {
+  flex-shrink: 0;
 }
 .character-count {
   color: var(--message-muted);
@@ -2376,6 +2379,16 @@
   }
   .header-divider,
   .conversation-actions .desktop-action {
+    display: none;
+  }
+}
+@container conversation (max-width: 580px) {
+  .keyboard-hint {
+    display: none;
+  }
+}
+@container conversation (max-width: 410px) {
+  .format-toolbar ~ .character-count {
     display: none;
   }
 }
