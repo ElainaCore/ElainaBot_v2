@@ -13,17 +13,24 @@ import './qqdash.css'
 import './official-dashboard.css'
 import './dashboard-overrides.css'
 import './dark-theme.css'
+import './management.css'
 import MenuCommandSettings from './MenuCommandSettings.vue'
 import ServiceGuide from './ServiceGuide.vue'
+import AdminApproval from './AdminApproval.vue'
+import AccountAdmin from './AccountAdmin.vue'
+import AccountClosure from './AccountClosure.vue'
+import ServiceScopeSwitch from './ServiceScopeSwitch.vue'
+import DeveloperAccess from './DeveloperAccess.vue'
+import AdvancedSettings from './AdvancedSettings.vue'
+import GroupWhitelist from './GroupWhitelist.vue'
 import FeatureImages from './FeatureImages.vue'
 import GroupAdminSettings from './GroupAdminSettings.vue'
 import NotifyCenter from './NotifyCenter.vue'
 
 const themeStore = useThemeStore()
 const UID = 'web_user'
-const HELPER_QR_URL = 'https://qq-ai.cdn-go.cn/web/neon/-/21fea1a6/q.qq.com_qqbot_dashboard/assets/qq-platform-assistant-qr.png'
+
 const BOT_LIST_ART = 'https://qq-ai.cdn-go.cn/web/neon/-/aacd6e8b/q.qq.com_qqbot_dashboard/assets/'
-const showHelperQR = ref(false)
 
 /* ── 鉴权状态 ── */
 const status = reactive({
@@ -240,6 +247,23 @@ async function handleScanAction(action) {
 }
 
 /* ── 通用 v2 代理 ── */
+const approval = ref(null)
+async function managedRequest(path, payload) {
+  const appid = cur.appid
+  let scene = 0
+  if (path.endsWith('/union_app/modify') || path.endsWith('/union_app/unbind')) scene = 12
+  else if (path.endsWith('/usage_scope/modify') || payload.set_dev_filter?.set_search_config ||
+    payload.group_admin_action?.admin_scope === 2) scene = 10
+  else if (path.endsWith('/info/modify') && (payload.filter?.name || payload.filter?.avatar || payload.filter?.desc)) scene = 11
+  if (scene && String(payload.bot_appid) !== appid) throw new Error('机器人已切换，请重新操作')
+  if (scene && Number(status.userType) !== 1) {
+    const req_head = await approval.value.verify(scene)
+    if (appid !== cur.appid || view.value !== 'manage') throw new Error('机器人已切换，请重新操作')
+    payload = { ...payload, req_head }
+  }
+  return v2(path, payload)
+}
+
 async function v2(path, payload, method = 'POST', params) {
   const { data } = await axios.post('/api/openapi/v2/proxy', { user_id: UID, path, payload, method, params })
   if (data.relogin === true) {
@@ -249,10 +273,12 @@ async function v2(path, payload, method = 'POST', params) {
     await loadStatus()
   }
   const r = data || {}
-  const code = [r.code, r.ret, r.retcode, r.common?.code, r.common?.retcode, r.res?.ret]
-    .find(v => typeof v === 'number')
+  const codes = [r.code, r.ret, r.retcode, r.common?.code, r.common?.retcode, r.res?.ret]
+  if (path.endsWith('_auth')) codes.push(r.data?.retcode, r.data?.code)
+  const code = codes
+    .find(v => typeof v === 'number' && v !== 0)
   if (r.success === false || code) {
-    const error = new Error(r.message || r.msg || r.common?.msg || r.res?.msg || (code ? `code=${code}` : '请求失败'))
+    const error = new Error(r.message || r.msg || r.common?.msg || r.data?.msg || r.data?.message || r.res?.msg || (code ? `code=${code}` : '请求失败'))
     if (code) error.platformCode = code
     throw error
   }
@@ -407,6 +433,7 @@ async function loadBots() {
     createRemain.value = r.create_remain ?? 0
     bots.value = list.map((b, i) => ({
       appid: b.bot_appid === undefined ? '' : String(b.bot_appid),
+      display_robot_avatar: b.display_robot_avatar,
       name: b.bot_name || '',
       avatar: b.bot_avatar || '',
       desc: b.bot_desc || '',
@@ -444,10 +471,9 @@ const detailLoading = ref(false)
 const baseInfo = reactive({ name: '', desc: '', avatar: '', uin: '' })
 const developerInfo = reactive({ developerId: '', subjectName: '', subjectType: 0, adminUin: '', adminNickName: '' })
 const privateProto = reactive({ status: 0, url: '', effectiveDate: '', email: '' })
-const isCertified = computed(() => [1, 2].includes(developerInfo.subjectType))
+const isCertified = computed(() => [1, 2, 3].includes(developerInfo.subjectType))
 const certificationDescription = computed(() => {
-  if (developerInfo.subjectType === 2) return '当前主体为企业认证，可开放好友（私聊）、群聊、频道全部场景。'
-  if (developerInfo.subjectType === 1) return ''
+  if (isCertified.value) return ''
   return '未认证账号状态下的机器人，仅限账号管理员使用，无法提供公开服务。'
 })
 const editor = reactive({
@@ -533,6 +559,19 @@ function openBot(b) {
     secretResetDialog.value = false
   }
   Object.assign(cur, b)
+  Object.assign(baseInfo, {name:b.name, avatar:b.avatar, desc:b.desc, uin:b.uin})
+  coverInfo.value = {}
+  featurePreview.value = {}
+  unread.value = 0
+  avatarVisible.value = Boolean(b.display_robot_avatar)
+  showAdminGroups.value = false
+  Object.assign(developerInfo, { adminUin:'', adminNickName:'', subjectType:0, subjectName:'' })
+  assistantMembers.value = []
+  assistantState.error = ''
+  dev.loaded = false
+  dev.error = ''
+  Object.assign(dev, { ips:[], testers:[], sensitiveUsers:[], sensitiveGroups:[], helperFriend:null })
+  scope.loaded = false
   createdSecret.value = ''
   showNotifications.value = false
   view.value = 'manage'
@@ -553,7 +592,10 @@ function switchBot(b) {
   openBotCard(b)
 }
 
+const managePage = ref(null)
 function selectSec(k) {
+  const scroll = managePage.value?.closest('.content')
+  if (scroll) scroll.scrollTop = 0
   activeSec.value = k
   activeSub.value = ''
   loadSection()
@@ -565,17 +607,23 @@ async function loadSection() {
   else if (k === 'usage-scope') await loadScope()
   else if (k === 'data-details') await loadAllReports()
   else if (k === 'dev-settings') await loadDevSettings()
-  else if (k === 'advanced') { await loadDevSettings(); await loadFeaturePreview() }
+  else if (k === 'advanced') await loadDevSettings()
 }
 
 async function loadAccount() {
+  const appid = cur.appid
   detailLoading.value = true
   try {
     const r = await v2('/cgi-bin/v2/info/query', {
       bot_appid: Number(cur.appid),
-      filter: { base_info: 1, private_proto: 1, developer_info: 1, online_state: 1 },
+      filter: { base_info: 1, private_proto: 1, developer_info: 1, online_state: 1, feedback_unread: 1, card_background: 1, background_image: 1 },
     })
+    if (appid !== cur.appid) return
     const bi = r.base_info || {}
+    coverInfo.value = r.card_background_info || {}
+    featurePreview.value = bi.preview_medias_info || {}
+    avatarVisible.value = Boolean(bi.display_robot_avatar ?? cur.display_robot_avatar)
+    unread.value = Number(r.feedback_unread_total || 0)
     baseInfo.name = bi.bot_name || cur.name
     baseInfo.desc = bi.bot_desc || ''
     baseInfo.avatar = bi.bot_avatar || ''
@@ -592,9 +640,9 @@ async function loadAccount() {
     const di = r.developer_info || {}
     developerInfo.developerId = di.developer_id || status.developerId
     developerInfo.subjectName = status.subjectName
-    developerInfo.subjectType = di.subject_type ?? status.subjectType
-    developerInfo.adminUin = di.admin_uin === undefined ? '' : String(di.admin_uin)
-    developerInfo.adminNickName = di.admin_nick_name || ''
+    developerInfo.subjectType = Number(di.subject_type ?? status.subjectType)
+    developerInfo.adminUin = String(di.admin_uin || (Number(status.userType) === 1 ? status.uin : '') || '')
+    developerInfo.adminNickName = decodeNickname(di.admin_nick_name) || (String(status.uin) === developerInfo.adminUin ? status.userName : '')
     const pp = r.private_proto || {}
     privateProto.status = pp.status ?? 0
     privateProto.url = pp.private_proto_url || ''
@@ -602,112 +650,33 @@ async function loadAccount() {
     privateProto.email = pp.private_proto_template?.email || ''
     await loadAssistantMembers()
   } catch (e) { pushToast(e.message) }
-  detailLoading.value = false
+  if (appid === cur.appid) detailLoading.value = false
 }
 
-const ASSISTANT_ROLE_OPTIONS = [
-  { key: 'ops', id: 5001, label: '运营权限' },
-  { key: 'dev', id: 5002, label: '开发权限' },
-]
 const assistantMembers = ref([])
 const assistantState = reactive({ loading: false, error: '' })
-const showAssistantManager = ref(false)
-const assistantDialog = reactive({ visible: false, uin: '', note: '', roles: ['dev'], saving: false })
-const assistantRoleDialog = reactive({ visible: false, member: null, roles: [], saving: false })
-
-function assistantHeader() {
-  return { sub_platform_id: 1904619620, appid: Number(cur.appid) }
-}
-
-function normalizeAssistant(profile) {
-  const roles = (profile.roles || []).map(role => Number(role) === 5002 ? 'dev' : Number(role) === 5001 ? 'ops' : '').filter(Boolean)
-  return {
-    uin: String(profile.uin || ''),
-    name: profile.nickname || 'QQ 用户',
-    avatar: profile.avatar_url || '',
-    roles,
-  }
-}
-
+let assistantLoad = 0
 async function loadAssistantMembers() {
+  const appid = cur.appid
+  const seq = ++assistantLoad
   assistantState.loading = true
   assistantState.error = ''
   try {
-    const result = await v2('/bopen/v2/member/getlist', { header: assistantHeader() })
-    assistantMembers.value = (result.profiles || []).map(normalizeAssistant).filter(member => member.uin)
+    const result = await v2('/bopen/v2/member/getlist', { header:{ sub_platform_id:1904619620, appid:Number(appid) } })
+    if (seq !== assistantLoad || appid !== cur.appid) return
+    assistantMembers.value = (result.profiles || []).map(p => {
+      const roleIds = (p.roles || []).map(Number).filter(id => id===5002 || id===5001)
+      return {
+        uin:String(p.uin || ''), name:p.remark?.trim() || p.nickname || 'QQ 用户', avatar:p.avatar_url || '',
+        roleIds, roles:roleIds.map(id=>id===5002 ? 'dev' : 'ops'),
+      }
+    }).filter(member=>member.uin)
   } catch (e) {
-    assistantMembers.value = []
-    assistantState.error = e.message || '协助者列表加载失败'
+    if (seq !== assistantLoad || appid !== cur.appid) return
+    assistantState.error = e.message || '协作者列表加载失败'
+  } finally {
+    if (seq === assistantLoad) assistantState.loading = false
   }
-  assistantState.loading = false
-}
-
-function openAssistantDialog() {
-  assistantDialog.uin = ''
-  assistantDialog.note = ''
-  assistantDialog.roles = ['dev']
-  assistantDialog.visible = true
-}
-
-async function addAssistant() {
-  const uin = assistantDialog.uin.trim()
-  if (!/^\d{5,11}$/.test(uin)) return pushToast('QQ 号需为 5~11 位纯数字')
-  if (!assistantDialog.roles.length) return pushToast('请至少选择一种协助权限')
-  assistantDialog.saving = true
-  try {
-    await v2('/bopen/v2/member/add', {
-      id: { uin },
-      roles: assistantDialog.roles.map(key => ASSISTANT_ROLE_OPTIONS.find(role => role.key === key)?.id).filter(Boolean),
-      header: assistantHeader(),
-    })
-    assistantDialog.visible = false
-    pushToast('已添加协助者')
-    await loadAssistantMembers()
-  } catch (e) { pushToast(e.message) }
-  assistantDialog.saving = false
-}
-
-function openAssistantRoleDialog(member) {
-  assistantRoleDialog.member = member
-  assistantRoleDialog.roles = [...member.roles]
-  assistantRoleDialog.visible = true
-}
-
-async function saveAssistantRoles() {
-  const member = assistantRoleDialog.member
-  if (!member || !assistantRoleDialog.roles.length) return pushToast('请至少保留一种协助权限')
-  assistantRoleDialog.saving = true
-  const before = new Set(member.roles)
-  const after = new Set(assistantRoleDialog.roles)
-  const add = [...after].filter(role => !before.has(role))
-  const remove = [...before].filter(role => !after.has(role))
-  const tasks = []
-  if (add.length) tasks.push(v2('/bopen/v2/role/add', {
-    id: { uin: member.uin },
-    roles: add.map(key => ASSISTANT_ROLE_OPTIONS.find(role => role.key === key)?.id).filter(Boolean),
-    header: assistantHeader(),
-  }))
-  if (remove.length) tasks.push(v2('/bopen/v2/role/delete', {
-    id: { uin: member.uin },
-    roles: remove.map(key => ASSISTANT_ROLE_OPTIONS.find(role => role.key === key)?.id).filter(Boolean),
-    header: assistantHeader(),
-  }))
-  try {
-    await Promise.all(tasks)
-    assistantRoleDialog.visible = false
-    pushToast('协助者权限已更新')
-    await loadAssistantMembers()
-  } catch (e) { pushToast(e.message) }
-  assistantRoleDialog.saving = false
-}
-
-async function removeAssistant(member) {
-  if (!confirm(`确认移除协助者 ${member.name}（${member.uin}）？`)) return
-  try {
-    await v2('/bopen/v2/member/del', { id: { uin: member.uin }, header: assistantHeader() })
-    pushToast('已移除协助者')
-    await loadAssistantMembers()
-  } catch (e) { pushToast(e.message) }
 }
 
 const editorInput = ref(null)
@@ -729,7 +698,7 @@ async function submitBotEditor() {
   }
   editor.loading = true
   try {
-    await v2('/cgi-bin/v2/info/modify', {
+    await managedRequest('/cgi-bin/v2/info/modify', {
       bot_appid: Number(cur.appid),
       filter: { name: field === 'name' ? 1 : 0, avatar: 0, desc: field === 'desc' ? 1 : 0 },
       name: field === 'name' ? value : '',
@@ -913,7 +882,7 @@ async function submitAvatar() {
       createDraft.avatarChanged = true
       closeAvatarEditor()
     } else {
-      await v2('/cgi-bin/v2/info/modify', {
+      await managedRequest('/cgi-bin/v2/info/modify', {
         bot_appid: Number(cur.appid),
         filter: { name: 0, avatar: 1, desc: 0 },
         name: '',
@@ -954,6 +923,12 @@ async function updatePrivateProtocol() {
   privacyDialog.loading = false
 }
 
+async function afterClosure(quick) {
+  backToList()
+  pushToast(quick ? '机器人已删除' : '已提交注销申请')
+  await loadBots()
+}
+
 async function recoverBot(bot) {
   if (isMember.value) return
   try {
@@ -976,31 +951,22 @@ const scope = reactive({
   allowChannel: false,
   friendRange: 'all',
   searchable: false,
-  friendInfos: [],
   adminGroups: [],
-  adminPermissionTarget: 'all',
   allGroupSwitches: {},
   whitelistGroupSwitches: {},
   loaded: false,
 })
-const GROUP_PERMISSION_ITEMS = [
-  { id: 101, label: '进群申请管理', description: '处理机器人加入群聊的申请' },
-  { id: 104, label: '群黑名单管理', description: '管理群聊黑名单' },
-  { id: 201, label: '发言管理', description: '禁言或解除禁言群成员' },
-  { id: 202, label: '撤回消息', description: '撤回群成员发送的消息' },
-  { id: 203, label: '@全体成员', description: '在群聊中提醒全体成员' },
-  { id: 102, label: '移除群成员', description: '将成员移出群聊' },
-]
-const groupPicker = reactive({ visible: false, loading: false, purpose: 'admin', groups: [], saving: false })
-const groupPermissionSaving = ref(false)
-const authExpanded = ref(false)
+
 async function loadScope() {
+  const appid = cur.appid
+  scope.loaded = false
   detailLoading.value = true
   try {
     const r = await v2('/cgi-bin/v2/bot_scope_manager/scope_cfg/query', {
       bot_appid: Number(cur.appid),
       query_filter: { scope_config: 1, white_list: 1, search_config: 1, group_admin_config: 1 },
     })
+    if (cur.appid !== appid) return
     const f = r.friend_scope_config || {}
     const g = r.group_scope_config || {}
     const c = r.channel_scope_config || {}
@@ -1011,22 +977,19 @@ async function loadScope() {
     scope.allowGroup = (g.allow_be_added_to_group || 0) === 2
     scope.allowChannel = (c.allow_be_added_to_channel || 0) === 2
     scope.searchable = Number(search.bot_search_status || 0) === 1
-    scope.friendInfos = (r.friend_infos || []).map(item => ({
-      uin: item.uin === undefined ? '' : String(item.uin),
-      name: decodeNickname(item.nick_name),
-    }))
     const whitelistRules = admin.whitelist_groups || []
-    scope.allGroupSwitches = groupSwitchMap(admin.switches?.length ? admin.switches : [101, 201, 202, 203].map(switch_id => ({ switch_id, current_value: 1 })))
-    const whiteSwitches = whitelistRules.flatMap(rule => Array.isArray(rule.switches) ? rule.switches : [])
-    scope.whitelistGroupSwitches = groupSwitchMap(whiteSwitches.length ? whiteSwitches : [101, 102, 201, 202, 203].map(switch_id => ({ switch_id, current_value: 1 })))
+    scope.allGroupSwitches = groupSwitchMap(admin.switches, false)
+    scope.whitelistGroupSwitches = groupSwitchMap(whitelistRules[0]?.switches, true)
+
     scope.adminGroups = normalizeAdminGroups(whitelistRules, r.whitelist_groups_info || {})
     scope.loaded = true
   } catch (e) { pushToast(e.message) }
-  detailLoading.value = false
+  if (appid === cur.appid) detailLoading.value = false
 }
 
-function groupSwitchMap(switches) {
-  const result = Object.fromEntries(GROUP_PERMISSION_ITEMS.map(item => [item.id, false]))
+function groupSwitchMap(switches, whitelist) {
+  const result = { 101:true, 102:whitelist, 201:true, 202:true, 203:true }
+
   for (const item of switches || []) {
     const id = Number(item.switch_id)
     if (Object.prototype.hasOwnProperty.call(result, id)) result[id] = Number(item.current_value || item.default_value) === 1
@@ -1035,7 +998,8 @@ function groupSwitchMap(switches) {
 }
 
 function normalizeAdminGroups(rules, groupInfo) {
-  const ids = [...new Set((rules || []).flatMap(rule => rule.group_ids || []).map(String))]
+  const known = Array.isArray(groupInfo) ? groupInfo.map(g => g.group_id || g.group_code) : Object.keys(groupInfo)
+  const ids = [...new Set([...rules.flatMap(rule => rule.group_ids || []), ...known].filter(Boolean).map(String))]
   return ids.map(id => {
     const info = Array.isArray(groupInfo) ? groupInfo.find(item => String(item.group_id || item.group_code) === id) : groupInfo[id]
     return { id, name: info?.group_name || info?.name || `群 ${id}` }
@@ -1050,7 +1014,7 @@ async function toggleSearchable() {
     return
   }
   try {
-    await v2('/cgi-bin/v2/bot_scope_manager/dev_capability/modify', {
+    await managedRequest('/cgi-bin/v2/bot_scope_manager/dev_capability/modify', {
       bot_appid: Number(cur.appid),
       set_dev_filter: { set_search_config: 1 },
       bot_search_config: { bot_search_status: searchable ? 1 : 2 },
@@ -1060,120 +1024,17 @@ async function toggleSearchable() {
   } catch (e) { pushToast(e.message) }
 }
 
-function setGroupPermissionTarget(target) {
-  scope.adminPermissionTarget = target
+function requirePrivacy() {
+  openPrivateProtocol()
+  pushToast('请先提交并通过隐私协议审核')
 }
 
-function toggleGroupPermission(id) {
-  const target = scope.adminPermissionTarget === 'all' ? scope.allGroupSwitches : scope.whitelistGroupSwitches
-  target[id] = !target[id]
+function addHelper() {
+  return v2('/cgi-bin/v2/bot_dev_setting/helper/add', {})
 }
 
-async function saveGroupPermissions() {
-  const isAll = scope.adminPermissionTarget === 'all'
-  const switches = isAll ? scope.allGroupSwitches : scope.whitelistGroupSwitches
-  groupPermissionSaving.value = true
-  try {
-    await v2('/cgi-bin/v2/bot_scope_manager/dev_capability/modify', {
-      bot_appid: Number(cur.appid),
-      set_dev_filter: { set_group_admin_config: 1 },
-      group_admin_action: {
-        admin_scope: isAll ? 2 : 1,
-        add_group_ids: [],
-        remove_group_ids: [],
-        switches: GROUP_PERMISSION_ITEMS.map(item => ({ switch_id: item.id, current_value: switches[item.id] ? 1 : 2 })),
-      },
-    })
-    pushToast('群管理权限已保存')
-    await loadScope()
-  } catch (e) { pushToast(e.message) }
-  groupPermissionSaving.value = false
-}
-
-async function loadBotGroups() {
-  const groups = []
-  let pagingCookie = ''
-  let hasMore = true
-  let pages = 0
-  while (hasMore && pages < 20) {
-    const r = await v2('/cgi-bin/v2/bot_scope_manager/bot_group_list/query', {
-      bot_appid: Number(cur.appid),
-      paging_cookie: pagingCookie,
-      page_size: 20,
-    })
-    const result = r.groups || r.data?.groups || []
-    groups.push(...result.map(group => ({
-      id: String(group.group_id || group.group_code || ''),
-      name: group.group_name || `群 ${group.group_id || group.group_code || ''}`,
-      inGroup: group.in_group !== false,
-    })).filter(group => group.id))
-    pagingCookie = r.next_paging_cookie || r.paging_cookie || ''
-    hasMore = !!r.has_more && !!pagingCookie
-    pages += 1
-  }
-  return groups
-}
-
-async function openGroupPicker(purpose = 'admin') {
-  groupPicker.visible = true
-  groupPicker.purpose = purpose
-  groupPicker.groups = []
-  groupPicker.loading = true
-  try {
-    groupPicker.groups = (await loadBotGroups()).filter(group => group.inGroup)
-  } catch (e) { pushToast(e.message) }
-  groupPicker.loading = false
-}
-
-function groupAlreadySelected(group) {
-  if (groupPicker.purpose === 'admin') return scope.adminGroups.some(item => item.id === group.id)
-  return dev.sensitiveGroups.some(item => item.groupCode === group.id)
-}
-
-async function selectBotGroup(group) {
-  if (groupAlreadySelected(group) || groupPicker.saving) return
-  groupPicker.saving = true
-  try {
-    if (groupPicker.purpose === 'admin') {
-      if (scope.adminGroups.length >= 20) throw new Error('白名单群最多添加 20 个')
-      await v2('/cgi-bin/v2/bot_scope_manager/dev_capability/modify', {
-        bot_appid: Number(cur.appid),
-        set_dev_filter: { set_group_admin_config: 1 },
-        group_admin_action: { admin_scope: 1, add_group_ids: [Number(group.id)], remove_group_ids: [] },
-      })
-      await loadScope()
-      pushToast('已添加白名单群')
-    } else {
-      await modifySensitiveGroup(group.id, 1, group.name)
-    }
-    groupPicker.visible = false
-  } catch (e) { pushToast(e.message) }
-  groupPicker.saving = false
-}
-
-async function removeAdminGroup(group) {
-  if (!confirm(`确认移除白名单群「${group.name}」？`)) return
-  try {
-    await v2('/cgi-bin/v2/bot_scope_manager/dev_capability/modify', {
-      bot_appid: Number(cur.appid),
-      set_dev_filter: { set_group_admin_config: 1 },
-      group_admin_action: { admin_scope: 1, add_group_ids: [], remove_group_ids: [Number(group.id)] },
-    })
-    pushToast('已移除白名单群')
-    await loadScope()
-  } catch (e) { pushToast(e.message) }
-}
 async function toggleScope(which) {
-  if (!isCertified.value) {
-    pushToast('当前主体未认证，无法开启公开服务范围')
-    return
-  }
-  const currentlyEnabled = which === 'friend' ? scope.allowFriend : which === 'group' ? scope.allowGroup : scope.allowChannel
-  if (!currentlyEnabled && privateProto.status !== 2) {
-    openPrivateProtocol()
-    pushToast('请先提交并通过隐私协议审核')
-    return
-  }
+  const appid = cur.appid
   const payload = { bot_appid: Number(cur.appid), set_scope_filter: { set_friend_scope: 0, set_group_scope: 0, set_channel_scope: 0 } }
   if (which === 'friend') {
     payload.set_scope_filter.set_friend_scope = 1
@@ -1188,55 +1049,23 @@ async function toggleScope(which) {
     payload.set_scope_filter.set_channel_scope = 1
     payload.channel_scope_config = { allow_be_added_to_channel: scope.allowChannel ? 1 : 2 }
   }
-  try {
-    await v2('/cgi-bin/v2/bot_scope_manager/usage_scope/modify', payload)
-    if (which === 'friend') scope.allowFriend = !scope.allowFriend
-    else if (which === 'group') scope.allowGroup = !scope.allowGroup
-    else scope.allowChannel = !scope.allowChannel
-    pushToast('操作成功')
-  } catch (e) { pushToast(e.message) }
+  await managedRequest('/cgi-bin/v2/bot_scope_manager/usage_scope/modify', payload)
+  if (appid !== cur.appid) return
+  if (which === 'friend') scope.allowFriend = !scope.allowFriend
+  else if (which === 'group') scope.allowGroup = !scope.allowGroup
+  else scope.allowChannel = !scope.allowChannel
+  pushToast('操作成功')
 }
 
 function decodeNickname(value) {
   if (!value) return ''
   try {
     const bytes = Uint8Array.from(atob(value), c => c.charCodeAt(0))
-    return new TextDecoder('utf-8').decode(bytes)
+    const decoded = new TextDecoder('utf-8', { fatal:true }).decode(bytes)
+    return /[\x00-\x1F]/.test(decoded) ? value : decoded
   } catch (e) {
     return value
   }
-}
-
-async function addDeveloperTester() {
-  const uin = testerInput.value.trim()
-  if (!/^\d{5,11}$/.test(uin)) {
-    pushToast('QQ 号需为 5~11 位纯数字')
-    return
-  }
-  try {
-    await v2('/cgi-bin/v2/bot_scope_manager/white_list/modify', {
-      bot_appid: Number(cur.appid),
-      whitelist_filter: { set_friend_whitelist: 1 },
-      friend_whitelist: { white_ids: [Number(uin)] },
-    })
-    showAddTester.value = false
-    testerInput.value = ''
-    pushToast('已添加用户')
-    await loadScope()
-  } catch (e) { pushToast(e.message) }
-}
-
-async function removeDeveloperTester(uin) {
-  if (!confirm(`确认移除用户 ${uin}？`)) return
-  try {
-    await v2('/cgi-bin/v2/bot_scope_manager/white_list/modify', {
-      bot_appid: Number(cur.appid),
-      whitelist_filter: { set_friend_whitelist: 2 },
-      friend_whitelist: { white_ids: [Number(uin)] },
-    })
-    pushToast('已删除用户')
-    await loadScope()
-  } catch (e) { pushToast(e.message) }
 }
 
 /* ── 运营数据 ── */
@@ -1376,9 +1205,11 @@ const dev = reactive({
   ips: [],
   events: [],
   allSubscriptions: false,
+  testers: [],
   sensitiveUsers: [],
   sensitiveGroups: [],
   helperFriend: null,
+  error: '',
   loaded: false,
 })
 const connectionDraft = reactive({
@@ -1400,27 +1231,38 @@ function resetConnection() {
   connectionDraft.webhook = dev.webhook
   webhookError.value = ''
 }
-const showAddTester = ref(false)
-const testerInput = ref('')
 const secretResetDialog = ref(false)
-const sensitiveDialog = reactive({ visible: false, type: 'user', value: '', saving: false })
-
 async function loadDevSettings() {
+  const appid = cur.appid
   detailLoading.value = true
   dev.appid = cur.appid
+  dev.loaded = false
+  dev.error = ''
   try {
     const r = await v2('/cgi-bin/v2/bot_dev_setting/query', { bot_appid: Number(cur.appid), filter: { ip_whitelist_info: 1, connect_info: 1, event: 1, sensitive_alert: 1 } })
+    if (appid !== cur.appid) return
     const s = r.data && typeof r.data === 'object' ? r.data : r
     dev.ips = (s.ip_whitelist_info && s.ip_whitelist_info.ip_addresses) || []
     const alerts = s.sensitive_alert_info || {}
-    dev.sensitiveUsers = (alerts.users || []).map(user => ({ uin: String(user.uin || ''), name: user.nick_name || 'QQ 用户' })).filter(user => user.uin)
-    dev.sensitiveGroups = (alerts.groups || []).map(group => ({ groupCode: String(group.group_code || ''), groupName: group.group_name || 'QQ群' })).filter(group => group.groupCode)
+    dev.sensitiveUsers = (alerts.users || []).map(user => {
+      const id = String(user.uin || '')
+      const profile = assistantMembers.value.find(member=>member.uin===id)
+      const own = id === String(status.uin)
+      return {
+        id, name:user.nick_name || profile?.name || (own && status.userName) || 'QQ 用户',
+        avatar:user.avatar_url || profile?.avatar || (own && status.userAvatar) || '',
+      }
+    }).filter(user=>user.id)
+    dev.sensitiveGroups = (alerts.groups || []).map(group => ({
+      id:String(group.group_code || ''), name:group.group_name || '群聊', avatar:group.avatar_url,
+    })).filter(group=>group.id)
     const ci = s.connect_info || {}
     dev.mode = (ci.mode || 0) === 1 ? 'WebSocket' : 'Webhook'
     dev.webhook = ci.webhook_url || ''
     connectionDraft.mode = dev.mode
     connectionDraft.webhook = dev.webhook
     const eventResult = s.event?.events ? s.event : await v2('/cgi-bin/v2/event_subscirption/list', { bot_appid: Number(cur.appid) })
+    if (appid !== cur.appid) return
     const eventData = eventResult.data && typeof eventResult.data === 'object' ? eventResult.data : eventResult
     dev.allSubscriptions = !!eventData.all_subscription
     dev.events = (eventData.events || []).map(event => ({
@@ -1436,134 +1278,22 @@ async function loadDevSettings() {
       bot_appid: Number(cur.appid),
       query_filter: { scope_config: 0, white_list: 1, search_config: 0 },
     })
-    scope.friendInfos = (whitelistResult.friend_infos || []).map(item => ({
-      uin: item.uin === undefined ? '' : String(item.uin),
-      name: decodeNickname(item.nick_name),
-      addedAt: item.create_time || item.add_time || 0,
-    }))
+    if (appid !== cur.appid) return
+    dev.testers = (whitelistResult.friend_infos || []).map(item => ({
+      id:String(item.uin || ''), name:decodeNickname(item.nick_name), avatar:item.avatar_url,
+    })).filter(item=>item.id)
     dev.loaded = true
-    await checkBotHelper(false)
-  } catch (e) { pushToast(e.message) }
-  detailLoading.value = false
-}
-
-async function addBotHelper() {
-  try {
-    await v2('/cgi-bin/v2/bot_dev_setting/helper/add', {})
-    pushToast('已发送添加官方助手请求')
-    await checkBotHelper()
-  } catch (e) { pushToast(e.message) }
-}
-
-async function checkBotHelper(showToast = true) {
-  try {
-    const result = await v2('/cgi-bin/v2/bot_dev_setting/helper/check', {})
-    const data = result.data && typeof result.data === 'object' ? result.data : result
-    dev.helperFriend = !!data.is_friend
-    if (showToast) pushToast(dev.helperFriend ? '官方助手已添加' : '尚未添加官方助手')
-  } catch (e) { if (showToast) pushToast(e.message) }
-}
-
-function openSensitiveDialog(type) {
-  sensitiveDialog.type = type
-  sensitiveDialog.value = ''
-  sensitiveDialog.visible = true
-}
-
-async function addSensitiveUser() {
-  const uin = sensitiveDialog.value.trim()
-  if (!/^\d{5,11}$/.test(uin)) return pushToast('QQ 号需为 5~11 位纯数字')
-  if (dev.sensitiveUsers.length >= 20) return pushToast('敏感提醒用户最多添加 20 位')
-  if (dev.sensitiveUsers.some(user => user.uin === uin)) return pushToast('该用户已添加')
-  sensitiveDialog.saving = true
-  try {
-    await v2('/cgi-bin/v2/bot_dev_setting/sensitive_alert/user/modify', {
-      bot_appid: Number(cur.appid), action: 1, uins: [Number(uin)],
-    })
-    dev.sensitiveUsers.push({ uin, name: 'QQ 用户' })
-    sensitiveDialog.visible = false
-    pushToast('已添加提醒用户')
-  } catch (e) { pushToast(e.message) }
-  sensitiveDialog.saving = false
-}
-
-async function modifySensitiveGroup(groupCode, action, groupName = 'QQ群') {
-  if (action === 1 && dev.sensitiveGroups.length >= 20) throw new Error('敏感提醒群最多添加 20 个')
-  await v2('/cgi-bin/v2/bot_dev_setting/sensitive_alert/group/modify', {
-    bot_appid: Number(cur.appid), action, group_codes: [Number(groupCode)],
-  })
-  if (action === 1) {
-    if (!dev.sensitiveGroups.some(group => group.groupCode === String(groupCode))) {
-      dev.sensitiveGroups.push({ groupCode: String(groupCode), groupName })
+    try {
+      const result = await v2('/cgi-bin/v2/bot_dev_setting/helper/check', {})
+      if (appid === cur.appid) dev.helperFriend = !!result.is_friend
+    } catch { /* 小助手状态查询失败时仍允许手动添加。 */ }
+  } catch (e) {
+    if (appid === cur.appid) {
+      dev.error = e.message || '开发设置加载失败'
+      if (activeSec.value !== 'dev-settings') pushToast(dev.error)
     }
-    pushToast('已添加提醒群')
-  } else {
-    dev.sensitiveGroups = dev.sensitiveGroups.filter(group => group.groupCode !== String(groupCode))
-    pushToast('已移除提醒群')
   }
-}
-
-async function saveSensitiveDialog() {
-  if (sensitiveDialog.type === 'user') return addSensitiveUser()
-  const groupCode = sensitiveDialog.value.trim()
-  if (!/^\d{5,15}$/.test(groupCode)) return pushToast('请输入有效的群号')
-  sensitiveDialog.saving = true
-  try {
-    await modifySensitiveGroup(groupCode, 1)
-    sensitiveDialog.visible = false
-  } catch (e) { pushToast(e.message) }
-  sensitiveDialog.saving = false
-}
-
-async function removeSensitiveUser(user) {
-  if (!confirm(`确认移除提醒用户 ${user.uin}？`)) return
-  try {
-    await v2('/cgi-bin/v2/bot_dev_setting/sensitive_alert/user/modify', {
-      bot_appid: Number(cur.appid), action: 2, uins: [Number(user.uin)],
-    })
-    dev.sensitiveUsers = dev.sensitiveUsers.filter(item => item.uin !== user.uin)
-    pushToast('已移除提醒用户')
-  } catch (e) { pushToast(e.message) }
-}
-
-async function removeSensitiveGroup(group) {
-  if (!confirm(`确认移除提醒群「${group.groupName}」？`)) return
-  try { await modifySensitiveGroup(group.groupCode, 2) } catch (e) { pushToast(e.message) }
-}
-const ipInput = ref('')
-const showAddIp = ref(false)
-async function addIp() {
-  const ip = ipInput.value.trim()
-  if (!/^(?:\d{1,3}\.){3}\d{1,3}$/.test(ip) || ip.split('.').some(v => Number(v) > 255)) {
-    pushToast('请输入有效 IPv4 地址')
-    return
-  }
-  if (dev.ips.includes(ip)) {
-    pushToast('该 IP 已存在')
-    return
-  }
-  try {
-    await v2('/cgi-bin/v2/bot_dev_setting/ip_whitelist/modify', {
-      bot_appid: Number(cur.appid),
-      action: 1,
-      ip_addresses: [ip],
-    })
-    dev.ips.push(ip)
-    ipInput.value = ''
-    showAddIp.value = false
-    pushToast('添加成功')
-  } catch (e) { pushToast(e.message) }
-}
-async function removeIp(ip) {
-  try {
-    await v2('/cgi-bin/v2/bot_dev_setting/ip_whitelist/modify', {
-      bot_appid: Number(cur.appid),
-      action: 2,
-      ip_addresses: [ip],
-    })
-    dev.ips = dev.ips.filter(i => i !== ip)
-    pushToast('删除成功')
-  } catch (e) { pushToast(e.message) }
+  if (appid===cur.appid) detailLoading.value = false
 }
 
 function openConnectionSettings() {
@@ -1701,18 +1431,19 @@ function selectAllEvents(selected) {
 }
 
 const featurePreview = ref({})
-const showFeatureImages = ref(false)
-const featurePreviewUrl = ref('')
-const featurePreviewItems = computed(() => featurePreview.value.medias || [])
-const featurePreviewText = computed(() => ({ 1: '审核中', 2: '已通过', 3: '审核未通过' })[featurePreview.value.status] || '未提交')
-const featurePreviewClass = computed(() => ({ 1: 'reviewing', 2: 'approved', 3: 'rejected' })[featurePreview.value.status] || 'none')
-async function loadFeaturePreview() {
+const coverInfo = ref({})
+const avatarVisible = ref(false)
+const unread = ref(0)
+async function copyBotLink() {
+  const appid = cur.appid
   try {
-    const result = await v2('/cgi-bin/v2/info/query', { bot_appid: Number(cur.appid), filter: { base_info: 1 } })
-    featurePreview.value = result.base_info?.preview_medias_info || {}
-    if (result.base_info?.online_state) cur.online = result.base_info.online_state.online_state === 1
+    const { url } = await v2('/cgi-bin/v2/info/share_url', { bot_appid: Number(appid), callback_data: '' })
+    if (cur.appid !== appid) return
+    if (!url) throw new Error('未获取到分享链接')
+    pushToast(await copyToClipboard(url) ? '已复制机器人链接' : '复制失败')
   } catch (e) { pushToast(e.message) }
 }
+
 const showAdminGroups = ref(false)
 const friendRangeModal = ref(null)
 const friendRangeDialog = reactive({ value: 'all', saving: false, error: '' })
@@ -1735,10 +1466,13 @@ function closeFriendRange() {
 async function applyFriendRange() {
   const range = friendRangeDialog.value
   if (friendRangeDialog.saving || range === scope.friendRange) return
+  const appid = cur.appid
   friendRangeDialog.saving = true
   friendRangeDialog.error = ''
+  // 浏览器的原生模态框会阻止用户操作外层的扫码授权框。
+  if (Number(status.userType) !== 1) friendRangeModal.value?.close()
   try {
-    await v2('/cgi-bin/v2/bot_scope_manager/usage_scope/modify', {
+    await managedRequest('/cgi-bin/v2/bot_scope_manager/usage_scope/modify', {
       bot_appid: Number(cur.appid),
       set_scope_filter: { set_friend_scope: 1, set_group_scope: 0, set_channel_scope: 0 },
       friend_scope_config: {
@@ -1746,11 +1480,14 @@ async function applyFriendRange() {
         friend_add_scope: range === 'all' ? 2 : 1,
       },
     })
+    if (cur.appid !== appid) return
     scope.friendRange = range
     friendRangeModal.value?.close()
     pushToast('好友添加范围已更新')
   } catch (e) {
+    if (cur.appid !== appid || view.value !== 'manage' || !status.ready || activeSec.value !== 'usage-scope') return
     friendRangeDialog.error = e.message || '保存失败，请重试'
+    if (!friendRangeModal.value?.open) friendRangeModal.value?.showModal()
     await loadScope()
   } finally {
     friendRangeDialog.saving = false
@@ -2106,7 +1843,7 @@ defineExpose({ reload: loadStatus })
         </section>
 
         <!-- 管理页 -->
-        <div v-else class="page page-manage">
+        <div v-else ref="managePage" class="page page-manage">
           <div class="page-head has-back">
             <div class="page-head-main">
               <div class="page-title-row">
@@ -2114,7 +1851,7 @@ defineExpose({ reload: loadStatus })
                 <div class="manage-title-avatar" :style="{ background: cur.avatar ? 'transparent' : cur.color }">
                   <img v-if="cur.avatar" :src="cur.avatar" alt="" /><span v-else>{{ (cur.name || 'B').charAt(0) }}</span>
                 </div>
-                <h1 class="page-title">{{ cur.name }}</h1><button class="bot-link-copy" type="button" aria-label="复制机器人链接" @click="copyText(botShareTarget)"><AppIcon name="copy" :size="16" /></button>
+                <h1 class="page-title">{{ cur.name }}</h1><button class="bot-link-copy" type="button" aria-label="复制机器人链接" @click="copyBotLink"><AppIcon name="link" :size="16" /></button>
                 <button v-if="bots.length > 1" class="bot-switch-trigger" type="button" aria-label="切换机器人" title="切换机器人" @click="showBotSwitcher = true">
                   <AppIcon name="group" :size="14" />
                   <span>切换</span>
@@ -2152,7 +1889,7 @@ defineExpose({ reload: loadStatus })
                 <button v-for="s in SECS" :key="s.key" type="button" class="mn-item"
                   :aria-current="activeSec === s.key || (s.key === 'data' && activeSec === 'data-details') ? 'page' : undefined"
                   :class="{ active: activeSec === s.key || (s.key === 'data' && activeSec === 'data-details') }"
-                  @click="selectSec(s.key)">{{ s.label }}</button>
+                  @click="selectSec(s.key)">{{ s.label }}<span v-if="s.key==='feedback' && unread>0" class="unread-total">{{ unread>99?'99+':unread }}</span></button>
               </template>
             </nav>
             <div class="manage-body">
@@ -2166,49 +1903,48 @@ defineExpose({ reload: loadStatus })
                   <div class="row" @click="openBotEditor('name')"><div class="row-main"><div class="row-label">昵称</div></div><div class="row-value">{{ baseInfo.name }}</div><AppIcon name="chevron" :size="16" class="row-chev" /></div>
                   <div class="row" @click="openBotEditor('desc')"><div class="row-main"><div class="row-label">简介</div></div><div class="row-value" :class="{ 'is-placeholder': !baseInfo.desc }">{{ baseInfo.desc || '点击设置机器人简介' }}</div><AppIcon name="chevron" :size="16" class="row-chev" /></div>
                 </div>
-                <div class="sec-group">
-                  <div class="sec-group-title">管理员信息</div>
-                  <div class="row static"><div class="row-main"><div class="row-label">管理员</div><div class="row-sub">该机器人的管理员 QQ 账号，拥有该机器人全部管理权限</div></div><div class="admin-value"><div class="admin-value-name">{{ developerInfo.adminNickName || 'QQ 管理员' }}</div><div class="admin-value-qq">QQ号：{{ developerInfo.adminUin || '—' }}</div></div></div>
-                  <div class="row" @click="showAssistantManager = true"><div class="row-main"><div class="row-label">协助者成员</div><div class="row-sub">添加或移除可协助管理该机器人的成员</div></div><div class="avatar-stack"><span v-for="member in assistantMembers.slice(0, 5)" :key="member.uin" class="avatar-stack-item"><img v-if="member.avatar" :src="member.avatar" alt="" /><span v-else>{{ firstCharacter(member.name) }}</span></span></div><AppIcon name="chevron" :size="16" class="row-chev" /></div>
-                </div>
+                <FeatureImages :key="cur.appid" :appid="cur.appid" :bot="baseInfo" :cover="coverInfo" :features="featurePreview" :request="v2" @saved="loadAccount" @toast="pushToast" />
+                <AccountAdmin :key="cur.appid" :appid="cur.appid" :admin="developerInfo" :account="status"
+                  :members="assistantMembers" :state="assistantState" :can-edit="Number(status.userType)===1"
+                  :reload="loadAssistantMembers" :request="v2" @toast="pushToast" />
+                <AccountClosure v-if="Number(status.userType)===1 && !cur.revoking" :key="cur.appid" :bot="cur" :request="v2" @toast="pushToast" @closed="afterClosure" />
               </template>
 
               <!-- 服务范围 -->
               <template v-else-if="activeSec === 'usage-scope'">
-                <div class="sec-group">
-                  <div class="row static">
-                    <div class="row-main">
-                      <div class="row-label">主体认证状态</div>
-                      <div v-if="certificationDescription" class="row-sub">{{ certificationDescription }}</div>
+                <section class="auth-section">
+                  <div class="sec-group">
+                    <div class="sec-group-title">账号认证状态</div>
+                    <div class="row static">
+                      <div class="row-main">
+                        <div class="row-label">主体认证状态</div>
+                        <div v-if="certificationDescription" class="row-sub">{{ certificationDescription }}</div>
+                      </div>
+                      <div class="row-value" :class="{ ok:isCertified }">{{ isCertified ? '已认证（'+subjectTypeText(developerInfo.subjectType)+'）' : '未认证' }}</div>
                     </div>
-                    <div class="row-value ok">{{ developerInfo.subjectType === 1 ? '已认证（个人）' : developerInfo.subjectType === 2 ? '已认证（企业）' : '未认证' }}</div>
+                    <div class="row static">
+                      <div class="row-main"><div class="row-label">认证主体</div></div>
+                      <div class="row-value">{{ developerInfo.subjectName || '未认证' }}{{ developerInfo.subjectType === 1 ? '（个人开发者）' : '' }}</div>
+                    </div>
                   </div>
-                  <div class="row static">
-                    <div class="row-main"><div class="row-label">认证主体</div></div>
-                    <div class="row-value">{{ displaySubjectName(developerInfo.subjectName) || '未认证' }}{{ developerInfo.subjectType === 1 ? '（个人开发者）' : '' }}</div>
-                  </div>
-                  <div class="sec-group-title auth-title">
-                    <span></span>
-                    <span class="auth-intro-trigger" @click="authExpanded = !authExpanded">
-                      <span class="auth-intro-trigger-text">查看不同认证状态下的使用说明</span>
-                      <AppIcon name="chevron" :size="14" :style="{ transform: authExpanded ? 'rotate(90deg)' : '' }" />
-                    </span>
-                  </div>
-                  <div v-if="authExpanded" class="auth-intro-body">
-                    <p>对于不同账号认证状态下，服务范围的限制如下，详细可查看 <a href="https://bot.q.qq.com/wiki/develop/api-v2/" target="_blank" rel="noopener noreferrer">开发者文档</a> 说明。</p>
-                    <ul>
-                      <li><b>未认证</b>：机器人仅管理员使用，可添加到管理员作为群主的群内。</li>
-                      <li><b>个人认证</b>：可设置为公开使用，机器人进群数量添加上限为 500 个。</li>
-                      <li><b>企业认证</b>：所有场景均可设置为公开被使用的服务范围。</li>
-                    </ul>
-                    <p>备注：历史已通过平台审核上架的机器人不受群上限数量影响。</p>
-                  </div>
-                </div>
+                  <details class="scope-note">
+                    <summary><AppIcon name="info"/><span>不同认证状态下的使用说明</span><AppIcon class="note-arrow" name="chevron"/></summary>
+                    <div class="scope-explainer">
+                      <p>对于不同账号认证状态下，服务范围的限制如下，详细可查看 <a href="https://bot.q.qq.com/wiki/develop/api-v2/" target="_blank" rel="noopener noreferrer">开发者文档</a> 说明。</p>
+                      <ul>
+                        <li><b>未认证</b>：机器人仅管理员使用，可添加到管理员作为群主的群内。</li>
+                        <li><b>个人认证</b>：可设置为公开使用，机器人进群数量添加上限为 500 个。</li>
+                        <li><b>企业认证</b>：所有场景均可设置为公开被使用的服务范围。</li>
+                      </ul>
+                      <p>备注：历史通过旧版开放平台审核上架的机器人不受群上限数量影响。</p>
+                    </div>
+                  </details>
+                </section>
                 <div class="sec-group scope-card">
                   <div class="sec-group-title friend-title">
                     <span>好友（私聊）</span>
                     <button v-if="isCertified" class="connect-profile-qr-trigger friend-qr-trigger" type="button" aria-label="查看添加好友二维码">
-                      <AppIcon name="qr" :size="14" />
+                      <AppIcon name="qr" :size="16" />
                       <span class="connect-profile-qr-pop">
                         <span class="create-friend-qr-img"><QrCodeImage :target="friendShareTarget" /></span>
                         <span class="connect-profile-qr-tip">使用 QQ 扫一扫添加好友</span>
@@ -2217,10 +1953,11 @@ defineExpose({ reload: loadStatus })
                   </div>
                   <div :class="['row', 'static', { 'scope-row-disabled': !isCertified }]">
                     <div class="row-main">
-                      <div class="row-label">允许被其他 QQ 用户添加使用</div>
+                      <div class="row-label">允许被其他 QQ 用户添加使用（提供公开服务）</div>
                       <div class="row-sub">关闭后，仅机器人账号管理员或开发体验成员可添加机器人为好友</div>
                     </div>
-                    <div class="switch" :class="{ on: scope.allowFriend, 'is-disabled': !isCertified }" @click="toggleScope('friend')"></div>
+                    <ServiceScopeSwitch kind="friend" :enabled="scope.allowFriend" :certified="isCertified" :needs-privacy="privateProto.status!==2"
+                      :change="toggleScope" :add-helper="addHelper" @privacy="requirePrivacy" @toast="pushToast"/>
                   </div>
                   <button v-if="scope.allowFriend" class="row friend-range-trigger" type="button" aria-haspopup="dialog" @click="openFriendRange">
                     <span class="row-main"><span class="row-label">可添加范围</span></span>
@@ -2232,7 +1969,7 @@ defineExpose({ reload: loadStatus })
                   <div class="sec-group-title group-title">
                     <span>群聊</span>
                     <button v-if="isCertified" class="connect-profile-qr-trigger group-qr-trigger" type="button" aria-label="查看添加到群聊二维码">
-                      <AppIcon name="qr" :size="14" />
+                      <AppIcon name="qr" :size="16" />
                       <span class="connect-profile-qr-pop">
                         <span class="create-friend-qr-img"><QrCodeImage :target="groupShareTarget" /></span>
                         <span class="connect-profile-qr-tip">使用 QQ 扫一扫添加到群聊</span>
@@ -2244,15 +1981,16 @@ defineExpose({ reload: loadStatus })
                       <div class="row-label">允许机器人被添加到任意群聊使用（提供公开服务）</div>
                       <div class="row-sub">开启后，所有 QQ 用户可把机器人邀请添加到自己的群内</div>
                     </div>
-                    <div class="switch" :class="{ on: scope.allowGroup, 'is-disabled': !isCertified }" @click="toggleScope('group')"></div>
+                    <ServiceScopeSwitch kind="group" :enabled="scope.allowGroup" :certified="isCertified" :needs-privacy="privateProto.status!==2"
+                      :change="toggleScope" :add-helper="addHelper" @privacy="requirePrivacy" @toast="pushToast"/>
                   </div>
-                  <GroupAdminSettings :appid="cur.appid" :all="scope.allGroupSwitches" :whitelist="scope.whitelistGroupSwitches" :groups="scope.adminGroups" :request="v2" @saved="loadScope" @toast="pushToast" @manage-groups="showAdminGroups = true" />
+                  <GroupAdminSettings v-if="scope.loaded" :key="cur.appid" :appid="cur.appid" :all="scope.allGroupSwitches" :whitelist="scope.whitelistGroupSwitches" :groups="scope.adminGroups" :request="managedRequest" @saved="loadScope" @toast="pushToast" @manage-groups="showAdminGroups = true" />
                 </div>
                 <div class="sec-group scope-card">
                   <div class="sec-group-title channel-title">
                     <span>频道</span>
                     <button v-if="isCertified" class="connect-profile-qr-trigger channel-qr-trigger" type="button" aria-label="查看添加到频道二维码">
-                      <AppIcon name="qr" :size="14" />
+                      <AppIcon name="qr" :size="16" />
                       <span class="connect-profile-qr-pop">
                         <span class="create-friend-qr-img"><QrCodeImage :target="channelShareTarget" /></span>
                         <span class="connect-profile-qr-tip">使用 QQ 扫一扫添加到频道</span>
@@ -2264,7 +2002,8 @@ defineExpose({ reload: loadStatus })
                       <div class="row-label">允许机器人被添加到任意频道使用（提供公开服务）</div>
                       <div class="row-sub">开启后，任意频道主/管理员可直接把机器人添加到自己的频道内</div>
                     </div>
-                    <div class="switch" :class="{ on: scope.allowChannel, 'is-disabled': !isCertified }" @click="toggleScope('channel')"></div>
+                    <ServiceScopeSwitch kind="channel" :enabled="scope.allowChannel" :certified="isCertified" :needs-privacy="privateProto.status!==2"
+                      :change="toggleScope" :add-helper="addHelper" @privacy="requirePrivacy" @toast="pushToast"/>
                   </div>
                 </div>
                 <div class="sec-group">
@@ -2287,7 +2026,7 @@ defineExpose({ reload: loadStatus })
               </template>
 
               <!-- 运营数据 -->
-              <OperationsDashboard v-else-if="activeSec === 'data'" :appid="cur.appid" :request="v2" :download="downloadPlatformReport"
+              <OperationsDashboard :key="cur.appid" @toast="pushToast" v-else-if="activeSec === 'data'" :appid="cur.appid" :request="v2" :download="downloadPlatformReport"
                 @details="selectSec('data-details')" @error="pushToast" />
 
               <template v-else-if="activeSec === 'data-details'">
@@ -2371,16 +2110,17 @@ defineExpose({ reload: loadStatus })
                 </div>
               </template>
 
-              <FeedbackPanel v-else-if="activeSec === 'feedback'" :appid="cur.appid" :request="v2" @toast="pushToast" />
+              <FeedbackPanel :key="cur.appid" :unread="unread" @read="unread=Math.max(0,unread-$event)" v-else-if="activeSec === 'feedback'" :appid="cur.appid" :request="v2" @toast="pushToast" />
 
               <!-- 高级设置 -->
               <template v-else-if="activeSec === 'advanced'">
                 <MenuCommandSettings v-if="activeSub === 'menu-command'" :appid="cur.appid" :request="v2" @back="activeSub = ''" @toast="pushToast" />
                 <ServiceGuide v-else-if="activeSub === 'switch-service'" :appid="cur.appid" :secret="dev.secretShown ? dev.secret : ''" @back="activeSub = ''" @reset-secret="secretResetDialog = true" @toast="pushToast" />
                 <template v-else>
+                  <AdvancedSettings :key="cur.appid" :appid="cur.appid" :request="managedRequest" :avatar-visible="avatarVisible" @avatar="avatarVisible=$event" @toast="pushToast">
                   <div class="sec-group"><div class="sec-group-title">连接 AI 服务</div><div class="row" @click="openAIServiceSettings"><div class="row-main"><div class="row-label">设置机器人服务</div><div class="row-sub">可连接到你已有的 AI 服务，通过 QQ 机器人控制 AI “干活”</div></div><div :class="['conn-status', { 'is-online': cur.online }]"><span class="conn-status-dot"></span><span class="conn-status-text">{{ cur.online ? '已连接' : '未连接' }}</span></div><span class="row-value ua-list">{{ cur.online ? `${dev.mode}连接` : '' }}</span><AppIcon name="chevron" :size="16" class="row-chev" /></div></div>
                   <div class="sec-group"><div class="sec-group-title">菜单与指令</div><div class="row" @click="openFunctionConfig"><div class="row-main"><div class="row-label">配置机器人菜单与指令服务</div><div class="row-sub">为好友和群聊设置可视化菜单、快捷指令与跳转服务</div></div><span class="row-value">去配置</span><AppIcon name="chevron" :size="16" class="row-chev" /></div></div>
-                  <div class="sec-group"><div class="sec-group-title">功能介绍图</div><div class="row" @click="showFeatureImages = true"><div class="row-main"><div class="row-label">功能介绍图</div><div v-if="!featurePreviewItems.length" class="row-sub">最多支持上传 5 张，展示在机器人的资料页上</div></div><span :class="['fi-status-tag', featurePreviewClass]">{{ featurePreviewText }}</span><AppIcon name="chevron" :size="16" class="row-chev" /></div><div v-if="featurePreviewItems.length" class="feature-images-inline"><div class="fi-inline-list"><div v-for="(item, index) in featurePreviewItems" :key="item.url" class="fi-inline-item"><div class="fi-inline-thumb"><img :src="item.url" :alt="`功能介绍图 ${index + 1}`" @click="featurePreviewUrl = item.url" /><span class="fi-inline-index">{{ index + 1 }}</span></div></div></div></div></div>
+                  </AdvancedSettings>
                 </template>
               </template>
 
@@ -2416,65 +2156,12 @@ defineExpose({ reload: loadStatus })
                     <div class="row-value link">{{ dev.mode }} <AppIcon name="chevron" :size="15" /></div>
                   </div>
                 </div>
-                <div class="sec-group">
-                  <div class="sec-group-head">
-                    <div>
-                      <div class="sec-group-title">服务器 IP 白名单</div>
-                    </div>
-                    <button class="sec-group-action" @click="showAddIp = true"><AppIcon name="plus" :size="14" /> 添加 IP</button>
-                  </div>
-                  <div class="sec-group-desc">设置白名单后，仅白名单地址允许调通平台 API，支持最多 50 个 IP 地址</div>
-                  <div v-if="!dev.ips.length" class="ip-whitelist-empty">
-                    <AppIcon name="info" :size="22" />
-                    <div class="ip-whitelist-empty-title">尚未添加 IP 白名单</div>
-                    <div class="ip-whitelist-empty-sub">未设置时所有请求来源 IP 都会被允许调用 API 接口，建议提供公开服务的机器人使用</div>
-                  </div>
-                  <ul v-else class="ip-whitelist-list">
-                    <li v-for="ip in dev.ips" :key="ip" class="ip-whitelist-item">
-                      <span class="mono">{{ ip }}</span>
-                      <button class="btn ghost sm" @click="removeIp(ip)">删除</button>
-                    </li>
-                  </ul>
-                </div>
-                <div class="sec-group">
-                  <div class="sec-group-head">
-                    <div>
-                      <div class="dev-tester-block-title">开发体验号码设置</div>
-                    </div>
-                    <div></div>
-                  </div>
-                  <div class="sec-group-desc">用于内部开发与内邀体验的场景。配置后，不受服务范围的设置影响，测试体验机器人在不同场景的对话能力。</div>
-                  <div class="dev-tester-block">
-                    <div class="dev-tester-block-head">
-                      <div class="dev-tester-label">可添加机器人为好友的开发体验用户 <span class="dev-tester-count">{{ scope.friendInfos.length }} / 20</span></div>
-                      <button class="sec-group-action" @click="showAddTester = true"><AppIcon name="plus" :size="14" /> 添加用户</button>
-                    </div>
-                  <div v-if="!scope.friendInfos.length" class="dev-tester-empty">尚未添加用户</div>
-                  <ul v-else class="ip-whitelist-list">
-                    <li v-for="tester in scope.friendInfos" :key="tester.uin" class="ip-whitelist-item">
-                      <span>{{ tester.name || 'QQ 用户' }} <span class="mono">{{ tester.uin }}</span></span>
-                      <button class="btn ghost sm" @click="removeDeveloperTester(tester.uin)">删除</button>
-                    </li>
-                  </ul>
-                  </div>
-                </div>
-                <div class="sec-group sensitive-alert-config">
-                  <div class="sec-group-head">
-                    <div class="sec-group-title">敏感权限告警设置</div>
-                  </div>
-                  <p class="sec-group-desc">该告警用于提醒敏感接口的异常调用。请先 <button class="panel-sub-link" :disabled="dev.helperFriend" @click="addBotHelper">{{ dev.helperFriend ? '已添加QQ机器人开放平台小助手' : '添加QQ机器人开放平台小助手' }}</button><span :class="['assistant-qr-trigger', { 'is-open': showHelperQR }]"><button class="assistant-qr-button" aria-label="查看小助手二维码" :aria-expanded="showHelperQR" @click="showHelperQR = !showHelperQR"><AppIcon name="qr" :size="14" /></button><span class="connect-profile-qr-pop"><span class="create-friend-qr-img"><img :src="HELPER_QR_URL" alt="QQ机器人开放平台小助手二维码" /></span></span></span> 以接收通知消息。如已添加，不用重复操作。</p>
-                  <div class="sensitive-alert-grid">
-                    <div class="sensitive-alert-column">
-                      <div class="dev-tester-block-head"><div class="dev-tester-label">允许接收告警的用户 <span class="dev-tester-count">{{ dev.sensitiveUsers.length }} / 20</span></div><button class="sec-group-action" type="button" @click="openSensitiveDialog('user')"><AppIcon name="plus" :size="14" /> 添加用户</button></div>
-                      <div v-if="!dev.sensitiveUsers.length" class="dev-tester-empty">尚未设置</div>
-                      <ul v-else class="ip-whitelist-list"><li v-for="user in dev.sensitiveUsers" :key="user.uin" class="ip-whitelist-item"><span>{{ user.name }} <span class="mono">{{ user.uin }}</span></span><button class="btn ghost sm" type="button" @click="removeSensitiveUser(user)">删除</button></li></ul>
-                    </div>
-                    <div class="sensitive-alert-column">
-                      <div class="dev-tester-block-head"><div class="dev-tester-label">允许接收告警的群聊 <span class="dev-tester-count">{{ dev.sensitiveGroups.length }} / 20</span></div><button class="sec-group-action" type="button" @click="openGroupPicker('alert')"><AppIcon name="plus" :size="14" /> 添加群聊</button></div>
-                      <div v-if="!dev.sensitiveGroups.length" class="dev-tester-empty">尚未设置</div>
-                      <ul v-else class="ip-whitelist-list"><li v-for="group in dev.sensitiveGroups" :key="group.groupCode" class="ip-whitelist-item"><span>{{ group.groupName }} <span class="mono">{{ group.groupCode }}</span></span><button class="btn ghost sm" type="button" @click="removeSensitiveGroup(group)">删除</button></li></ul>
-                    </div>
-                  </div>
+                <DeveloperAccess v-if="dev.loaded" :key="cur.appid" :appid="cur.appid" :dev="dev" :members="assistantMembers"
+                  :member-state="assistantState" :reload-members="loadAssistantMembers" :admin="developerInfo"
+                  :account="status" :request="v2" :decode-name="decodeNickname"
+                  @update="Object.assign(dev,$event)" @toast="pushToast" />
+                <div v-else-if="dev.error" class="sec-group" role="alert">
+                  <div class="row static"><div class="row-main">{{ dev.error }}</div><button class="qq-small" @click="loadDevSettings">重新加载</button></div>
                 </div>
                 </template>
                 <template v-else>
@@ -2528,8 +2215,6 @@ defineExpose({ reload: loadStatus })
       </main>
     </div>
 
-    <FeatureImages v-if="showFeatureImages" :appid="cur.appid" :info="featurePreview" :request="v2" @close="showFeatureImages = false" @saved="loadFeaturePreview" @toast="pushToast" />
-    <div v-if="featurePreviewUrl" class="fi-lightbox" @click="featurePreviewUrl = ''"><img :src="featurePreviewUrl" alt="功能介绍图预览" /></div>
     <dialog ref="friendRangeModal" class="modal friend-range-modal" aria-labelledby="friend-range-title" aria-describedby="friend-range-description"
       @click.self="closeFriendRange" @cancel.prevent="closeFriendRange">
       <form @submit.prevent="applyFriendRange">
@@ -2556,8 +2241,8 @@ defineExpose({ reload: loadStatus })
         </footer>
       </form>
     </dialog>
-    <div v-if="showAdminGroups" class="modal-root"><div class="modal-mask" @click="showAdminGroups = false"></div><section class="modal group-admin-card__modal" role="dialog" aria-modal="true" aria-label="管理白名单群"><div class="group-admin-card__modal-head"><div><h3 class="group-admin-card__modal-title">管理白名单群</h3><p class="group-admin-card__modal-sub">为白名单群聊单独设置机器人管理能力</p></div><button class="group-admin-card__close" aria-label="关闭" @click="showAdminGroups = false"><AppIcon name="close" :size="16" /></button></div><div class="group-admin-card__modal-body"><div class="group-admin-card__whitelist-head"><span>已添加 {{ scope.adminGroups.length }} / 20 个群</span><button class="group-admin-card__add-button" :disabled="scope.adminGroups.length >= 20" @click="openGroupPicker('admin')"><AppIcon name="plus" :size="14" />添加群聊</button></div><div v-if="!scope.adminGroups.length" class="group-admin-card__whitelist-empty">暂无白名单群聊</div><div v-else class="group-admin-card__whitelist-list"><div v-for="group in scope.adminGroups" :key="group.id" class="group-admin-card__whitelist-item"><div class="group-admin-card__whitelist-info"><strong>{{ group.name }}</strong><small>{{ group.id }}</small></div><button class="group-admin-card__remove-button" @click="removeAdminGroup(group)">移除</button></div></div></div><div class="group-admin-card__modal-foot"><button class="btn" @click="showAdminGroups = false">关闭</button></div></section></div>
-    <div v-if="showAssistantManager" class="modal-root"><div class="modal-mask" @click="showAssistantManager = false"></div><section class="modal assistant-manager-modal" role="dialog" aria-modal="true" aria-label="协作者成员"><button class="support-close" aria-label="关闭" @click="showAssistantManager = false"><AppIcon name="close" :size="16" /></button><div class="am-head"><h3>协作者成员</h3><p>添加协作者协助管理该机器人；对方确认接受后才正式加入。可分配「开发」「运营」权限。</p></div><div class="am-body"><div v-if="assistantState.loading" class="am-empty">加载中…</div><div v-else-if="assistantState.error" class="am-empty">{{ assistantState.error }}<button class="btn ghost" @click="loadAssistantMembers">重试</button></div><div v-else-if="!assistantMembers.length" class="am-empty">暂无协作者</div><div v-for="member in assistantMembers" :key="member.uin" class="am-card"><img v-if="member.avatar" class="am-avatar" :src="member.avatar" alt="" /><div v-else class="am-avatar-letter">{{ firstCharacter(member.name) }}</div><div class="am-main"><div class="am-name-row"><span class="am-name">{{ member.name }}</span></div><div class="am-qq">QQ号：{{ member.uin }}</div><div class="am-role-row"><span v-for="role in member.roles" :key="role" class="am-role-tag">{{ role === 'dev' ? '开发' : '运营' }}</span></div></div><div v-if="!isMember" class="am-actions"><button class="btn small" @click="openAssistantRoleDialog(member)">修改权限</button><button class="btn small" @click="removeAssistant(member)">移除</button></div></div></div><div class="am-foot"><button class="btn" @click="showAssistantManager = false">关闭</button><button v-if="!isMember" class="btn primary" @click="openAssistantDialog">添加协作者</button></div></section></div>
+    <GroupWhitelist v-if="showAdminGroups" :key="cur.appid" :appid="cur.appid" :groups="scope.adminGroups" :request="v2" @saved="loadScope" @close="showAdminGroups=false" @toast="pushToast" />
+
 
     <!-- 机器人切换 -->
     <div v-if="showBotSwitcher" class="v2-qr-overlay" @click.self="showBotSwitcher = false">
@@ -2718,66 +2403,6 @@ defineExpose({ reload: loadStatus })
       </div>
     </div>
 
-    <!-- 添加 IP -->
-    <div v-if="showAddIp" class="v2-qr-overlay" @click.self="showAddIp = false">
-      <div class="form-modal compact-modal">
-        <div class="v2-qr-title">添加 IP 白名单</div>
-        <div class="v2-qr-desc">仅支持单个 IPv4；不支持 CIDR 网段。</div>
-        <label class="create-field"><span>IPv4</span><input v-model="ipInput" placeholder="请输入 IPv4" @keyup.enter="addIp" /></label>
-        <div class="create-actions"><button class="btn ghost" type="button" @click="showAddIp = false">取消</button><button class="btn primary" type="button" :disabled="!ipInput.trim()" @click="addIp">添加</button></div>
-      </div>
-    </div>
-
-    <!-- 添加体验用户 -->
-    <div v-if="showAddTester" class="v2-qr-overlay" @click.self="showAddTester = false">
-      <div class="form-modal compact-modal">
-        <div class="v2-qr-title">添加用户</div>
-        <div class="v2-qr-desc">请输入用户的 QQ 号</div>
-        <label class="create-field"><span>QQ 号</span><input v-model="testerInput" inputmode="numeric" maxlength="11" placeholder="请输入 QQ 号" @keyup.enter="addDeveloperTester" /></label>
-        <div class="create-actions"><button class="btn ghost" type="button" @click="showAddTester = false">取消</button><button class="btn primary" type="button" :disabled="!/^\d{5,11}$/.test(testerInput.trim())" @click="addDeveloperTester">保存</button></div>
-      </div>
-    </div>
-
-    <!-- 协助者成员 -->
-    <div v-if="assistantDialog.visible" class="modal-root"><div class="modal-mask" @click="!assistantDialog.saving && (assistantDialog.visible = false)"></div><section class="modal assistant-invite-modal" role="dialog" aria-modal="true" aria-label="添加协作者"><button class="support-close" aria-label="关闭" :disabled="assistantDialog.saving" @click="assistantDialog.visible = false"><AppIcon name="close" :size="16" /></button><div class="ai-head"><h3>添加协作者</h3><p>添加协作者协助管理该机器人；可分配「开发」「运营」权限。</p></div><div class="ai-body"><label class="ai-field"><span class="ai-label">协作者 QQ 号</span><input v-model="assistantDialog.uin" class="ai-input" inputmode="numeric" maxlength="12" placeholder="请输入对方 QQ 号" /></label><label class="ai-field"><span class="ai-label">备注名称（选填）</span><input v-model="assistantDialog.note" class="ai-input" maxlength="20" placeholder="便于识别的备注名" /></label><div class="ai-field"><div class="ai-label">权限</div><div class="ai-role-grid"><label v-for="role in [{ key: 'dev', title: '开发', sub: '接入、调试与开发配置' }, { key: 'ops', title: '运营', sub: '数据管理与运营配置' }]" :key="role.key" :class="['ai-role-card', { 'is-checked': assistantDialog.roles.includes(role.key) }]"><input v-model="assistantDialog.roles" class="ai-role-checkbox" type="checkbox" :value="role.key" /><span class="ai-role-main"><span class="ai-role-title">{{ role.title }}</span><span class="ai-role-desc">{{ role.sub }}</span></span></label></div><p class="ai-hint">至少选择一项权限。</p></div></div><div class="ai-foot"><button class="btn" :disabled="assistantDialog.saving" @click="assistantDialog.visible = false">取消</button><button class="btn primary" :disabled="assistantDialog.saving || !/^\d{5,11}$/.test(assistantDialog.uin.trim()) || !assistantDialog.roles.length" @click="addAssistant">{{ assistantDialog.saving ? '添加中…' : '确认添加' }}</button></div></section></div>
-
-    <div v-if="assistantRoleDialog.visible" class="v2-qr-overlay" @click.self="assistantRoleDialog.visible = false">
-      <div class="form-modal compact-modal">
-        <div class="v2-qr-title">编辑协助权限</div>
-        <div class="v2-qr-desc">{{ assistantRoleDialog.member?.name }}（{{ assistantRoleDialog.member?.uin }}）</div>
-        <div class="assistant-role-options"><label v-for="role in ASSISTANT_ROLE_OPTIONS" :key="role.key"><input v-model="assistantRoleDialog.roles" type="checkbox" :value="role.key" />{{ role.label }}</label></div>
-        <div class="create-actions"><button class="btn ghost" type="button" @click="assistantRoleDialog.visible = false">取消</button><button class="btn primary" type="button" :disabled="assistantRoleDialog.saving || !assistantRoleDialog.roles.length" @click="saveAssistantRoles">{{ assistantRoleDialog.saving ? '保存中...' : '保存权限' }}</button></div>
-      </div>
-    </div>
-
-    <!-- 群选择器 -->
-    <div v-if="groupPicker.visible" class="v2-qr-overlay" @click.self="groupPicker.visible = false">
-      <div class="form-modal developer-picker-modal">
-        <div class="v2-qr-title">{{ groupPicker.purpose === 'admin' ? '选择白名单群' : '选择提醒群' }}</div>
-        <div class="v2-qr-desc">{{ groupPicker.purpose === 'admin' ? '只显示机器人已加入的群聊' : '选择接收敏感权限提醒的群聊' }}</div>
-        <div v-if="groupPicker.loading" class="report-empty">正在加载群聊...</div>
-        <div v-else class="developer-picker-list">
-          <button v-for="group in groupPicker.groups" :key="group.id" type="button" class="developer-picker-item" :disabled="groupPicker.saving || groupAlreadySelected(group)" @click="selectBotGroup(group)">
-            <span class="developer-picker-mark">{{ firstCharacter(group.name) || '群' }}</span>
-            <span class="developer-picker-info"><strong>{{ group.name }}</strong><small>群号：{{ group.id }}</small></span>
-            <span class="developer-picker-type">{{ groupAlreadySelected(group) ? '已添加' : '选择' }}</span>
-          </button>
-          <div v-if="!groupPicker.groups.length" class="report-empty">暂无可选群聊</div>
-        </div>
-        <div class="create-actions"><button class="btn ghost" type="button" @click="groupPicker.visible = false">关闭</button></div>
-      </div>
-    </div>
-
-    <!-- 敏感提醒用户 -->
-    <div v-if="sensitiveDialog.visible" class="v2-qr-overlay" @click.self="sensitiveDialog.visible = false">
-      <div class="form-modal compact-modal">
-        <div class="v2-qr-title">添加提醒用户</div>
-        <div class="v2-qr-desc">请输入接收敏感权限提醒的 QQ 号</div>
-        <label class="create-field"><span>QQ 号</span><input v-model="sensitiveDialog.value" inputmode="numeric" maxlength="11" placeholder="请输入 QQ 号" /></label>
-        <div class="create-actions"><button class="btn ghost" type="button" @click="sensitiveDialog.visible = false">取消</button><button class="btn primary" type="button" :disabled="sensitiveDialog.saving || !/^\d{5,11}$/.test(sensitiveDialog.value.trim())" @click="saveSensitiveDialog">{{ sensitiveDialog.saving ? '保存中...' : '保存' }}</button></div>
-      </div>
-    </div>
-
     <!-- 重置 AppSecret -->
     <div v-if="secretResetDialog && !isMember" class="v2-qr-overlay" @click.self="secretResetDialog = false">
       <div class="form-modal compact-modal">
@@ -2817,6 +2442,7 @@ defineExpose({ reload: loadStatus })
       </template>
     </OpenAPILoginDialog>
 
+    <AdminApproval v-if="status.ready && view==='manage'" :key="cur.appid" ref="approval" :account="status" :bot="cur" :admin="developerInfo.adminUin" :request="v2" />
     <transition name="toast-fade"><div v-if="toast" class="qq-toast">{{ toast }}</div></transition>
   </div>
 </template>
@@ -2953,7 +2579,6 @@ defineExpose({ reload: loadStatus })
 .qqdash .bot-switch-avatar { overflow: hidden; color: #fff; }
 .qqdash .bot-switch-avatar img { width: 100%; height: 100%; object-fit: cover; border-radius: inherit; }
 
-
 .qqdash .page-actions { display: flex; align-items: center; gap: 10px; }
 .qqdash .current-subject-card { display: inline-flex; align-items: center; gap: 9px; min-width: 230px; max-width: 360px; margin-top: 13px; padding: 8px 10px 8px 8px; border: 1px solid var(--accent-border); border-radius: 12px; background: var(--accent-soft); }
 .qqdash .current-subject-mark, .developer-picker-mark { width: 30px; height: 30px; display: grid; flex: none; place-items: center; border-radius: 50%; background: var(--bg-elev); color: var(--accent); font-size: 13px; font-weight: 750; box-shadow: 0 2px 8px color-mix(in srgb, var(--accent) 12%, transparent); }
@@ -3007,16 +2632,7 @@ defineExpose({ reload: loadStatus })
   .avatar-cropper-body { justify-content: flex-start; gap: 14px; overflow-x: auto; }
   .avatar-cropper-preview { display: none; }
 }
-.qqdash .assistant-member-item { gap: 12px; }
-.qqdash .assistant-member-info { min-width: 0; display: flex; align-items: center; gap: 10px; }
-.qqdash .assistant-member-info>img, .qqdash .assistant-avatar { width: 36px; height: 36px; flex: none; border-radius: 50%; object-fit: cover; }
-.qqdash .assistant-avatar { display: grid; place-items: center; background: var(--accent-soft); color: var(--accent); font-weight: 700; }
-.qqdash .assistant-member-info>span:last-child { display: grid; gap: 3px; color: var(--ink-2); font-size: 12px; }
-.qqdash .assistant-member-info small { color: var(--ink-4); font-size: 11px; }
-.qqdash .assistant-actions { display: flex; align-items: center; gap: 7px; }
-.qqdash .assistant-role-options { display: grid; gap: 12px; margin-top: 18px; color: var(--ink-2); font-size: 13px; }
-.qqdash .assistant-role-options label { display: flex; align-items: center; gap: 9px; }
-.qqdash .assistant-role-options input, .qqdash .event-all-toggle input { accent-color: var(--accent); }
+.qqdash .event-all-toggle input { accent-color: var(--accent); }
 .qqdash .scope-range-row select { padding: 7px 28px 7px 10px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--bg-elev); color: var(--ink-2); font: inherit; }
 .qqdash .group-admin-targets { display: inline-flex; gap: 4px; margin: 16px 0 12px; padding: 3px; border-radius: 9px; background: var(--bg-sunken); }
 .qqdash .group-admin-targets button { padding: 7px 13px; border: 0; border-radius: 7px; background: transparent; color: var(--ink-3); font: inherit; font-size: 12px; cursor: pointer; }
@@ -3029,10 +2645,6 @@ defineExpose({ reload: loadStatus })
 .qqdash .group-permission-item small { color: var(--ink-4); font-size: 10.5px; line-height: 1.4; }
 .qqdash .group-permission-item .switch { position: relative; flex: none; pointer-events: none; }
 .qqdash .group-permission-save { display: flex; justify-content: flex-end; margin-top: 14px; }
-.qqdash .sensitive-alert-config .sec-group-head { align-items: flex-start; }
-.qqdash .sensitive-alert-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; margin-top: 16px; }
-.qqdash .sensitive-alert-column { min-width: 0; }
-.qqdash .sensitive-alert-column .dev-tester-block-head { margin-bottom: 7px; }
 .qqdash .event-all-toggle { display: inline-flex; align-items: center; gap: 8px; margin: 0 0 14px; color: var(--ink-2); font-size: 12px; }
 .qqdash .advanced-entry-card { display: flex; align-items: center; justify-content: space-between; gap: 24px; padding: 20px; }
 .qqdash .advanced-entry-copy { min-width: 0; }
@@ -3040,21 +2652,16 @@ defineExpose({ reload: loadStatus })
 .qqdash .advanced-entry-card>.btn { flex: none; }
 .qqdash .switch-row { display: flex; align-items: center; justify-content: space-between; }
 .qqdash .row-desc { color: var(--ink-3); font-size: 12px; margin-top: 4px; }
-.qqdash .ip-whitelist-head, .qqdash .dev-tester-block-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-.qqdash .ip-add-row { display: flex; gap: 10px; margin-bottom: 14px; }
-.qqdash .ip-input { flex: 1; padding: 8px 12px; border: 1px solid var(--line-strong); border-radius: 10px; font-family: var(--font-mono); font-size: 13px; }
-.qqdash .ip-whitelist-list { list-style: none; padding: 0; margin: 0; }
-.qqdash .ip-whitelist-item { display: flex; align-items: center; justify-content: space-between; padding: 10px 0; border-bottom: 1px solid var(--line); }
-.qqdash .auth-intro-body { color: var(--ink-3); font-size: 13px; margin-top: 10px; line-height: 1.6; }
 .qqdash .bot-avatar.sm { width: 44px; height: 44px; font-size: 18px; }
 .qqdash .head-right { margin-left: auto; }
 .qqdash .danger-action-title { font-weight: 600; color: var(--danger); }
 .qqdash .danger-action-desc { color: var(--ink-3); font-size: 12px; margin-top: 4px; }
+.unread-total { margin-left:5px; padding:1px 5px; background:var(--danger); border-radius:12px; color:white; font-size:10px; }
 .qq-toast { position: fixed; left: 50%; bottom: 48px; transform: translateX(-50%); background: rgba(0,0,0,.82); color: #fff; padding: 10px 20px; border-radius: 10px; font-size: 13px; z-index: 9999; }
 .toast-fade-enter-active, .toast-fade-leave-active { transition: opacity .25s; }
 .toast-fade-enter-from, .toast-fade-leave-to { opacity: 0; }
 @media (max-width: 720px) {
-  .qqdash .group-permission-grid, .qqdash .sensitive-alert-grid { grid-template-columns: 1fr; }
+  .qqdash .group-permission-grid { grid-template-columns: 1fr; }
   .qqdash .advanced-entry-card { align-items: flex-start; flex-direction: column; }
   .qqdash .advanced-entry-card>.btn { width: 100%; justify-content: center; }
 }

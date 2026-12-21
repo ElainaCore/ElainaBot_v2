@@ -1,6 +1,7 @@
 <script setup>
 import { computed, reactive, watch } from 'vue'
 import SvgIcon from '../../components/SvgIcon.vue'
+import RelationExport from './RelationExport.vue'
 import AppIcon from './AppIcon.vue'
 import ReportDistribution from './ReportDistribution.vue'
 import ReportLineChart from './ReportLineChart.vue'
@@ -10,7 +11,12 @@ const props = defineProps({
   request: { type: Function, required: true },
   download: { type: Function, required: true },
 })
-const emit = defineEmits(['details', 'error'])
+const emit = defineEmits(['details', 'error', 'toast'])
+const notice = reactive({ show: localStorage.getItem('qq-data-20261215') !== 'hidden' })
+function dismissNotice() {
+  notice.show = false
+  localStorage.setItem('qq-data-20261215','hidden')
+}
 
 const RANGES = [{ value: 0, label: '最近 7 天' }, { value: 1, label: '最近 14 天' }, { value: 2, label: '最近 30 天' }]
 const COUNT = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 0 })
@@ -187,6 +193,9 @@ watch(() => props.appid, () => sections.forEach(section => load(section)), { imm
             </button>
           </div>
         </header>
+        <div v-if="section.key==='core' && notice.show" class="ops-notice">
+          <AppIcon name="info" />2026/12/15后的核心数据重新修正总好友数、总群数，剔除已注销 QQ 用户以及已解散群。<button @click="dismissNotice">不再显示</button>
+        </div>
         <div v-if="reports[section.key].error" class="ops-error" role="status">
           <span>{{ reports[section.key].error }}</span>
           <button type="button" class="btn small" @click="load(section)">重新加载</button>
@@ -236,10 +245,13 @@ watch(() => props.appid, () => sections.forEach(section => load(section)), { imm
         </div>
       </section>
     </template>
+    <RelationExport :key="appid" :appid="appid" :request="request" @toast="emit('toast',$event)" />
   </div>
 </template>
 
 <style scoped>
+.ops-notice { display:flex; align-items:center; gap:8px; margin-bottom:14px; padding:10px 14px; border-radius:8px; background:var(--accent-soft); font-size:12px; line-height:1.6; }
+.ops-notice button { flex:none; margin-left:auto; color:var(--accent); }
 .operations-dashboard { display: grid; gap: 16px; min-width: 0; container-type: inline-size; }
 .ops-panel { min-width: 0; padding: 18px; border: 1px solid var(--line); border-radius: 18px; background: var(--bg-elev); box-shadow: var(--shadow-sm); }
 .ops-header, .ops-heading, .ops-controls { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }

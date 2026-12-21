@@ -1,0 +1,105 @@
+/* 与 QQ 控制台一致的管理页间距及配色，保留框架的深色模式。 */
+.qqdash .page-manage {
+  --font-sans:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif;
+  --accent:#09f;
+  --accent-soft:rgba(0,153,255,.08);
+  --qq-control:var(--bg-sunken);
+  --op-border:var(--line);
+  --op-hover:color-mix(in srgb,var(--ink) 4%,transparent);
+  font:400 13px/1.45 var(--font-sans);
+  color:var(--ink);
+}
+.qqdash[data-theme=light] .page-manage {
+  --ink:#1a1c1f;
+  --ink-2:#1a1c1f;
+  --ink-3:#6a6b6d;
+  --ink-4:#888;
+  --op-border:#ededed;
+  --op-surface:#fff;
+  --bg-elev:#fff;
+  --qq-control:#f3f3f4;
+}
+.qqdash .page-manage .manage-layout { gap:28px; }
+.qqdash .page-manage .manage-nav,.qqdash .page-manage .manage-body .sec-group { border:1px solid var(--op-border); }
+.qqdash .page-manage .manage-nav .mn-item { line-height:19px; font-size:13.5px; }
+.qqdash .page-manage .manage-nav .mn-item.active { background:var(--accent-soft); color:var(--accent); }
+.qqdash .page-manage .manage-body .sec-group-title {
+  display:block; font-size:11px; line-height:20px; letter-spacing:.08em; font-weight:800;
+  padding:12px 16px 0; margin:0; text-transform:none; color:var(--ink-4);
+}
+.qqdash .page-manage .manage-body .sec-group-title:is(.friend-title,.group-title,.channel-title),
+.qqdash .page-manage .manage-body .profile-settings .sec-group-title { display:flex; justify-content:space-between; align-items:center; }
+.qqdash .page-manage .manage-body :is(.roster,.ip-settings) .sec-group-title { padding:0; }
+.qqdash .page-manage .manage-body .row { align-items:center; gap:12px; padding:16px; border-radius:16px; }
+.qqdash .page-manage .manage-body .row-main { min-width:0; flex:1; gap:4px; }
+.qqdash .page-manage .manage-body .row-label { font-size:14px; font-weight:600; line-height:1.4; }
+.qqdash .page-manage .manage-body .row-sub { font-size:12px; line-height:1.45; color:var(--ink-4); }
+.qqdash .page-manage .row-value { line-height:1.5; color:var(--ink-3); font-size:13px; }
+.qqdash .page-manage .row-value.ok { color:#30d158; }
+.qqdash .page-manage .row-value.link { color:var(--accent); }
+.qqdash .page-manage .row:not(.static):hover { background:var(--op-hover); }
+.qqdash .page-manage .row.static:hover { background:none; }
+.qqdash .page-manage .switch.on { background:var(--accent); }
+.qqdash .page-manage .auth-section { display:flex; flex-direction:column; gap:8px; }
+.qqdash .scope-note { margin:0 24px; }
+.qqdash .scope-note summary {
+  display:flex; align-items:center; gap:8px; width:fit-content; max-width:100%; cursor:pointer; list-style:none;
+  font:400 13px/20px var(--font-sans); color:var(--ink-3); padding:4px 0; border-radius:8px;
+}
+.qqdash .scope-note summary::-webkit-details-marker { display:none; }
+.qqdash .scope-note summary:hover { color:var(--ink); }
+.qqdash .scope-note .note-arrow { transform:rotate(90deg); transition:transform .16s; color:var(--ink-4); }
+.qqdash .scope-note[open] .note-arrow { transform:rotate(-90deg); }
+.qqdash .scope-explainer { padding-top:8px; margin-left:24px; font-size:13px; color:var(--ink); }
+.qqdash .scope-explainer p { margin:0 0 8px; line-height:1.6; }
+.qqdash .scope-explainer a { color:var(--accent); text-decoration:none; }
+.qqdash .scope-explainer a:hover { text-decoration:underline; }
+.qqdash .scope-explainer ul { padding-left:20px; list-style:disc; margin:0 0 10px; line-height:1.7; }
+.qqdash .scope-explainer li+li { margin-top:2px; }
+.qqdash .scope-explainer b { font-weight:600; }
+.qqdash .scope-explainer p:last-child { color:var(--ink-4); margin:0; padding-top:8px; border-top:1px solid var(--op-border); font-size:12px; }
+.qqdash .page-manage .qq-small,.qqdash .page-manage .qq-remove,.qqdash .page-manage .qq-empty {
+  display:inline-flex; flex:none; align-items:center; justify-content:center; gap:4px; height:26px; border-radius:8px; border:1px solid transparent;
+  padding:2px 8px; color:var(--ink); background:var(--qq-control); font:500 13px/20px var(--font-sans); transition:background .15s;
+}
+.qqdash .page-manage .qq-small:hover:not(:disabled) { filter:brightness(.96); }
+.qqdash .page-manage .qq-remove { width:26px; padding:0; background:transparent; color:#ff3b30; }
+.qqdash .page-manage .qq-remove:hover { background:#ff3b3014; }
+.qqdash .page-manage .qq-empty { width:100%; border:1px dashed var(--line); background:none; height:54px; padding:16px; color:var(--ink-3); gap:8px; font-size:12px; font-weight:400; }
+.qqdash .page-manage .qq-empty:hover { color:var(--accent); border-color:var(--accent-border-strong); }
+.qqdash .page-manage input.qq-field {
+  box-sizing:border-box; width:100%; min-width:0; border-radius:8px; font:400 13px/20px var(--font-sans); color:var(--ink);
+  border:1px solid var(--line); height:30px; padding:4px 12px; background:var(--bg-elev); outline:none;
+}
+.qqdash .page-manage input.qq-field:focus { border-color:color-mix(in srgb,var(--accent) 45%,var(--line)); }
+.qqdash .page-manage .qq-check {
+  appearance:none; display:grid; place-items:center; flex:none; width:16px; height:16px; padding:0; margin:2px 0 0;
+  border:1px solid var(--line); border-radius:5px; background:var(--bg-elev); cursor:pointer;
+}
+.qqdash .page-manage .qq-check:checked { background:var(--accent); border-color:var(--accent); }
+.qqdash .page-manage .qq-check:checked::after { content:""; width:5px; height:9px; margin-top:-2px; border:solid #fff; border-width:0 1.5px 1.5px 0; transform:rotate(42deg); }
+.qqdash .page-manage .qq-tag { font:400 12px/19px var(--font-sans); padding:0 8px; border-radius:8px; color:var(--accent); background:var(--accent-soft); }
+.qqdash .page-manage .qq-tag.muted { background:var(--qq-control); color:var(--ink-3); }
+.qqdash .page-manage .qq-copy { margin:0; color:var(--ink-3); font-size:13px; line-height:20px; overflow-wrap:anywhere; }
+@media(max-width:720px) {
+  .qqdash .page-manage .manage-layout { gap:16px; }
+  .qqdash .scope-note { margin:0 16px; }
+  .qqdash .page-manage .manage-body .row { padding:14px 12px; }
+}
+
+.qqdash .page-manage .scope-card .sec-group-title { position:relative; padding-right:54px; }
+.qqdash .page-manage .scope-card .connect-profile-qr-trigger {
+  position:absolute; top:7px; right:16px; padding:0; width:30px; height:30px; justify-content:center;
+  background:none; color:var(--ink-3); border-radius:8px; border:none;
+}
+.qqdash .page-manage .scope-card .connect-profile-qr-trigger:hover { background:var(--op-hover); }
+.qqdash .page-manage .manage-body .row > .switch { width:32px; height:20px; padding:0; border:0; box-shadow:none; }
+.qqdash .page-manage .manage-body .row > .switch:after { width:16px; height:16px; left:2px; top:2px; }
+.qqdash .page-manage .manage-body .row > .switch.on:after { left:14px; }
+.qqdash .page-manage .notify-entry { font-weight:500; background:transparent; color:var(--ink-2); padding:4px 12px; gap:6px; line-height:20px; border:1px solid transparent; }
+.qqdash .page-manage .notify-entry:hover { background:var(--op-hover); }
+.qqdash .page-manage .bot-link-copy,.qqdash .page-manage .bot-manage-qr-trigger { display:inline-grid; place-items:center; padding:0; width:30px; height:30px; background:none; border-radius:8px; color:var(--ink-3); }
+.qqdash .page-manage .bot-link-copy:hover,.qqdash .page-manage .bot-manage-qr-trigger:hover { background:var(--op-hover); }
+.qqdash .page-manage .manage-nav .unread-total { min-width:16px; height:16px; text-align:center; line-height:16px; padding:0 4px; font-size:10px; }
+.qqdash .page-manage .qq-small.remove { color:#ff3b30; background:#ff3b3014; }
+.qqdash .page-manage .picker label .qq-check { margin:0; }
