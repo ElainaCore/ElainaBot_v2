@@ -11,7 +11,6 @@ export const BOT_SECTIONS = [
   { id: 'websocket', title: 'WebSocket', description: '连接方式与自动重连', icon: 'link', column: 1, fields: [
     toggle('websocket.enabled', '启用 WebSocket'), toggle('websocket.subscribe_channel_events', '订阅频道消息'),
     field('websocket.custom_url', '自定义 WS 地址', 'text', '', { full: true, placeholder: '留空使用默认连接地址' }),
-    number('websocket.reconnect_interval', '重连间隔（秒）', 5, { min: 0 }), number('websocket.max_reconnects', '最大重连次数', -1, { min: -1, hint: '-1 表示不限次数' }),
     field('websocket.identify.name', 'Identify 客户端名称', 'select', 'ElainaBot', { full: true, options: ['ElainaBot', 'WorkBuddy', 'OpenClaw', 'Hermes', 'QClaw'] }),
   ] },
   { id: 'message', title: '消息处理', description: '消息格式与指令回复策略', icon: 'chatbubbles', column: 0, fields: [
