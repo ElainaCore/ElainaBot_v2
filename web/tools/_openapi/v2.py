@@ -24,7 +24,84 @@ _V2_ALLOWED_PATHS = frozenset((
 ))
 
 _AVATAR_MAX_SIZE = 2 * 1024 * 1024
+_CARD_BACKGROUND = 4
 _PANEL_MENU_LIMIT = 20
+_ALERT_RECIPIENTS = {
+    '/cgi-bin/v2/bot_dev_setting/sensitive_alert/user/modify': ('uins', 5),
+    '/cgi-bin/v2/bot_dev_setting/sensitive_alert/group/modify': ('group_codes', 6),
+}
+_CHECKED_PATHS = frozenset((
+    *_ALERT_RECIPIENTS,
+    '/cgi-bin/v2/info/panel_menu/modify',
+    '/cgi-bin/v2/info/modify',
+    '/cgi-bin/v2/relation_export/create',
+    '/cgi-bin/v2/relation_export/operate',
+    '/cgi-bin/v2/info/union_app/query',
+    '/cgi-bin/v2/info/union_app/modify',
+    '/cgi-bin/v2/info/union_app/unbind',
+    '/cgi-bin/v2/bot_scope_manager/dev_capability/modify',
+))
+
+
+def _positive_id(value):
+    text = str(value)
+    return text.isascii() and text.isdigit() and not text.startswith('0')
+
+
+def _dashboard_payload_error(path, payload):
+    """校验新版控制台的写请求，凭证与上游响应仍由 v2 代理统一处理。"""
+    if path == '/cgi-bin/v2/info/panel_menu/modify':
+        return _panel_menu_limit_error(payload)
+    if not isinstance(payload, dict):
+        return '请求参数无效'
+    if not _positive_id(payload.get('bot_appid')):
+        return '机器人 AppID 无效'
+    if path in _ALERT_RECIPIENTS:
+        field, min_length = _ALERT_RECIPIENTS[path]
+        ids = payload.get(field)
+        if type(payload.get('action')) is not int or payload['action'] not in (1, 2):
+            return '敏感权限告警操作无效'
+        if not isinstance(ids, list) or not 1 <= len(ids) <= 20:
+            return '请选择 1 至 20 个告警接收对象'
+        if any(not _positive_id(item) or not min_length <= len(str(item)) <= 11 for item in ids):
+            return '告警接收对象号码无效'
+        if len({str(item) for item in ids}) != len(ids):
+            return '告警接收对象不能重复'
+        return ''
+    if path == '/cgi-bin/v2/info/modify':
+        fields = payload.get('filter') or {}
+        if not isinstance(fields, dict):
+            return '资料修改参数无效'
+        if fields.get('feature_preview'):
+            items = payload.get('preview_items')
+            if not isinstance(items, list) or len(items) > 5:
+                return '功能介绍图最多 5 张'
+            if any(not isinstance(item, dict) or not (item.get('url') or item.get('upload_id')) for item in items):
+                return '功能介绍图参数无效'
+        if fields.get('card_background'):
+            cover = payload.get('card_background')
+            if not isinstance(cover, dict) or not any(k in cover for k in ('day_upload_id', 'day_url')):
+                return '资料卡封面参数无效'
+        if fields.get('display_robot_avatar') and not isinstance(payload.get('display_avatar'), bool):
+            return '私聊头像开关参数无效'
+    elif path == '/cgi-bin/v2/relation_export/create':
+        if payload.get('relation_type') not in ('friend', 'group'):
+            return '不支持的导出类型'
+    elif path == '/cgi-bin/v2/relation_export/operate':
+        if not payload.get('task_id') or payload.get('operation_type') not in (1, 2):
+            return '导出任务操作无效'
+    elif path in ('/cgi-bin/v2/info/union_app/query', '/cgi-bin/v2/info/union_app/modify'):
+        if payload.get('app_type') not in (0, 1, 3, 4, 14) or not _positive_id(payload.get('union_appid')):
+            return '互联应用类型或 APPID 无效'
+    elif path == '/cgi-bin/v2/bot_scope_manager/dev_capability/modify':
+        action = payload.get('group_admin_action', {})
+        if not isinstance(action, dict):
+            return '群管理参数无效'
+        for field in ('add_group_ids', 'remove_group_ids'):
+            ids = action.get(field, [])
+            if not isinstance(ids, list) or len(ids) > 20:
+                return '白名单群最多 20 个'
+    return ''
 
 
 def _panel_menu_limit_error(payload):
@@ -217,10 +294,10 @@ async def handle_v2_proxy(request: web.Request):
         path not in _V2_ALLOWED_PATHS and not any(path.startswith(p) for p in _V2_ALLOWED_PREFIXES)
     ):
         return h._err('非法的接口路径')
-    if path == '/cgi-bin/v2/info/panel_menu/modify':
-        limit_error = _panel_menu_limit_error(body.get('payload'))
-        if limit_error:
-            return h._err(limit_error)
+    if path in _CHECKED_PATHS:
+        error = _dashboard_payload_error(path, body.get('payload'))
+        if error:
+            return h._err(error)
     method = body.get('method', 'POST')
     result = await api.v2_request(
         method,
@@ -280,7 +357,7 @@ async def handle_v2_upload_avatar(request: web.Request):
         upload_type = int(str(form.get('type', 2)))
     except ValueError:
         return h._err('图片用途无效')
-    if upload_type not in (1, 2, 3):
+    if upload_type not in (1, 2, 3, _CARD_BACKGROUND):
         return h._err('图片用途无效')
     file = form.get('file')
     if not isinstance(file, FileField) or not file.content_type.startswith('image/'):
@@ -288,6 +365,11 @@ async def handle_v2_upload_avatar(request: web.Request):
     content = file.file.read(_AVATAR_MAX_SIZE + 1)
     if len(content) > _AVATAR_MAX_SIZE:
         return h._err('图片需小于 2MB')
+    if upload_type == _CARD_BACKGROUND and not (
+        (file.content_type == 'image/jpeg' and content.startswith(b'\xff\xd8\xff'))
+        or (file.content_type == 'image/png' and content.startswith(b'\x89PNG\r\n\x1a\n'))
+    ):
+        return h._err('资料卡封面仅支持 JPG 或 PNG 图片')
 
     api = h._get_bot_api()
     if not api:
@@ -300,6 +382,8 @@ async def handle_v2_upload_avatar(request: web.Request):
     try:
         bot_appid = int(str(form.get('bot_appid', 0)))
     except ValueError:
+        return h._err('机器人 AppID 无效')
+    if upload_type == _CARD_BACKGROUND and bot_appid <= 0:
         return h._err('机器人 AppID 无效')
 
     result = await api.v2_request(
