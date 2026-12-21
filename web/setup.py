@@ -203,6 +203,7 @@ def _make_media_handler(media_dir: str):
 
     return handler
 
+
 _ASSET_REF_PATTERN = re.compile(r'(?:/web/)?assets/[A-Za-z0-9_.-]+\.(?:css|js)')
 
 
@@ -241,33 +242,9 @@ def _select_dist_dir(project_dir: str, web_dir: str) -> str:
     return existing[0] if existing else candidates[0]
 
 
-_ASSET_REF_RE = re.compile(r'((?:src|href)=")(/web/assets/[^"?]+)(")')
-
-
-def _dist_version(dist_root: str) -> int:
-    """以产物文件最新修改时间作为版本号"""
-    latest = 0
-    assets = os.path.join(dist_root, 'assets')
-    for d in (dist_root, assets):
-        if not os.path.isdir(d):
-            continue
-        for name in os.listdir(d):
-            p = os.path.join(d, name)
-            if os.path.isfile(p):
-                latest = max(latest, int(os.path.getmtime(p)))
-    return latest
-
-
-def _serve_index(dist_root: str, index_path: str):
-    """返回 index.html, 给资源引用附加 ?v=版本号 使更新后自动拉取新文件"""
-    try:
-        with open(index_path, encoding='utf-8') as f:
-            html = f.read()
-        ver = _dist_version(dist_root)
-        html = _ASSET_REF_RE.sub(lambda m: f'{m.group(1)}{m.group(2)}?v={ver}{m.group(3)}', html)
-        return web.Response(text=html, content_type='text/html', headers={'Cache-Control': 'no-store'})
-    except OSError:
-        return web.FileResponse(index_path, headers={'Content-Type': 'text/html', 'Cache-Control': 'no-store'})
+def _serve_index(index_path: str):
+    # 入口预加载和 ES 模块导入须使用同一 URL，单独加 ?v 会重复下载并执行模块。
+    return web.FileResponse(index_path, headers={'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store'})
 
 
 def _make_spa_handler(dist_dir: str):
@@ -281,7 +258,7 @@ def _make_spa_handler(dist_dir: str):
         file_path = os.path.join(dist_root, path.replace('/', os.sep))
         real_path = os.path.realpath(file_path)
         if real_path != dist_root and not real_path.startswith(dist_root + os.sep):
-            return _spa_index_or_404(dist_root)
+            raise web.HTTPForbidden()
 
         if os.path.isfile(real_path):
             file_path = real_path
@@ -291,7 +268,7 @@ def _make_spa_handler(dist_dir: str):
             if ct:
                 headers['Content-Type'] = ct
             if ext == '.html':
-                return _serve_index(dist_root, file_path)
+                return _serve_index(file_path)
             if '/assets/' in path or path.startswith('assets/'):
                 # 产物文件名不带 hash, 更新后强缓存会导致新旧分块混用报错; 用协商缓存 (304)
                 headers['Cache-Control'] = 'no-cache, must-revalidate'
@@ -309,7 +286,7 @@ def _spa_index_or_404(dist_root: str):
     """SPA 回退: 返回 index.html, 不存在则 404"""
     index = os.path.join(dist_root, 'index.html')
     if os.path.isfile(index):
-        return _serve_index(dist_root, index)
+        return _serve_index(index)
     return web.Response(text='Not Found', status=404)
 
 

@@ -21,14 +21,15 @@ _base_dir = ''
 # 判断是否为返回结果集的查询
 _READ_PATTERN = re.compile(r'^\s*(SELECT|PRAGMA|EXPLAIN|WITH)\b', re.IGNORECASE)
 _SQLITE_EXTENSIONS = ('.db', '.db3', '.s3db', '.sl3', '.sqlite', '.sqlite3')
-_USER_TABLES = "SELECT name FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*'"
+_USER_TABLES = "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*'"
 
 
 def _is_sqlite_path(path):
     return os.fspath(path).lower().endswith(_SQLITE_EXTENSIONS)
 
 
-def _quote_identifier(name):
+def _quote_identifier(name: str) -> str:
+    """引用已从 SQLite 元数据确认的表名或列名，数据值仍使用参数绑定。"""
     return '"' + name.replace('"', '""') + '"'
 
 
@@ -170,6 +171,10 @@ def _open_readwrite(db_path):
     return conn
 
 
+def _table_columns(conn, table):
+    return conn.execute('SELECT * FROM pragma_table_info(?)', (table,)).fetchall()
+
+
 def _list_tables_sync(db_path):
     """读取数据库表结构和行数。"""
     with contextlib.closing(_open_readonly(db_path)) as conn:
@@ -186,7 +191,7 @@ def _list_tables_sync(db_path):
                     'notnull': bool(col['notnull']),
                     'pk': bool(col['pk']),
                 }
-                for col in conn.execute(f'PRAGMA table_info({quoted_table})')
+                for col in _table_columns(conn, tname)
             ]
             tables.append({'name': tname, 'count': count, 'columns': columns})
     return tables
@@ -194,16 +199,13 @@ def _list_tables_sync(db_path):
 
 def _table_metadata(conn, table):
     """返回表元数据, 并明确区分普通表与 WITHOUT ROWID 表。"""
-    schema = conn.execute(
-        "SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
-        (table,),
-    ).fetchone()
+    schema = conn.execute(f'{_USER_TABLES} AND name=?', (table,)).fetchone()
     if not schema:
         raise LookupError(f'表不存在: {table}')
-    quoted_table = '"' + table.replace('"', '""') + '"'
-    columns = list(conn.execute(f'PRAGMA table_info({quoted_table})'))
-    without_rowid = bool(re.search(
-        r'\bWITHOUT\s+ROWID\b', schema['sql'] or '', re.IGNORECASE))
+    columns = _table_columns(conn, table)
+    # 仅检查建表语句末尾的选项，避免将表名或列名中的 WITHOUT ROWID 当成表选项。
+    options = (schema['sql'] or '').rpartition(')')[2]
+    without_rowid = bool(re.search(r'\bWITHOUT\s+ROWID\b', options, re.IGNORECASE))
     primary_key = [
         col['name'] for col in sorted(columns, key=lambda col: col['pk'])
         if col['pk']
@@ -233,21 +235,20 @@ def _query_table_sync(db_path, table, page, page_size, order_by, order_dir):
     """执行分页查询。"""
     with contextlib.closing(_open_readonly(db_path)) as conn:
         columns, without_rowid, primary_key = _table_metadata(conn, table)
-        total = conn.execute(f'SELECT COUNT(*) as c FROM {_quote_identifier(table)}').fetchone()['c']
+        quoted_table = _quote_identifier(table)
+        total = conn.execute(f'SELECT COUNT(*) as c FROM {quoted_table}').fetchone()['c']
         # 旧版前端或外部调用可能仍传入 rowid；对无 rowid 表以及未知列
         # 统一回退到安全默认排序，避免再次把查询打成 500。
-        column_names = {col['name'] for col in columns}
-        if order_by not in column_names:
-            order_by = ''
-        order_clause = (
-            f'ORDER BY {_quote_identifier(order_by)} {order_dir}'
-            if order_by else _default_order(primary_key, without_rowid)
-        )
+        if order_by and any(col['name'] == order_by for col in columns):
+            direction = 'ASC' if isinstance(order_dir, str) and order_dir.upper() == 'ASC' else 'DESC'
+            order_clause = f'ORDER BY {_quote_identifier(order_by)} {direction}'
+        else:
+            order_clause = _default_order(primary_key, without_rowid)
         offset = (page - 1) * page_size
         select_clause = (
             'rowid AS _rowid, *' if not without_rowid else '*')
         rows = conn.execute(
-            f'SELECT {select_clause} FROM "{table}" {order_clause} LIMIT ? OFFSET ?',
+            f'SELECT {select_clause} FROM {quoted_table} {order_clause} LIMIT ? OFFSET ?',
             (page_size, offset),
         ).fetchall()
         data = []
@@ -345,12 +346,13 @@ def _search_database_sync(db_path, keyword, limit, table='', column=''):
 
 def _delete_rows_sync(db_path, table, rowids):
     """删除普通表的 rowid 或 WITHOUT ROWID 表的合成主键行键。"""
-    with contextlib.closing(_open_readwrite(db_path)) as conn:
+    with contextlib.closing(_open_readwrite(db_path)) as conn, conn:
         _columns, without_rowid, primary_key = _table_metadata(conn, table)
+        quoted_table = _quote_identifier(table)
         if without_rowid:
             if not primary_key:
                 raise ValueError(f'表没有可用主键: {table}')
-            clauses = []
+            key_clause = ' AND '.join(f'{_quote_identifier(name)}=?' for name in primary_key)
             params = []
             for rowid in rowids:
                 try:
@@ -359,20 +361,14 @@ def _delete_rows_sync(db_path, table, rowids):
                     raise ValueError('无效的合成行键') from None
                 if not isinstance(values, list) or len(values) != len(primary_key):
                     raise ValueError('无效的合成行键')
-                clauses.append('(' + ' AND '.join(
-                    f'"{name}"=?' for name in primary_key) + ')')
-                params.extend(values)
-            cursor = conn.execute(
-                f'DELETE FROM "{table}" WHERE ' + ' OR '.join(clauses), params)
+                params.append(values)
         else:
-            if not all(isinstance(rowid, int) for rowid in rowids):
+            if not all(type(rowid) is int for rowid in rowids):
                 raise ValueError('rowids 必须是整数数组')
-            placeholders = ','.join('?' * len(rowids))
-            cursor = conn.execute(
-                f'DELETE FROM "{table}" WHERE rowid IN ({placeholders})', rowids)
-        deleted = cursor.rowcount
-        conn.commit()
-    return deleted
+            key_clause = 'rowid=?'
+            params = [(rowid,) for rowid in rowids]
+        cursor = conn.executemany(f'DELETE FROM {quoted_table} WHERE {key_clause}', params)
+        return cursor.rowcount
 
 
 # ==================== API handlers ====================
@@ -415,20 +411,12 @@ async def handle_query_table(request: web.Request):
 
     if not db_path or not table:
         return error('缺少参数', status=400)
+    if not all(isinstance(value, str) for value in (db_path, table, order_by, order_dir)):
+        return error('path、table、order_by 和 order_dir 必须是字符串', status=400)
 
     valid, abs_path = _validate_db_path(db_path)
     if not valid:
         return error('无效路径', status=403)
-
-    # 防注入: 表名只允许字母数字下划线
-    if not re.match(r'^[\w]+$', table):
-        return error('无效表名', status=400)
-
-    if order_dir.upper() not in ('ASC', 'DESC'):
-        order_dir = 'DESC'
-
-    if order_by and not re.match(r'^[\w]+$', order_by):
-        order_by = ''
 
     try:
         result = await asyncio.to_thread(_query_table_sync, abs_path, table, page, page_size, order_by, order_dir)
@@ -580,8 +568,8 @@ async def handle_delete_rows(request: web.Request):
     if not db_path or not table or not rowids:
         return error('缺少参数 (path/table/rowids)', status=400)
 
-    if not re.match(r'^[\w]+$', table):
-        return error('无效表名', status=400)
+    if not isinstance(db_path, str) or not isinstance(table, str):
+        return error('path 和 table 必须是字符串', status=400)
 
     if not isinstance(rowids, list) or not all(
         isinstance(rowid, (int, str)) and not isinstance(rowid, bool)
