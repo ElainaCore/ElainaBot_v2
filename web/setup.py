@@ -178,6 +178,7 @@ def setup_web(app: web.Application, bot_manager, base_dir: str) -> str | None:
 
 _MIME = {
     '.js': 'application/javascript',
+    '.wasm': 'application/wasm',
     '.css': 'text/css',
     '.html': 'text/html',
     '.json': 'application/json',
@@ -197,7 +198,7 @@ def _make_media_handler(media_dir: str):
     async def handler(request: web.Request):
         filename = request.match_info['filename']
         path = os.path.realpath(os.path.join(media_root, filename))
-        if os.path.basename(filename) != filename or not path.startswith(media_root + os.sep) or not os.path.isfile(path):
+        if filename.lower().endswith('.ref') or os.path.basename(filename) != filename or not path.startswith(media_root + os.sep) or not os.path.isfile(path):
             raise web.HTTPNotFound()
         return web.FileResponse(path, headers={'Cache-Control': 'private, no-store'})
 

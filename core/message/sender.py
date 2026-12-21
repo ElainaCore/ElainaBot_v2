@@ -33,6 +33,7 @@ from core.message._status import Action, TargetError, group_refresh_error, targe
 from core.message.keyboard import build_keyboard, convert_simple_ark_data
 from core.message.media import CHUNK_THRESHOLD, _resolve_upload_ep, upload_local_file, upload_media_bytes, upload_media_via_url
 from core.message.media import get_image_size as _get_image_size
+from core.message.media_preview import bind_preview, remember_preview
 from core.message.template import tpl
 from core.storage.group_profile import GROUP_RECORD_COLUMNS, admin_permissions, group_bot_fields, group_profile_fields
 from core.storage.members import merge_member_page_rows
@@ -621,7 +622,7 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
     async def send_image(self, target_type, target_id, image_data, content='', *, msg_id=None):
         """主动推送图片 (target_type: 'group' 或 'user')"""
         prefix = 'groups' if target_type == 'group' else 'users'
-        file_info = await upload_media_bytes(self, image_data, 1, f'/v2/{prefix}/{target_id}/files')
+        file_info = await self._upload_with_preview(image_data, 1, f'/v2/{prefix}/{target_id}/files')
         if not file_info:
             return False, {'message': '图片上传失败'}
         payload = {
@@ -1447,7 +1448,16 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
         endpoint = event.media_upload_endpoint
         if not endpoint:
             return None
-        return await upload_media_bytes(self, file_bytes, file_type, endpoint, file_name=file_name)
+        return await self._upload_with_preview(file_bytes, file_type, endpoint, file_name=file_name)
+
+    async def _upload_with_preview(self, file_bytes, file_type, endpoint, *, file_name=None):
+        file_info = await upload_media_bytes(self, file_bytes, file_type, endpoint, file_name=file_name)
+        if file_info:
+            if isinstance(file_bytes, bytes):
+                await bind_preview(self, file_info, await self._save_media(file_bytes, file_type))
+            else:
+                remember_preview(self._appid, file_info, file_type, file_bytes)
+        return file_info
 
     # ==================== 载荷构建 ====================
 

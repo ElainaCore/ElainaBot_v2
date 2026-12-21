@@ -16,6 +16,7 @@ from urllib.parse import quote
 from aiohttp import BodyPartReader, web
 
 import web.tools._message.shared as _shared
+from core.message.media_preview import bind_preview, find_preview, media_type, preview_from_media, preview_label
 from core.storage.group_profile import GROUP_RECORD_COLUMNS, group_bot_fields, group_profile_fields
 from web.response import error, json_body, ok
 from web.tools._bots import iter_bots
@@ -31,6 +32,7 @@ from web.tools._message.media import (
     _send_media_bytes,
     _send_media_url,
     _upload_markdown_image,
+    _web_send_media,
 )
 from web.tools._message.query import (
     _fill_chat_previews_sync,
@@ -333,7 +335,7 @@ async def handle_send_message(request: web.Request):
 
     try:
         # 支持 multipart/form-data 和 JSON
-        image_data = media_data = None
+        image_data = media_data = preview_data = None
         image_name = media_name = ''
         if request.content_type and 'multipart' in request.content_type:
             reader = await request.multipart()
@@ -349,27 +351,55 @@ async def handle_send_message(request: web.Request):
                 elif name == 'media':
                     media_data = await part.read()
                     media_name = part.filename or ''
+                elif name == 'preview':
+                    preview_data = bytes(await part.read())
                 else:
                     fields[name] = (await part.read()).decode('utf-8', errors='replace')
         else:
-            fields = await request.json()
+            fields = await json_body(request)
+            if fields is None:
+                return error('消息参数格式错误')
 
         chat_type = fields.get('chat_type', '')
         chat_id = fields.get('chat_id', '')
         appid = fields.get('appid', '')
-        msg_type = fields.get('msg_type', 'text')
-        content = fields.get('content', '').strip()
+        # 面板表单传 file_info，QQ 原始 JSON 传 msg_type=7 和 media.file_info。
+        media = fields.get('media', {})
+        if not isinstance(media, dict):
+            return error('media 格式错误')
+        has_info = 'file_info' in fields or 'file_info' in media
+        msg_type = fields.get('msg_type', 'media' if has_info else 'text')
+        direct = msg_type in (7, '7') or has_info
+        file_info = fields.get('file_info', media.get('file_info'))
+        if direct:
+            if msg_type not in (7, '7', 'media') or image_data is not None or media_data is not None:
+                return error('file_info 只能用于媒体直发，不能同时上传发送文件')
+            if 'file_info' in media and file_info != media['file_info']:
+                return error('file_info 不一致')
+            file_info = file_info.strip() if isinstance(file_info, str) else ''
+            if not file_info or len(file_info) > 16384 or not file_info.isprintable() or any(c.isspace() for c in file_info):
+                return error('请输入有效的 file_info')
+            msg_type = 'media'
+        if preview_data is not None and (not direct or not preview_data):
+            return error('请为 file_info 关联有效的本地预览文件')
+        content = fields.get('caption', fields.get('content', '')) if direct else fields.get('content', '')
+        if not isinstance(content, str):
+            return error('消息内容格式错误')
+        content = content.strip()
         image_marker = fields.get('image_marker')
         msg_id = fields.get('msg_id', '')
         send_mode = fields.get('send_mode', 'default') or 'default'
         custom_id = fields.get('custom_id', '').strip()
         message_reference_id = fields.get('message_reference_id', '').strip()
         quote_message_id = (fields.get('quote_message_id') or fields.get('message_reference_message_id') or '').strip()
-        media_file_type = int(fields.get('media_file_type', '1'))
+        kind = fields.get('media_file_type', fields.get('file_type', media.get('file_type', 0 if direct else 1)))
+        media_file_type = media_type(kind)
+        if msg_type == 'media' and not media_file_type and (not direct or str(kind) != '0' or preview_data):
+            return error('请选择有效的媒体类型')
         ark_template_id = int(fields.get('ark_template_id', '23'))
         card_type = fields.get('card_type', 'tuwen') or 'tuwen'
 
-        if not chat_type or not chat_id:
+        if chat_type not in ('group', 'user') or not chat_id:
             return web.json_response({'success': False, 'message': '缺少 chat_type/chat_id'}, status=400)
         if image_data is not None and not image_data:
             return error('图片数据为空')
@@ -382,7 +412,7 @@ async def handle_send_message(request: web.Request):
                 return error('图片标记需要对应的 Markdown 图片附件')
             if not image_marker or content.count(image_marker) != 1:
                 return error('请在正文中保留一个图片标记')
-        if not content and not image_data and not media_data and msg_type != 'ark':
+        if not content and not image_data and not media_data and not direct and msg_type != 'ark':
             return web.json_response({'success': False, 'message': '消息内容为空'}, status=400)
 
         bot = _get_bot(appid)
@@ -435,7 +465,18 @@ async def handle_send_message(request: web.Request):
         # 发送 — sender.send_to_* 内部已记录日志, 其余路径需手动记录
         need_log = True
         send_payload = {}
-        if msg_type == 'media' and media_data:
+        if direct:
+            ok, data, send_payload = await _web_send_media(
+                sender,
+                file_info=file_info,
+                content=content,
+                group_id=gid,
+                user_id=uid,
+                msg_id=msg_id,
+                event_id=event_id,
+                message_reference_id=message_reference_id,
+            )
+        elif msg_type == 'media' and media_data:
             # 旧版面板随文件把配文放在 content，只有未上传文件时 content 才是媒体 URL。
             content = fields.get('caption', content).strip()
             ok, data, send_payload = await _send_media_bytes(
@@ -511,10 +552,14 @@ async def handle_send_message(request: web.Request):
         if ok:
             if need_log:
                 media_label = ''
-                if image_data:
-                    media_label = await sender._save_media(image_data, 1)
-                elif media_data:
-                    media_label = await sender._save_media(media_data, media_file_type)
+                local_data = image_data or media_data or preview_data
+                if local_data:
+                    media_label = await sender._save_media(local_data, 1 if image_data else media_file_type)
+                elif direct:
+                    # 原始凭据和预览文件均不写入可见正文。类型未知时避免误当成图片。
+                    preview = await asyncio.to_thread(find_preview, sender, file_info)
+                    kind, url = preview or preview_from_media(media)
+                    media_label = preview_label(kind or media_file_type, url)
                 display = _build_display(
                     msg_type,
                     content,
@@ -524,6 +569,8 @@ async def handle_send_message(request: web.Request):
                     media_label,
                     card_type,
                 )
+                if local_data or msg_type == 'media':
+                    await bind_preview(sender, send_payload['media']['file_info'], media_label or display)
                 _log_sent_message(bot, chat_type, chat_id, display, bot_appid, bot_name, bot_qq, send_payload, data)
             return web.json_response({'success': True, 'message': '发送成功'})
         err_msg = data.get('message', '发送失败') if isinstance(data, dict) else str(data)

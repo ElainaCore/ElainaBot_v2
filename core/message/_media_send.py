@@ -17,6 +17,7 @@ from core.message._http import (
 )
 from core.message._status import VOICE_TOO_LONG
 from core.message.media import CHUNK_THRESHOLD, _resolve_upload_ep, upload_local_file, upload_media_bytes, upload_media_via_url
+from core.message.media_preview import MEDIA_EXTENSIONS, MEDIA_TYPES, bind_preview
 from core.message.response import extract_message_id
 from core.message.silk import convert_to_silk, local_silk_file, voice_input
 from core.message.voice import split_voice
@@ -29,8 +30,8 @@ log = get_logger(FRAMEWORK, '消息发送')
 class _MediaSendMixin:
     """媒体发送 Mixin"""
 
-    _MEDIA_TYPE_NAMES = {1: '图片', 2: '视频', 3: '语音', 4: '文件'}
-    _MEDIA_TYPE_EXTS = {1: '.png', 2: '.mp4', 3: '.silk', 4: '.dat'}
+    _MEDIA_TYPE_NAMES = MEDIA_TYPES
+    _MEDIA_TYPE_EXTS = MEDIA_EXTENSIONS
 
     # 宿主类 (MessageSender) 提供的属性/方法声明
     _appid: str
@@ -204,7 +205,7 @@ class _MediaSendMixin:
                     log.warning(f'[{self._appid}] {type_name}发送失败: URL直传与本地下载均失败 (url={original_url}, resp={event.error if event else None})')
             return None
 
-        if original_url:
+        if original_url and not isinstance(data, bytes):
             media_label = f'[{type_name}]{original_url.split("?", 1)[0]}'
         else:
             media_label = await self._save_media(data, file_type)
@@ -286,6 +287,8 @@ class _MediaSendMixin:
         success, data = await self._send_with_error_handling(endpoint, payload, event, content, media_label=media_label)
         if success:
             self._maybe_auto_recall(event, data, auto_delete_time)
+            if media_label:
+                await bind_preview(self, file_info, media_label)
         return data
 
     async def _auto_recall(self, template, message_id, handler, delay):

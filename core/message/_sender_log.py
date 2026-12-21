@@ -7,6 +7,7 @@ import json
 from core.base.config import cfg
 from core.base.logger import FRAMEWORK, report_error_raw
 from core.message._http import MSG_TYPE_MEDIA, _send_log_context
+from core.message.media_preview import cached_preview, preview_from_media, preview_label
 from core.message.response import extract_message_id, extract_reference_id
 from core.message.template import tpl
 from core.module.hook import get_hook_manager as _get_hooks
@@ -68,6 +69,11 @@ class _SenderLogMixin:
             or ''
         )
         if payload.get('msg_type') == MSG_TYPE_MEDIA:
+            media = payload.get('media')
+            if not media_label and isinstance(media, dict):
+                kind, url = cached_preview(self._appid, media.get('file_info')) or preview_from_media(media)
+                if kind:
+                    media_label = preview_label(kind, url)
             label = media_label or '[media]'
             text = f'{label} {text}'.rstrip() if text else label
         kb = payload.get('keyboard')

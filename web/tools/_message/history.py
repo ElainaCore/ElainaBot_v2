@@ -10,6 +10,7 @@ from pathlib import Path
 from urllib.parse import parse_qs
 
 import web.tools._message.shared as shared
+from core.message.media_preview import cached_preview, find_preview, media_type, preview_from_label, preview_from_media, preview_label, remember_preview
 from core.message.parsers.base import MessageUtils
 
 _COLS = 'id,timestamp,message_id,reference_id,user_id,group_id,content,raw_message,plugin_name,direction'
@@ -44,17 +45,47 @@ def _decode(value, scope):
         raise ValueError('无效的历史消息游标') from exc
 
 
-def _restore_media_content(row):
+def _restore_media_content(row, sender=None):
     raw = row.get('raw_message')
-    if row.get('direction') != 'receive' or row.get('content') or not raw or not raw.lstrip().startswith('{'):
+    content = row.get('content') or ''
+    outgoing = row.get('direction') == 'send'
+    if not isinstance(raw, str) or not raw.lstrip().startswith('{'):
+        return
+    if outgoing:
+        if '"file_info"' not in raw:
+            return
+    elif row.get('direction') != 'receive' or content:
         return
     try:
         payload = json.loads(raw)
     except ValueError:
         return
     data = payload.get('d', payload)
-    if isinstance(data, dict):
-        row['content'] = MessageUtils.media_attachment_label(data.get('attachments')) or row['content']
+    if not isinstance(data, dict):
+        return
+    if not outgoing:
+        row['content'] = MessageUtils.media_attachment_label(data.get('attachments')) or content
+        return
+    media = data.get('media')
+    if data.get('msg_type') not in (7, '7') or not isinstance(media, dict) or not media.get('file_info'):
+        return
+    file_info = media['file_info']
+    # 旧记录的资源可能在配文前，也可能在最后一行。读取时可复用已有地址。
+    existing = preview_from_label(content.rsplit('\n', 1)[-1]) or preview_from_label(content.split('\n', 1)[0])
+    if existing:
+        appid = getattr(sender, '_appid', '')
+        if not cached_preview(appid, file_info):
+            remember_preview(appid, file_info, *existing)
+        return
+    kind, url = find_preview(sender, file_info) or preview_from_media(media)
+    kind = kind or media_type(data.get('file_type'))
+    if content and not url and not content.startswith('[media]'):
+        return
+    caption = data.get('content')
+    if not isinstance(caption, str) or not caption:
+        caption = content.removeprefix('[media]').strip() if content.startswith('[media]') else ''
+    label = preview_label(kind, url)
+    row['content'] = f'{caption}\n{label}' if caption else label
 
 
 def _read(inst, kind, day, sql, params, *, include_raw=True):
@@ -67,7 +98,7 @@ def _read(inst, kind, day, sql, params, *, include_raw=True):
         rows = []
         for entry in conn.execute(sql, params):
             row = dict(entry)
-            _restore_media_content(row)
+            _restore_media_content(row, getattr(inst, 'sender', None))
             if not include_raw:
                 raw = row.pop('raw_message', '')
                 row['recalled'] = raw == '[recalled]'

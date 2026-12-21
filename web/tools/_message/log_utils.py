@@ -4,6 +4,7 @@ import json
 import logging
 
 import web.ws as _ws
+from core.message.media_preview import preview_label
 from core.message.response import extract_message_id, extract_reference_id
 
 log = logging.getLogger('ElainaBot.web.message')
@@ -14,8 +15,7 @@ def _build_display(msg_type, content, image_data, media_file_type, ark_template_
     if media_label and (image_data or msg_type == 'media'):
         return f'{content}\n{media_label}' if content else media_label
     if msg_type == 'media':
-        type_names = {1: '图片', 2: '视频', 3: '语音', 4: '文件'}
-        return f'[{type_names.get(media_file_type, "?")}] {content}'
+        return f'{preview_label(media_file_type)} {content}'
     if msg_type == 'ark':
         return f'[ARK:{ark_template_id}] {content[:200]}'
     if msg_type == 'card':
