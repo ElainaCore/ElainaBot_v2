@@ -12,6 +12,7 @@ import SvgIcon from '../components/SvgIcon.vue'
 import MessageAvatar from '../components/messages/MessageAvatar.vue'
 import MessageContent from '../components/messages/MessageContent.vue'
 import MessageVideo from '../components/messages/MessageVideo.vue'
+import MessageVoice from '../components/messages/MessageVoice.vue'
 import GroupAnnouncements from '../components/messages/GroupAnnouncements.vue'
 import GroupStatus from '../components/messages/GroupStatus.vue'
 
@@ -37,6 +38,11 @@ const msgType = ref('markdown')
 const msgText = ref('')
 const imgFile = ref(null)
 const mediaFile = ref(null)
+const directMedia = ref(false)
+const fileInfo = ref('')
+const directCaption = ref('')
+const directType = ref('0')
+const previewFile = ref(null)
 const pastedImage = ref(null)
 const markdownImageAvailable = ref(false)
 const imageThumb = ref(null)
@@ -51,8 +57,15 @@ const historyCursor = ref('')
 const hasMore = ref(true)
 const loadingOlder = ref(false)
 const mediaFileType = ref('1')
+const selectedMediaType = computed({
+  get: () => directMedia.value ? directType.value : mediaFileType.value,
+  set(value) {
+    if (directMedia.value) directType.value = value
+    else mediaFileType.value = value
+  }
+})
 const mediaAccept = computed(
-  () => ({ 1: 'image/*', 2: 'video/*', 3: 'audio/*', 4: '*/*' })[mediaFileType.value] || '*/*'
+  () => ({ 1: 'image/*', 2: 'video/*', 3: 'audio/*,.silk,.slk', 4: '*/*' })[selectedMediaType.value] || '*/*'
 )
 const sendMode = ref('default')
 const customSendId = ref('')
@@ -317,6 +330,7 @@ const markerError = computed(() => {
 })
 const canSend = computed(() => {
   if (!current.value || sending.value) return false
+  if (directMedia.value) return !!fileInfo.value && !/[\s{}]/.test(fileInfo.value)
   if (pastedImage.value) return !markerError.value && canSendPastedImage(msgType.value)
   if (msgType.value === 'ark') return buildArkKv().length > 0
   if (msgType.value === 'card') return Object.keys(buildCardContent()).length > 0
@@ -378,6 +392,7 @@ function canSendPastedImage(value) {
   return value === 'media' || (value === 'markdown' && markdownImageAvailable.value)
 }
 function selectMsgType(value) {
+  if (value !== 'media') directMedia.value = false
   if (pastedImage.value && value !== msgType.value) {
     if (value === 'media') removeImageMarker()
     if (value === 'markdown') insertImageMarker(pastedImage.value.offset)
@@ -921,6 +936,8 @@ function resetConversation() {
   detailsVisible.value = false
   showPreview.value = false
   newMessageCount.value = 0
+  directMedia.value = false
+  clearDirectMedia()
   clearImg()
   clearMediaFile()
 }
@@ -1657,6 +1674,52 @@ function clearMediaFile() {
   mediaFile.value = null
 }
 
+function clearDirectMedia() {
+  fileInfo.value = ''
+  directCaption.value = ''
+  directType.value = '0'
+  previewFile.value = null
+}
+
+function readFileInfo(event) {
+  const value = event.target.value.trim()
+  if (fileInfo.value && value !== fileInfo.value) previewFile.value = null
+  fileInfo.value = value
+  sendErr.value = ''
+  if (!value.startsWith('{')) {
+    if (/\s/.test(value)) sendErr.value = 'file_info 不能包含空白字符'
+    return
+  }
+  try {
+    // 只导入媒体和说明，发送目标及回复 ID 始终由当前会话决定。
+    let payload
+    try {
+      payload = JSON.parse(value)
+    } catch {
+      // 兼容从 Markdown 复制时附带的行尾反斜杠和转义句点。
+      payload = JSON.parse(value.replace(/\\\r?\n/g, '\n').replace(/\\\./g, '.'))
+    }
+    const media = payload.media || payload
+    if (typeof media.file_info !== 'string' || !media.file_info.trim() || /[\s{}]/.test(media.file_info.trim())) throw new Error()
+    fileInfo.value = media.file_info.trim()
+    if (typeof payload.content === 'string') directCaption.value = payload.content
+    const type = String(media.file_type || payload.file_type || '')
+    if (mediaTypeOptions.some(option => option.value === type)) directType.value = type
+  } catch {
+    sendErr.value = '无法读取 file_info，请粘贴完整的媒体 JSON 或单独的 file_info 值'
+  }
+}
+
+function onPreviewSelect(event) {
+  const file = event.target.files?.[0]
+  if (!file) return
+  event.target.value = ''
+  previewFile.value = file
+  const mime = file.type.split('/')[0]
+  const detected = /\.(silk|slk)$/i.test(file.name) ? '3' : ({ image: '1', video: '2', audio: '3' })[mime]
+  directType.value = detected || (directType.value === '0' ? '4' : directType.value)
+}
+
 function resizeEditor() {
   const editor = editorRef.value
   if (!editor) return
@@ -1678,7 +1741,7 @@ async function sendMsg() {
   sending.value = true
   sendErr.value = ''
   try {
-    let content = msgText.value.trim()
+    let content = (directMedia.value ? directCaption.value : msgText.value).trim()
     if (msgType.value === 'ark') content = JSON.stringify(buildArkKv())
     if (msgType.value === 'card') content = JSON.stringify(buildCardContent())
     const fd = new FormData()
@@ -1722,9 +1785,14 @@ async function sendMsg() {
       }
     }
     if (msgType.value === 'media') {
-      fd.append('media_file_type', mediaFileType.value)
-      const media = pastedImage.value ? imgFile.value : mediaFile.value
-      if (media) fd.append('media', media)
+      fd.append('media_file_type', selectedMediaType.value)
+      if (directMedia.value) {
+        fd.append('file_info', fileInfo.value.trim())
+        if (previewFile.value) fd.append('preview', previewFile.value)
+      } else {
+        const media = pastedImage.value ? imgFile.value : mediaFile.value
+        if (media) fd.append('media', media)
+      }
     }
     if (msgType.value === 'ark') fd.append('ark_template_id', arkTpl.value)
     if (msgType.value === 'card') fd.append('card_type', 'tuwen')
@@ -1732,7 +1800,8 @@ async function sendMsg() {
     if (_unmounted || selection !== _selectId) return
     if (res.data?.success) {
       showPreview.value = false
-      msgText.value = ''
+      if (!directMedia.value) msgText.value = ''
+      clearDirectMedia()
       clearImg()
       clearMediaFile()
       clearQuote()
@@ -2268,12 +2337,11 @@ onUnmounted(() => {
                                   @preview-image="previewImg"
                                   @media-load="onMediaLoad"
                                 />
-                                <audio
+                                <MessageVoice
                                   v-else-if="message._media.type === '语音'"
+                                  :key="message._media.src"
                                   :src="message._media.src"
-                                  controls
-                                  preload="none"
-                                  class="message-audio"
+                                  @media-load="onMediaLoad"
                                 />
                                 <span v-else-if="message._media.type === '视频' && message._media.failed">
                                   [视频]加载失败，已过期
@@ -2442,6 +2510,15 @@ onUnmounted(() => {
                     </div>
                     <div class="composer-header-actions">
                       <button
+                        v-if="msgType === 'media'"
+                        type="button"
+                        class="preview-toggle"
+                        :class="{ active: directMedia }"
+                        :aria-pressed="directMedia"
+                        :disabled="sending || !!pastedImage || !!mediaFile || !!imgFile"
+                        @click="directMedia = !directMedia; sendErr = ''"
+                      >file_info 直发</button>
+                      <button
                         v-if="msgType === 'markdown'"
                         class="preview-toggle"
                         :class="{ active: showPreview }"
@@ -2537,6 +2614,27 @@ onUnmounted(() => {
                       />
                     </label>
                   </div>
+                  <div v-else-if="directMedia" class="file-info-editor">
+                    <textarea
+                      rows="1"
+                      :value="fileInfo"
+                      :disabled="sending"
+                      aria-label="file_info"
+                      placeholder="粘贴 file_info 或媒体消息 JSON"
+                      autocomplete="off"
+                      spellcheck="false"
+                      @input="readFileInfo"
+                      @keydown="onKeydown"
+                    />
+                    <input v-model="directCaption" :disabled="sending" aria-label="媒体说明" placeholder="媒体说明（可选）" @keydown="onKeydown" />
+                    <span v-if="!previewFile">优先使用缓存。关联文件仅供预览，不会发到 QQ。</span>
+                    <div v-else class="attachment-chip">
+                      <span>仅预览 · {{ previewFile.name }}</span>
+                      <button type="button" class="icon-button" :disabled="sending" aria-label="移除预览文件" @click="previewFile = null">
+                        <SvgIcon name="x" :size="14" />
+                      </button>
+                    </div>
+                  </div>
                   <template v-else>
                     <div v-if="showPreview && msgType === 'markdown'" class="composer-preview">
                       <MessageContent
@@ -2621,8 +2719,13 @@ onUnmounted(() => {
                           <span v-else>{{ tool.symbol }}</span>
                         </button>
                       </div>
+                      <label v-if="directMedia" class="upload-button">
+                        <input type="file" :disabled="sending" :accept="mediaAccept" aria-label="关联预览文件" @change="onPreviewSelect" />
+                        <SvgIcon name="file" :size="17" />
+                        <span>关联预览文件</span>
+                      </label>
                       <label
-                        v-if="msgType === 'text' || msgType === 'media'"
+                        v-else-if="msgType === 'text' || msgType === 'media'"
                         class="upload-button"
                         :title="msgType === 'text' ? '添加图片' : '上传媒体文件'"
                       >
@@ -2638,17 +2741,18 @@ onUnmounted(() => {
                       </label>
                       <select
                         v-if="msgType === 'media'"
-                        v-model="mediaFileType"
+                        v-model="selectedMediaType"
                         :disabled="sending || pastedImage"
                         class="media-type-select"
                         aria-label="媒体类型"
                       >
+                        <option v-if="directMedia && !previewFile" value="0">自动识别</option>
                         <option v-for="option in mediaTypeOptions" :key="option.value" :value="option.value">
                           {{ option.label }}
                         </option>
                       </select>
                       <span
-                        v-if="msgText.length && msgType !== 'ark' && msgType !== 'card'"
+                        v-if="msgText.length && !directMedia && msgType !== 'ark' && msgType !== 'card'"
                         class="character-count"
                       >
                         {{ msgText.length }} 字

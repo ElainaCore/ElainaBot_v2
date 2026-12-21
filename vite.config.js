@@ -63,7 +63,7 @@ export default defineConfig({
         }
       }
     }],
-    rollupOptions: { output: { entryFileNames: 'assets/[name].js' } }
+    rollupOptions: { output: { entryFileNames: 'assets/[name].js', assetFileNames: 'assets/[name].[ext]' } }
   },
   server: {
     proxy: {

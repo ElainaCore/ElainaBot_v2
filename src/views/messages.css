@@ -906,12 +906,6 @@
 .message-delivery-state.rejected {
   color: var(--danger);
 }
-.message-audio {
-  display: block;
-  max-width: 100%;
-  height: 38px;
-  margin-top: 5px;
-}
 .message-file {
   display: flex;
   align-items: center;
@@ -1254,6 +1248,36 @@
 }
 .message-editor:disabled {
   opacity: 0.6;
+}
+.file-info-editor {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  padding: 4px 10px 8px;
+  color: var(--message-muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
+.file-info-editor input,
+.file-info-editor textarea {
+  min-width: 0;
+  padding: 6px 8px;
+  resize: none;
+  color: var(--text);
+  border: 1px solid var(--message-line);
+  border-radius: 6px;
+  background: var(--bg2);
+  font: inherit;
+  font-size: 12px;
+}
+.file-info-editor textarea {
+  white-space: pre;
+  overflow-wrap: normal;
+  font-family: monospace;
+}
+.file-info-editor .attachment-chip {
+  max-width: 100%;
+  justify-self: start;
 }
 .composer-preview {
   min-height: 66px;

@@ -25,6 +25,7 @@
     "naive-ui": "^2.38.0",
     "pinia": "^2.1.0",
     "qrcode": "1.5.4",
+    "silk-wasm": "3.7.1",
     "vue": "^3.4.0",
     "vue-chartjs": "^5.3.3",
     "vue-router": "^4.3.0",
