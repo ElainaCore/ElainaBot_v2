@@ -1,32 +1,13 @@
 <script>
+import FeedbackFilters from './FeedbackFilters.vue'
+import PanelDialog from './PanelDialog.vue'
 import { Transition, computed, h, onMounted, onUnmounted, ref, watch } from 'vue'
 
 const PAGE_SIZE = 20;
-const RANGE_OPTIONS = [
-  { value: 7, label: '近 7 天' },
-  { value: 14, label: '近 14 天' },
-  { value: 30, label: '近 30 天' },
-];
-const TYPE_OPTIONS = [
-  { value: 0, label: '全部' },
-  { value: 1, label: '问题反馈' },
-  { value: 2, label: '功能建议' },
-];
-const STATUS_OPTIONS = [
-  { value: -1, label: '全部' },
-  { value: 0, label: '未处理' },
-  { value: 1, label: '已处理' },
-  { value: 2, label: '暂不处理' },
-];
 const TYPE_LABELS = { 1: '问题反馈', 2: '功能建议' };
 const STATUS_LABELS = { 0: '未处理', 1: '已处理', 2: '暂不处理' };
 const STATUS_CLASS = { 0: 'is-pending', 1: 'is-done', 2: 'is-deferred' };
 const STATUS_ORDER = [0, 1, 2];
-// 平台 modify 接口不接受 target_status=0（实测返回 retcode=-999 系统异常），
-// 「已处理 / 暂不处理」无法退回「未处理」，对应入口置灰并给出说明。
-const LOCKED_STATUSES = new Set([0]);
-const LOCKED_STATUS_HINT = '平台不支持将处理状态改回「未处理」';
-const LOCKED_ICON = ['M12 8v5', 'M12 16h.01', 'M21 12a9 9 0 1 1-9-9 9 9 0 0 1 9 9z'];
 const CHECK_ICON = ['M20 6 9 17l-5-5'];
 const CARET_ICON = ['M6 9l6 6 6-6'];
 const STATUS_ICONS = {
@@ -53,24 +34,10 @@ function clockLabel() {
   return `${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}`;
 }
 
-/** 近 N 天（含今天）的 0 点时间戳（秒） */
-function rangeStart(days) {
-  const date = new Date();
-  date.setHours(0, 0, 0, 0);
-  date.setDate(date.getDate() - (Math.max(1, Number(days) || 1) - 1));
-  return Math.floor(date.getTime() / 1000);
-}
-
-/** 今天 23:59:59 的时间戳（秒） */
-function rangeEnd() {
-  const date = new Date();
-  date.setHours(23, 59, 59, 0);
-  return Math.floor(date.getTime() / 1000);
-}
-
-function monthDay(seconds) {
-  const date = new Date(seconds * 1000);
-  return `${pad2(date.getMonth() + 1)}/${pad2(date.getDate())}`;
+function defaultDates() {
+  const end = new Date();
+  const start = new Date(end.getFullYear(),end.getMonth()-1,Math.min(end.getDate(), new Date(end.getFullYear(),end.getMonth(),0).getDate()));
+  return { start_time:start.getTime()/1000, end_time:end.setHours(23,59,59,0)/1000 };
 }
 
 /** 收集反馈截图：images[] 与 chat_record_image 都可能是图片来源 */
@@ -96,6 +63,7 @@ function normalizeItem(raw) {
   const status = Number(item.status);
   return {
     id: String(item.id || ''),
+    read: Number(item.is_read) === 1,
     type: Number(item.feedback_type) || 1,
     issueTypes: Array.isArray(item.issue_types) ? item.issue_types.filter(Boolean).map(String) : [],
     description: String(item.description || '').replaceAll('\\n', '\n').trim(),
@@ -140,17 +108,19 @@ export default {
   props: {
     appid: { type: [String, Number], default: '' },
     request: { type: Function, required: true },
+    unread: Number,
   },
-  emits: ['toast'],
+  emits: ['toast','read'],
   setup(props, { emit }) {
     const loading = ref(false);
     const error = ref('');
     const items = ref([]);
     const total = ref(0);
     const page = ref(1);
-    const range = ref(30);
-    const typeFilter = ref(0);
-    const statusFilter = ref(-1);
+    const filters = ref(defaultDates());
+    const issues = ref([]);
+    const deleting = ref(false);
+    const marking = ref(false);
     const selected = ref([]);
     const pending = ref({});
     const busy = ref(false);
@@ -168,8 +138,6 @@ export default {
       () => items.value.length > 0 && items.value.every((item) => selectedSet.value.has(item.id)),
     );
     const modalItem = computed(() => items.value.find((item) => item.id === modalId.value) || null);
-    const rangeLabel = computed(() => `${monthDay(rangeStart(range.value))}-${monthDay(rangeEnd())}`);
-
     const toast = (message) => emit('toast', message);
 
     /* ---------- 图片预览 ---------- */
@@ -229,16 +197,14 @@ export default {
       try {
         const payload = {
           bot_appid: appid,
-          start_time: rangeStart(range.value),
-          end_time: rangeEnd(),
+          ...filters.value,
           page: page.value,
           page_size: PAGE_SIZE,
         };
-        if (typeFilter.value) payload.feedback_types = [typeFilter.value];
-        if (statusFilter.value >= 0) payload.statuses = [statusFilter.value];
         const res = await props.request('/cgi-bin/v2/feedback/list', payload);
         if (mine !== seq) return;
         items.value = (Array.isArray(res && res.list) ? res.list : []).map(normalizeItem);
+        if (Array.isArray(res.issue_types) && res.issue_types.length) issues.value=res.issue_types;
         total.value = Number((res && res.total) || 0);
         if (page.value > pages.value) {
           page.value = pages.value;
@@ -256,14 +222,44 @@ export default {
       }
     }
 
+    async function markRead(ids) {
+      if (marking.value || (ids.length && !items.value.some(i=>ids.includes(i.id) && !i.read))) return;
+      marking.value = true;
+      const appid = Number(props.appid);
+      try {
+        await props.request('/cgi-bin/v2/feedback/read',{ bot_appid:appid, feedback_ids:ids });
+        if (Number(props.appid)!==appid) return;
+        let count = 0;
+        for (const item of items.value) {
+          if (!item.read && (!ids.length || ids.includes(item.id))) { item.read=true; count++; }
+        }
+        emit('read',ids.length ? count : props.unread);
+      } catch (e) { toast(e.message || '标记已读失败，请重试'); }
+      finally { marking.value = false; }
+    }
+
+    async function exportSelected() {
+      if (!selected.value.length || busy.value) return;
+      busy.value = true;
+      try {
+        const result = await props.request('/cgi-bin/v2/feedback/export',{bot_appid:Number(props.appid),ids:selected.value.slice()});
+        const encoded = typeof result.data === 'string' ? result.data : result.data?.data;
+        if (!encoded) throw new Error('未获取到导出文件');
+        const bytes = Uint8Array.from(atob(encoded),ch=>ch.charCodeAt(0));
+        const file = new Blob([bytes],{type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'});
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(file);
+        a.download = '问题反馈-' + formatTime(Date.now()/1000,false) + '.xlsx';
+        a.click();
+        setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+      } catch (e) { toast(e.message || '导出失败'); }
+      finally { busy.value=false; }
+    }
+
     async function applyStatus(ids, status) {
       const targets = (Array.isArray(ids) ? ids : []).filter(Boolean);
       if (!targets.length || busy.value || loading.value) return;
-      if (LOCKED_STATUSES.has(status)) {
-        toast(LOCKED_STATUS_HINT);
-        return;
-      }
-      if (targets.length > 1 && !window.confirm(`确认将选中的 ${targets.length} 条反馈标记为「${STATUS_LABELS[status]}」？`)) {
+      if (status !== 3 && targets.length > 1 && !window.confirm(`确认将选中的 ${targets.length} 条反馈标记为「${STATUS_LABELS[status]}」？`)) {
         return;
       }
       const appid = Number(props.appid);
@@ -282,6 +278,15 @@ export default {
         if (Number(props.appid) !== appid) return;
         const raw = res ? Number(res.success_count) : NaN;
         const count = Number.isFinite(raw) ? Math.max(0, Math.min(targets.length, raw)) : null;
+        if (status === 3) {
+          const removed = items.value.filter(i=>!i.read && targets.includes(i.id)).length;
+          if (count===targets.length) emit('read',removed);
+          deleting.value=false;
+          await load(false);
+          toast(count===null ? '已提交删除请求' : '已删除 ' + count + ' 条反馈');
+          return;
+        }
+        if (count===targets.length) await markRead(targets);
         // The count cannot identify which feedback changed. Reload the actual statuses.
         await load(false);
         if (!modalItem.value) modalId.value = '';
@@ -325,6 +330,7 @@ export default {
     };
     const openDetail = (item) => {
       modalId.value = item.id;
+      if (!item.read) markRead([item.id]);
     };
     const closeDetail = () => {
       modalId.value = '';
@@ -332,19 +338,6 @@ export default {
     };
 
     /* ---------- 通用渲染片段 ---------- */
-
-    function renderSelect(options, current, onChange, label) {
-      return h('div', { class: 'fbp-select-wrap' }, [
-        h(
-          'select',
-          { class: 'fbp-select', 'aria-label': label, onChange },
-          options.map((option) =>
-            h('option', { value: option.value, selected: option.value === current }, option.label),
-          ),
-        ),
-        icon(['M6 9l6 6 6-6'], 14, { class: 'fbp-select-chevron' }),
-      ]);
-    }
 
     const toggleStatusMenu = (id) => {
       statusMenuId.value = statusMenuId.value === id ? '' : id;
@@ -362,7 +355,6 @@ export default {
           'aria-label': '处理状态',
         },
         STATUS_ORDER.map((status) => {
-          const locked = LOCKED_STATUSES.has(status);
           const current = item.status === status;
           return h(
             'button',
@@ -370,18 +362,18 @@ export default {
               type: 'button',
               role: 'menuitemradio',
               'aria-checked': current ? 'true' : 'false',
-              class: ['fbp-menu-item', { 'is-current': current, 'is-locked': locked }],
-              disabled: locked || busy.value || loading.value,
-              title: locked ? LOCKED_STATUS_HINT : `将处理状态修改为「${STATUS_LABELS[status]}」`,
+              class: ['fbp-menu-item', { 'is-current': current }],
+              disabled: busy.value || loading.value,
+              title: `将处理状态修改为「${STATUS_LABELS[status]}」`,
               onClick: (e) => {
                 e.stopPropagation();
                 closeStatusMenu();
-                if (current || locked) return;
+                if (current) return;
                 applyStatus([item.id], status);
               },
             },
             [
-              icon(locked ? LOCKED_ICON : STATUS_ICONS[status] || STATUS_ICONS[2], 14, { class: 'fbp-menu-icon' }),
+              icon(STATUS_ICONS[status] || STATUS_ICONS[2], 14, { class: 'fbp-menu-icon' }),
               h('span', { class: 'fbp-menu-label' }, STATUS_LABELS[status]),
               current ? icon(CHECK_ICON, 14, { class: 'fbp-menu-check' }) : null,
             ],
@@ -436,99 +428,36 @@ export default {
 
     /* ---------- 头部 / 筛选 ---------- */
 
-    function renderHead() {
-      return h('header', { class: 'fbp-head' }, [
-        h('div', { class: 'fbp-head-text' }, [
-          h('h2', { class: 'fbp-title' }, '用户反馈'),
-          h('p', { class: 'fbp-sub' }, '用户通过机器人提交的问题与建议，点击单条反馈可查看详情并更新处理状态。'),
-        ]),
-        h('div', { class: 'fbp-head-actions' }, [
-          refreshedAt.value ? h('span', { class: 'fbp-updated' }, `更新于 ${refreshedAt.value}`) : null,
-          h(
-            'button',
-            { type: 'button', class: 'btn ghost small', disabled: loading.value || busy.value, onClick: () => load(false) },
-            loading.value ? '刷新中…' : '刷新',
-          ),
-        ]),
-      ]);
-    }
-
     function renderFilters() {
-      const ranges = h(
-        'div',
-        { class: 'fbp-range', tabindex: '0' },
-        [
-          h('span', { class: 'fbp-range-text' }, rangeLabel.value),
-          icon(['M8 2v4', 'M16 2v4', 'M3 9h18', 'M5 4h14a2 2 0 0 1 2 2v13a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z'], 15, { class: 'fbp-range-icon' }),
-          h(
-            'div',
-            { class: 'fbp-range-menu', role: 'menu' },
-            RANGE_OPTIONS.map((option) =>
-              h(
-                'button',
-                {
-                  type: 'button',
-                  role: 'menuitem',
-                  class: ['fbp-range-item', { 'is-active': option.value === range.value }],
-                  onClick: (e) => {
-                    e.currentTarget.blur();
-                    if (option.value !== range.value) {
-                      range.value = option.value;
-                      load(true);
-                    }
-                  },
-                },
-                option.label,
-              ),
-            ),
-          ),
-        ],
-      );
-
-      return h('div', { class: 'fbp-filters' }, [
-        h('div', { class: 'fbp-filter' }, [h('span', { class: 'fbp-filter-label' }, '时间'), ranges]),
-        h('div', { class: 'fbp-filter' }, [
-          h('span', { class: 'fbp-filter-label' }, '类型'),
-          renderSelect(TYPE_OPTIONS, typeFilter.value, (e) => {
-            typeFilter.value = Number(e.target.value);
-            load(true);
-          }, '反馈类型'),
-        ]),
-        h('div', { class: 'fbp-filter' }, [
-          h('span', { class: 'fbp-filter-label' }, '状态'),
-          renderSelect(STATUS_OPTIONS, statusFilter.value, (e) => {
-            statusFilter.value = Number(e.target.value);
-            load(true);
-          }, '处理状态'),
-        ]),
-        loading.value ? h('span', { class: 'fbp-loading-hint' }, '加载中…') : null,
-      ]);
+      return h(FeedbackFilters, { issues:issues.value, onChange:value=>{
+        filters.value=value;
+        load(true);
+      } });
     }
-
-    /* ---------- 批量操作 ---------- */
 
     function renderBatchBar() {
       const count = selected.value.length;
       if (!count) return null;
-      return h('div', { class: 'fbp-batch' }, [
+      return h('div', { class: 'fbp-batch', role:'toolbar', 'aria-label':'批量操作' }, [
         h('span', { class: 'fbp-batch-count' }, `已选择 ${count} 条`),
+        h('button', { class:'fbp-act', disabled:busy.value, onClick:clearSelected },'全部取消'),
         h('div', { class: 'fbp-batch-actions', role: 'group', 'aria-label': '批量修改处理状态' }, [
           h('span', { class: 'fbp-batch-label' }, '标记为'),
           ...STATUS_ORDER.map((status) => {
-            const locked = LOCKED_STATUSES.has(status);
             return h(
               'button',
               {
                 type: 'button',
-                class: ['fbp-act', { 'is-locked': locked }],
-                disabled: locked || loading.value || busy.value,
-                title: locked ? LOCKED_STATUS_HINT : `将选中的反馈标记为「${STATUS_LABELS[status]}」`,
+                class: 'fbp-act',
+                disabled: loading.value || busy.value,
+                title: `将选中的反馈标记为「${STATUS_LABELS[status]}」`,
                 onClick: () => applyStatus(selected.value.slice(), status),
               },
               STATUS_LABELS[status],
             );
           }),
-          h('button', { type: 'button', class: 'btn ghost small', disabled: busy.value, onClick: clearSelected }, '取消选择'),
+          h('button', { class:'fbp-act', disabled:busy.value, onClick:exportSelected },'导出数据'),
+          h('button', { class:'fbp-act', disabled:busy.value, onClick:()=>{deleting.value=true} },'删除'),
         ]),
       ]);
     }
@@ -589,6 +518,7 @@ export default {
             }),
           ),
           h('div', { class: 'fbp-cell-content', role: 'cell' }, [
+            !item.read ? h('i',{class:'fbp-dot','aria-label':'未读'}) : null,
             h('span', { class: 'fbp-row-text' }, item.description || typeText(item)),
             hasShots
               ? icon(['M21 11.5a8.4 8.4 0 0 1-9 8.4 8.9 8.9 0 0 1-3.8-.9L3 21l1.9-3.7A8.4 8.4 0 0 1 3 11.5a8.4 8.4 0 0 1 9-8.4 8.4 8.4 0 0 1 9 8.4z'], 13, { class: 'fbp-row-flag' })
@@ -747,17 +677,14 @@ export default {
                 'div',
                 { class: 'fbp-modal-actions', role: 'group', 'aria-label': '修改处理状态' },
                 STATUS_ORDER.map((status) => {
-                  const locked = LOCKED_STATUSES.has(status);
                   const current = item.status === status;
                   return h(
                     'button',
                     {
                       type: 'button',
-                      class: ['fbp-act', { 'is-current': current, 'is-locked': locked }],
-                      disabled: current || locked || loading.value || busy.value || Boolean(pending.value[item.id]),
-                      title: locked
-                        ? LOCKED_STATUS_HINT
-                        : current
+                      class: ['fbp-act', { 'is-current': current }],
+                      disabled: current || loading.value || busy.value || Boolean(pending.value[item.id]),
+                      title: current
                           ? '当前处理状态'
                           : `将处理状态修改为「${STATUS_LABELS[status]}」`,
                       onClick: () => applyStatus([item.id], status),
@@ -879,14 +806,25 @@ export default {
 
     return () =>
       h('section', { class: 'fbp', 'aria-label': '用户反馈' }, [
-        renderHead(),
+
         h('div', { class: 'fbp-card' }, [
-          h('h3', { class: 'fbp-card-title' }, '用户反馈列表'),
+          h('div',{class:'fbp-heading'},[
+            h('h2', { class: 'fbp-card-title' }, '用户反馈列表'),
+            props.unread ? h('button',{class:'fbp-act',disabled:marking.value,onClick:()=>markRead([])},'全部已读') : null,
+            h('button',{class:'fbp-act',title:refreshedAt.value,disabled:busy.value || loading.value,onClick:()=>load(false)},'刷新')
+          ]),
           renderFilters(),
           renderBatchBar(),
           renderList(),
           error.value || (!items.value.length && !loading.value) ? null : renderPager(),
         ]),
+        deleting.value ? h(PanelDialog,{title:'删除反馈',busy:busy.value,onClose:()=>{deleting.value=false}},{
+          default:()=> '确认删除所选的 '+selected.value.length+' 条反馈？删除后将无法恢复。',
+          footer:()=> [
+            h('button',{class:'btn',disabled:busy.value,onClick:()=>{deleting.value=false}},'取消'),
+            h('button',{class:'btn danger',disabled:busy.value,onClick:()=>applyStatus(selected.value.slice(),3)},'确认删除')
+          ]
+        }) : null,
         renderDetail(),
         renderPreview(),
       ]);
@@ -895,3 +833,9 @@ export default {
 </script>
 
 <style src="./feedback-panel.css"></style>
+
+<style>
+.fbp-heading { display:flex; align-items:center; gap:8px; margin-bottom:16px; }
+.fbp-heading .fbp-card-title { margin:0 auto 0 0; font-size:18px; }
+.fbp-dot { width:7px; height:7px; background:var(--danger); border-radius:50%; flex:none; }
+</style>

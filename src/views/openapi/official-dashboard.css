@@ -654,9 +654,8 @@ to{opacity:1;transform:none}}
 @keyframes toastOut{
 to{opacity:0;transform:translateY(-8px)}}
 @media(max-width:1100px){
-.qqdash .create-layout,.qqdash .connect-grid,.qqdash .manage-layout{grid-template-columns:1fr}
-.qqdash .create-showcase,.qqdash .manage-nav{position:static}
-.qqdash .manage-nav{flex-direction:row;overflow-x:auto}
+.qqdash .create-layout,.qqdash .connect-grid{grid-template-columns:1fr}
+.qqdash .create-showcase{position:static}
 .qqdash .guide-overview,.qqdash .bots-meta,.qqdash .avatar-panel-top,.qqdash .avatar-picker-actions{flex-direction:column;align-items:stretch}
 .qqdash .guide-links{justify-content:flex-start}
 .qqdash .subject-select{min-width:0;max-width:none;width:100%}

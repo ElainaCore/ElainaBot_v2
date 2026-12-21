@@ -4,7 +4,7 @@ import guides from './service-guides'
 import AppIcon from './AppIcon.vue'
 const props = defineProps({ appid: String, secret: String, showBreadcrumb: { type: Boolean, default: true } })
 const emit = defineEmits(['back', 'reset-secret', 'toast'])
-const active = ref('WorkBuddy')
+const active = ref(guides[0].name)
 const manual = ref(false)
 const config = computed(() => guides.find(item => item.name === active.value))
 async function copy(value) {
