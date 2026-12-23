@@ -95,12 +95,15 @@ qq_file:
 
 #### 选择分片上传 Host
 
-在图床模块配置中修改 `qq_file.upload_host`。面板保存后会重载模块，下一次分片上传生效。直接编辑 YAML 后需重载图床模块。
+在 Web 面板的「插件模块」中打开「图床服务」的配置，在 `qq_file` 下的「分片上传 Host」下拉框中选择地址。面板内置[腾讯云公布的 22 个 COS 地域](https://cloud.tencent.com/document/product/436/6224)，按区域分组显示城市和域名。若选择「COS同地区」，可在同一页面的 `cos` 下选择「COS 存储桶地域」。
+
+面板保存后会重载已启用的模块，下一次分片上传生效。直接编辑 YAML 时修改 `qq_file.upload_host`，保存后重载图床模块。
 
 | 取值 | 上传行为 |
 | --- | --- |
 | `默认`（初始值） | 直接使用 QQ 返回的预签名地址。留空或填 `default` 效果相同。 |
 | `COS同地区` | 按图床配置中的 `cos.region` 选择地域，无需启用独立的 COS 图床或配置密钥。 |
+| `cos.accelerate.myqcloud.com` | 使用 COS 全球加速域名。 |
 | `ap-guangzhou` 或 `cos.ap-guangzhou.myqcloud.com` | 直接指定地域，保留 QQ 原存储桶。也可填写包含原桶名的完整 COS Host。 |
 
 例如，确认 QQ 上传桶在广州时，可将 `upload_host` 设为 `ap-guangzhou`。框架会优先把 `<原桶>.cos.accelerate.myqcloud.com` 换为 `<原桶>.cos.ap-guangzhou.myqcloud.com`。请按实际地域填写，系统不会根据服务器位置自动推断。
