@@ -1,10 +1,12 @@
 <script setup>
 import { h, ref, reactive, computed, defineComponent, onMounted, watch } from 'vue'
 import { useMessage } from 'naive-ui'
+import yaml from 'js-yaml'
 import axios from '../utils/axios'
 import { useAppStore } from '../stores/app'
 import { formatFileSize } from '../utils/format'
 import SvgIcon from '../components/SvgIcon.vue'
+import CosRegionSelect from '../components/CosRegionSelect.vue'
 
 const msg = useMessage()
 const appStore = useAppStore()
@@ -22,6 +24,7 @@ const MAX_EDIT = 50 * 1024
 
 const editor = reactive({ show: false, filename: '', content: '', originalContent: '', path: '', readonly: false, modified: false, saving: false })
 const cfgEditor = reactive({ show: false, filename: '', path: '', format: 'raw', raw: '', parsed: null, comments: {}, viewMode: 'visual', modified: false, saving: false })
+const imageHosting = computed(() => /(?:^|\/)modules\/image_hosting\/data\/config\.yaml$/.test(cfgEditor.path.replaceAll('\\', '/')))
 
 const ConfigNode = defineComponent({
   name: 'ConfigNode',
@@ -32,9 +35,18 @@ const ConfigNode = defineComponent({
     function comment(p) { return props.comments[p.join('.')] || '' }
     return () => {
       const d = props.data
+      const field = props.path.join('.')
+      if (imageHosting.value && props.path.length === 2 && (field === 'qq_file.upload_host' || field === 'cos.region')) {
+        return h(CosRegionSelect, {
+          value: d, uploadHost: field === 'qq_file.upload_host', region: cfgEditor.parsed.cos?.region,
+          onChange: value => update(props.path, value),
+        })
+      }
       if (d == null) return h('div', { class: 'cfg-row' }, [h('span', { class: 'cfg-key' }, props.path.length ? props.path[props.path.length - 1] : 'null'), h('span', { class: 'cfg-val null' }, 'null')])
       if (typeof d === 'object' && !Array.isArray(d)) {
         const entries = Object.entries(d)
+        // 旧配置在模块首次重载前也能直接选择上传 Host。
+        if (imageHosting.value && field === 'qq_file' && !('upload_host' in d)) entries.push(['upload_host', '默认'])
         return h('div', { class: 'cfg-section' }, entries.map(([k, v]) => {
           const np = [...props.path, k], c = comment(np)
           return v !== null && typeof v === 'object'
@@ -275,6 +287,15 @@ async function readConfig(file) {
   } catch { msg.error('读取配置失败') }
 }
 function openModuleConfig(mod) { expanded['m_' + mod.name] = true; if (mod.config_files?.length === 1) readConfig(mod.config_files[0]) }
+function showVisualConfig() {
+  if (cfgEditor.viewMode === 'visual') return
+  try {
+    cfgEditor.parsed = cfgEditor.format === 'yaml' ? yaml.load(cfgEditor.raw) : JSON.parse(cfgEditor.raw)
+    cfgEditor.viewMode = 'visual'
+  } catch {
+    msg.error('配置格式错误，请检查源码后再切换')
+  }
+}
 async function openDirConfig(dir) {
   const key = 'cfg_' + dir.directory
   if (expanded[key]) { expanded[key] = false; return }
@@ -445,7 +466,7 @@ onMounted(() => { appStore.fetchBots(); fetchAll() })
           </div>
           <div class="p-modal-actions">
             <div v-if="cfgEditor.format === 'yaml' || cfgEditor.format === 'json'" class="cv-mode-tabs">
-              <button :class="['cv-mode-tab', { active: cfgEditor.viewMode === 'visual' }]" @click="cfgEditor.viewMode = 'visual'"><SvgIcon name="grid" :size="12" /> 可视化</button>
+              <button :class="['cv-mode-tab', { active: cfgEditor.viewMode === 'visual' }]" @click="showVisualConfig"><SvgIcon name="grid" :size="12" /> 可视化</button>
               <button :class="['cv-mode-tab', { active: cfgEditor.viewMode === 'raw' }]" @click="cfgEditor.viewMode = 'raw'"><SvgIcon name="code" :size="12" /> 源码</button>
             </div>
             <button v-if="cfgEditor.modified" class="p-btn save-btn" @click="saveCfg"><SvgIcon name="save" :size="14" /> 保存</button>
