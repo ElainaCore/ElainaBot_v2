@@ -55,7 +55,7 @@ if url:
 
 | 优先级 | name | 默认启用 | 主要配置 | 上传签名与限制 |
 | ---: | --- | :---: | --- | --- |
-| 40 | qq_file | 是 | enabled、target_type、target_id | 分片上传；返回结果字典；upload_url() 只取直链 |
+| 40 | qq_file | 是 | enabled、upload_host、target_type、target_id | 分片上传；返回结果字典；upload_url() 只取直链 |
 | 45 | cnb | 否 | enabled、repo、token、max_file_size、verify_public_url、timeout | 公开仓库资源附件，默认最大 100 MB |
 | 50 | cos | 否 | enabled、region、secret_id、secret_key、bucket_name、domain、upload_path_prefix、max_file_size | COS 结果字典，默认最大 100 MB |
 | 60 | bilibili | 否 | enabled、csrf_token、sessdata、bucket | 需要 B 站 Cookie，最大 20 MB |
@@ -88,9 +88,24 @@ if isinstance(result, dict) and result.get("url"):
 ~~~yaml
 qq_file:
   enabled: true
+  upload_host: 默认
   target_type: group   # group 或 user
   target_id: ""        # 留空自动获取
 ~~~
+
+#### 选择分片上传 Host
+
+在图床模块配置中修改 `qq_file.upload_host`。面板保存后会重载模块，下一次分片上传生效。直接编辑 YAML 后需重载图床模块。
+
+| 取值 | 上传行为 |
+| --- | --- |
+| `默认`（初始值） | 直接使用 QQ 返回的预签名地址。留空或填 `default` 效果相同。 |
+| `COS同地区` | 按图床配置中的 `cos.region` 选择地域，无需启用独立的 COS 图床或配置密钥。 |
+| `ap-guangzhou` 或 `cos.ap-guangzhou.myqcloud.com` | 直接指定地域，保留 QQ 原存储桶。也可填写包含原桶名的完整 COS Host。 |
+
+例如，确认 QQ 上传桶在广州时，可将 `upload_host` 设为 `ap-guangzhou`。框架会优先把 `<原桶>.cos.accelerate.myqcloud.com` 换为 `<原桶>.cos.ap-guangzhou.myqcloud.com`。请按实际地域填写，系统不会根据服务器位置自动推断。
+
+该设置只影响 QQ 图床和框架普通媒体、文件分片的 PUT 请求，保留原路径、签名参数和下载直链。模块或 QQ 分片图床停用、配置无效、桶名不匹配或原地址已指定其他地域时，沿用 QQ 原地址。首选地址上传失败时，当前分片和本文件后续分片回退到 QQ 原地址。
 
 ### CNB（cnb）
 

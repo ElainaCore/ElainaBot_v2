@@ -11,6 +11,7 @@ from pathlib import Path
 
 from core.base.logger import FRAMEWORK, get_logger
 from core.base.tasks import finish_in_thread
+from core.message._chunk_upload import ChunkUploader
 from core.network.api_errors import report_http_error
 
 log = get_logger(FRAMEWORK, '媒体上传')
@@ -106,6 +107,19 @@ async def upload_media_via_url(
 
 class _ChunkUploadError(Exception):
     """携带平台原始失败响应，阻止后续分片和合并。"""
+
+
+def _chunk_upload_host():
+    """每个文件读取一次当前图床实例，兼容未加载、旧版以及运行中重载的模块。"""
+    try:
+        from core.application import get_app
+
+        manager = getattr(get_app(), 'module_manager', None)
+        hosting = manager.get('image_hosting') if manager else None
+        return getattr(hosting, 'qq_file_upload_host', None)
+    except Exception as exc:
+        log.debug(f'读取图床分片 Host 失败，沿用 QQ 原地址 ({type(exc).__name__})')
+        return None
 
 
 async def _run_chunked_upload(sender, file_type, upload, event):
@@ -230,6 +244,7 @@ async def _upload_parts(sender, source, file_type, endpoint, fname, file_size, h
     parts = prep['parts']
 
     # 2. 逐片上传
+    uploader = ChunkUploader(_chunk_upload_host())
     for part in parts:
         idx = part['index']
         offset = (idx - 1) * block_size
@@ -238,12 +253,7 @@ async def _upload_parts(sender, source, file_type, endpoint, fname, file_size, h
 
         for retry in range(3):
             try:
-                resp = await sender._client.put(
-                    part['presigned_url'],
-                    content=chunk,
-                    headers={'Content-Length': str(len(chunk))},
-                    timeout=300.0,
-                )
+                resp = await uploader.put(sender._client, part['presigned_url'], chunk)
                 if not 200 <= resp.status_code < 300:
                     report_http_error(resp, 'PUT', '媒体分片上传', sender._appid)
                     if resp.status_code < 500:

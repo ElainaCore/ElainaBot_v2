@@ -1,5 +1,6 @@
 """QQ 分片文件图床 (官方分片上传, 返回 COS 预签名直链与 ttl)"""
 
+from core.message._chunk_upload import ChunkUploader
 from core.message.media import compute_bytes_hashes, prepare_upload_chunk
 from core.network.api_errors import report_http_error
 
@@ -12,17 +13,27 @@ class Bed(BaseBed):
     priority = 40
     defaults = {
         'enabled': True,
+        'upload_host': '默认',
         'target_type': 'group',
         'target_id': '',
     }
     comments = {
         '__desc__': 'QQ 分片文件图床 (官方分片上传, 返回 COS 预签名直链与 ttl)',
         'enabled': '是否启用 QQ 分片文件图床 (默认开启)',
+        'upload_host': '分片上传 Host，默认沿用 QQ 地址；填 COS同地区 使用 cos.region，也可填地域如 ap-guangzhou 或同桶 COS 域名',
         'target_type': '默认上传作用域类型: group(群) / user(用户)',
         'target_id': '默认上传作用域 ID (群 openid 或用户 openid), 留空则自动从数据库获取',
     }
 
-    __slots__ = ()
+    __slots__ = ('cos_region',)
+
+    @property
+    def upload_host(self):
+        """图床与普通媒体分片共用，不依赖 COS 图床的密钥或启用状态。"""
+        host = self._cfg.get('upload_host')
+        if isinstance(host, str) and host.strip().lower() in ('cos同地区', 'cos'):
+            return getattr(self, 'cos_region', None)
+        return host
 
     async def upload(self, file_data, file_type=1, *, file_name=None, sender=None, target_id=None, target_type=None):
         """QQ 分片文件图床: 走官方分片上传流程, 返回上传结果 dict 或 (False, 原因)
@@ -66,13 +77,12 @@ class Bed(BaseBed):
             block_size = int(prep['block_size'])
 
             # 2. 逐片 PUT 预签名链接 + 确认
+            uploader = ChunkUploader(self.upload_host)
             for part in prep['parts']:
                 idx = part['index']
                 offset = (idx - 1) * block_size
                 chunk, chunk_md5 = await run_sync(prepare_upload_chunk, file_data, offset, min(block_size, file_size - offset))
-                resp = await sender._client.put(
-                    part['presigned_url'], content=chunk,
-                    headers={'Content-Length': str(len(chunk))}, timeout=300.0)
+                resp = await uploader.put(sender._client, part['presigned_url'], chunk)
                 if not 200 <= resp.status_code < 300:
                     report_http_error(resp, 'PUT', '图床分片上传', sender._appid)
                     return (False, f'第{idx}片上传失败 (HTTP {resp.status_code})')
