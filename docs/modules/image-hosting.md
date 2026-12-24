@@ -95,7 +95,9 @@ qq_file:
 
 #### 选择分片上传 Host
 
-在 Web 面板的「插件模块」中打开「图床服务」的配置，在 `qq_file` 下的「分片上传 Host」下拉框中选择地址。面板内置[腾讯云公布的 22 个 COS 地域](https://cloud.tencent.com/document/product/436/6224)，按区域分组显示城市和域名。若选择「COS同地区」，可在同一页面的 `cos` 下选择「COS 存储桶地域」。
+在 Web 面板的「插件模块」中打开「图床服务」的配置，在 `qq_file` 下的「分片上传 Host」下拉框中选择地址。若选择「COS同地区」，可在同一页面的 `cos` 下选择「COS 存储桶地域」。
+
+两个下拉框在 [config.options.yaml](../../modules/image_hosting/config.options.yaml) 中预设了 19 个通过 QQ 分片上传实测的地域。深圳金融、上海金融和北京金融在本次测试中均返回 `InvalidRegionName`，因此未列入预设。使用自有金融云存储桶时，仍可在源码模式按[腾讯云地域列表](https://cloud.tencent.com/document/product/436/6224)填写 `cos.region`，并将分片上传 Host 设为「默认」。
 
 面板保存后会重载已启用的模块，下一次分片上传生效。直接编辑 YAML 时修改 `qq_file.upload_host`，保存后重载图床模块。
 

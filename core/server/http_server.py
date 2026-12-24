@@ -18,6 +18,7 @@ from core.base.config import cfg
 from core.base.restart import RESTART_RECOVERY_ENV
 from core.base.retry import ExponentialBackoff
 from core.network.api_errors import collect_api_errors, error_message, is_api_error, report_api_error
+from core.server.webhook import request_appid
 
 log = logging.getLogger('ElainaBot.http_server')
 
@@ -43,13 +44,19 @@ def _record_response_error(request, response, seen):
         data = {'message': text or response.reason}
     if error_message(data) in seen:
         return
-    appid = request.headers.get('X-Bot-Appid') or request.query.get('appid', '')
-    report_api_error(request.method, request.path, data, appid=appid, status=status, module='Webhook' if request.path == '/' else 'Web 接口')
+    report_api_error(request.method, request.path, data, appid=request_appid(request), status=status, module='Webhook' if request.path == '/' else 'Web 接口')
 
 
 @web.middleware
 async def _api_error_middleware(request, handler):
-    if request.path not in ('/', '/health', '/ws/panel') and not request.path.startswith('/api/'):
+    webhook_appid = ''
+    if request.path == '/':
+        if request.method != 'POST':
+            return await handler(request)
+        webhook_appid = request_appid(request)
+        if not webhook_appid.strip():
+            return await handler(request)
+    elif request.path not in ('/health', '/ws/panel') and not request.path.startswith('/api/'):
         return await handler(request)
     with collect_api_errors() as seen:
         try:
@@ -58,7 +65,10 @@ async def _api_error_middleware(request, handler):
             _record_response_error(request, exc, seen)
             raise
         except Exception as exc:
-            report_api_error(request.method, request.path, {'message': str(exc) or type(exc).__name__}, status=500, module='Web 接口')
+            report_api_error(
+                request.method, request.path, {'message': str(exc) or type(exc).__name__},
+                appid=webhook_appid, status=500, module='Webhook' if webhook_appid else 'Web 接口',
+            )
             raise
     _record_response_error(request, response, seen)
     return response

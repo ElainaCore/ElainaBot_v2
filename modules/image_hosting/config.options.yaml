@@ -1,0 +1,53 @@
+# QQ 分片上传和「COS同地区」共用已验证的地域。三个金融云地域在 QQ 分片 PUT 时返回 InvalidRegionName。
+# 腾讯云 COS 地域列表（含存量桶）见 https://cloud.tencent.com/document/product/436/6224
+config.yaml:
+  qq_file.upload_host:
+    label: 分片上传 Host
+    help: 保留 QQ 原桶名，首选地址上传失败时自动回退。
+    default: 默认
+    options:
+      - {value: 默认, label: 默认 · QQ 原地址, aliases: ['', default, null]}
+      - {value: COS同地区, label: COS同地区 · 跟随, suffix_from: cos.region, aliases: [cos, cos同地区]}
+      - {value: cos.accelerate.myqcloud.com, label: 全球加速 · cos.accelerate.myqcloud.com}
+      - {group: 中国大陆, value: cos.ap-beijing.myqcloud.com, label: 北京 · cos.ap-beijing.myqcloud.com, aliases: [ap-beijing]}
+      - {group: 中国大陆, value: cos.ap-beijing-1.myqcloud.com, label: 北京一区（已售罄） · cos.ap-beijing-1.myqcloud.com, aliases: [ap-beijing-1]}
+      - {group: 中国大陆, value: cos.ap-nanjing.myqcloud.com, label: 南京 · cos.ap-nanjing.myqcloud.com, aliases: [ap-nanjing]}
+      - {group: 中国大陆, value: cos.ap-shanghai.myqcloud.com, label: 上海 · cos.ap-shanghai.myqcloud.com, aliases: [ap-shanghai]}
+      - {group: 中国大陆, value: cos.ap-guangzhou.myqcloud.com, label: 广州 · cos.ap-guangzhou.myqcloud.com, aliases: [ap-guangzhou]}
+      - {group: 中国大陆, value: cos.ap-chengdu.myqcloud.com, label: 成都 · cos.ap-chengdu.myqcloud.com, aliases: [ap-chengdu]}
+      - {group: 中国大陆, value: cos.ap-chongqing.myqcloud.com, label: 重庆 · cos.ap-chongqing.myqcloud.com, aliases: [ap-chongqing]}
+      - {group: 亚太, value: cos.ap-hongkong.myqcloud.com, label: 中国香港 · cos.ap-hongkong.myqcloud.com, aliases: [ap-hongkong]}
+      - {group: 亚太, value: cos.ap-singapore.myqcloud.com, label: 新加坡 · cos.ap-singapore.myqcloud.com, aliases: [ap-singapore]}
+      - {group: 亚太, value: cos.ap-jakarta.myqcloud.com, label: 雅加达 · cos.ap-jakarta.myqcloud.com, aliases: [ap-jakarta]}
+      - {group: 亚太, value: cos.ap-seoul.myqcloud.com, label: 首尔 · cos.ap-seoul.myqcloud.com, aliases: [ap-seoul]}
+      - {group: 亚太, value: cos.ap-bangkok.myqcloud.com, label: 曼谷 · cos.ap-bangkok.myqcloud.com, aliases: [ap-bangkok]}
+      - {group: 亚太, value: cos.ap-tokyo.myqcloud.com, label: 东京 · cos.ap-tokyo.myqcloud.com, aliases: [ap-tokyo]}
+      - {group: 亚太, value: cos.ap-osaka.myqcloud.com, label: 大阪 · cos.ap-osaka.myqcloud.com, aliases: [ap-osaka]}
+      - {group: 中东, value: cos.me-saudi-arabia.myqcloud.com, label: 利雅得 · cos.me-saudi-arabia.myqcloud.com, aliases: [me-saudi-arabia]}
+      - {group: 北美, value: cos.na-siliconvalley.myqcloud.com, label: 硅谷（美西） · cos.na-siliconvalley.myqcloud.com, aliases: [na-siliconvalley]}
+      - {group: 北美, value: cos.na-ashburn.myqcloud.com, label: 弗吉尼亚（美东） · cos.na-ashburn.myqcloud.com, aliases: [na-ashburn]}
+      - {group: 南美, value: cos.sa-saopaulo.myqcloud.com, label: 圣保罗 · cos.sa-saopaulo.myqcloud.com, aliases: [sa-saopaulo]}
+      - {group: 欧洲, value: cos.eu-frankfurt.myqcloud.com, label: 法兰克福 · cos.eu-frankfurt.myqcloud.com, aliases: [eu-frankfurt]}
+  cos.region:
+    label: COS 存储桶地域
+    help: 请选择存储桶所在地域。「COS同地区」会跟随此项。
+    options:
+      - {group: 中国大陆, value: ap-beijing, label: 北京 · ap-beijing}
+      - {group: 中国大陆, value: ap-beijing-1, label: 北京一区（已售罄） · ap-beijing-1}
+      - {group: 中国大陆, value: ap-nanjing, label: 南京 · ap-nanjing}
+      - {group: 中国大陆, value: ap-shanghai, label: 上海 · ap-shanghai}
+      - {group: 中国大陆, value: ap-guangzhou, label: 广州 · ap-guangzhou}
+      - {group: 中国大陆, value: ap-chengdu, label: 成都 · ap-chengdu}
+      - {group: 中国大陆, value: ap-chongqing, label: 重庆 · ap-chongqing}
+      - {group: 亚太, value: ap-hongkong, label: 中国香港 · ap-hongkong}
+      - {group: 亚太, value: ap-singapore, label: 新加坡 · ap-singapore}
+      - {group: 亚太, value: ap-jakarta, label: 雅加达 · ap-jakarta}
+      - {group: 亚太, value: ap-seoul, label: 首尔 · ap-seoul}
+      - {group: 亚太, value: ap-bangkok, label: 曼谷 · ap-bangkok}
+      - {group: 亚太, value: ap-tokyo, label: 东京 · ap-tokyo}
+      - {group: 亚太, value: ap-osaka, label: 大阪 · ap-osaka}
+      - {group: 中东, value: me-saudi-arabia, label: 利雅得 · me-saudi-arabia}
+      - {group: 北美, value: na-siliconvalley, label: 硅谷（美西） · na-siliconvalley}
+      - {group: 北美, value: na-ashburn, label: 弗吉尼亚（美东） · na-ashburn}
+      - {group: 南美, value: sa-saopaulo, label: 圣保罗 · sa-saopaulo}
+      - {group: 欧洲, value: eu-frankfurt, label: 法兰克福 · eu-frankfurt}

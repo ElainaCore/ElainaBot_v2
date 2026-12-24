@@ -2,8 +2,10 @@
 
 import contextlib
 import json
+import math
 import os
 import re
+from pathlib import Path
 
 import yaml
 from aiohttp import web
@@ -20,6 +22,56 @@ from web.tools._plugin_mgr.shared import (
     plugins_dir,
     validate_config_path,
 )
+from web.tools._zipsafe import is_within
+
+
+def _scalar(value):
+    return value is None or isinstance(value, str | bool | int) or (isinstance(value, float) and math.isfinite(value))
+
+
+def _selector(spec):
+    """将简写列表和完整声明统一成带类型的选项，忽略不支持的 YAML 值。"""
+    if isinstance(spec, list):
+        spec = {'options': spec}
+    if not isinstance(spec, dict) or not isinstance(spec.get('options'), list):
+        return None
+    options = []
+    for item in spec['options']:
+        if not isinstance(item, dict):
+            item = {'value': item}
+        if 'value' not in item or not _scalar(item['value']):
+            continue
+        option = {k: item[k] for k in ('label', 'group', 'suffix_from') if isinstance(item.get(k), str)}
+        option['value'] = item['value']
+        if isinstance(item.get('aliases'), list):
+            option['aliases'] = [alias for alias in item['aliases'] if _scalar(alias)]
+        options.append(option)
+    if not options:
+        return None
+    result = {k: spec[k] for k in ('label', 'help') if isinstance(spec.get(k), str)}
+    if 'default' in spec and _scalar(spec['default']):
+        result['default'] = spec['default']
+    return {**result, 'options': options}
+
+
+def _read_selectors(abs_path):
+    """按插件或模块及 data 下的文件名读取声明，不加载扩展代码。"""
+    path = Path(abs_path)
+    owner = path.parent.parent
+    if path.parent.name != 'data' or owner.parent not in (Path(plugins_dir()).absolute(), Path(modules_dir()).absolute()):
+        return {}
+    declaration = owner / 'config.options.yaml'
+    if not declaration.is_file() or not is_within(owner.parent, owner) or not is_within(owner, declaration) or not is_within(owner, path):
+        return {}
+    try:
+        declarations = yaml.safe_load(declaration.read_text(encoding='utf-8'))
+        fields = declarations.get(path.name) if isinstance(declarations, dict) else None
+        if isinstance(fields, dict):
+            return {key: rule for key, spec in fields.items() if isinstance(key, str) and key and (rule := _selector(spec))}
+    except (OSError, UnicodeError, yaml.YAMLError, ValueError, RecursionError) as exc:
+        log.debug(f'读取配置选择器失败 {declaration}: {exc}')
+    return {}
+
 
 # ==================== YAML 序列化 (保留注释) ====================
 
@@ -32,9 +84,10 @@ def _ys(v):
         return 'true' if v else 'false'
     if not isinstance(v, str):
         return str(v)
-    if not v:
-        return "''"
-    return f"'{v}'" if any(c in v for c in ':#[]{}|>&*!?,') or v[0] == ' ' or v[-1] == ' ' else v
+    # 保留字符串类型，避免带注释的配置在保存时将 '1'、'false' 等转成数字或布尔值。
+    if '\n' in v or '\r' in v:
+        return json.dumps(v, ensure_ascii=False)
+    return yaml.safe_dump(v, allow_unicode=True, width=float('inf')).removesuffix('\n...\n').rstrip()
 
 
 def _rebuild_yaml(data, cmt, pre='', ind=0):
@@ -153,6 +206,7 @@ async def handle_read_config(request: web.Request):
             'raw': raw,
             'parsed': parsed,
             'comments': comments,
+            'selectors': _read_selectors(abs_path) if fmt in ('yaml', 'json') else {},
             'filename': os.path.basename(abs_path),
         }
     )

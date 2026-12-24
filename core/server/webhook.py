@@ -17,6 +17,10 @@ _MAX_INFLIGHT = 256  # 每个机器人单独计算，普通消息与交互各用
 _DRAIN_TIMEOUT = 5
 
 
+def request_appid(request: web.Request) -> str:
+    return request.headers.get('X-Bot-Appid') or request.query.get('appid', '')
+
+
 def _log_webhook_error(ctx):
     """记录 webhook 解析异常及完整调用栈，避免只看到 NoneType 摘要。"""
     error = ctx.get('error') if isinstance(ctx, dict) else None
@@ -102,7 +106,7 @@ class WebhookHandler:
     async def handle(self, request: web.Request) -> web.Response:
         raw_body = await request.read()
 
-        appid = request.headers.get('X-Bot-Appid', '') or request.query.get('appid', '')
+        appid = request_appid(request)
         if not appid:
             return web.json_response({'error': 'missing appid'}, status=400)
 

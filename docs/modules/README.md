@@ -46,6 +46,7 @@ async def setup(ctx):
 - `__module_meta__` 写在文件顶层。框架会静态读取字典，还支持 `author`、`github`、`releases`。`name` 是显示名。建议不同模块使用不同的显示名，普通 Hook 按这个名字成组注销。
 - `setup(ctx)` 在启用时运行。`ctx` 是当前模块的 `ModuleContext`。返回值就是其他代码可以取得的实例。如果省略 `setup` 或返回 `None`，管理器会用 `True` 表示已启用。
 - `ctx.ensure_config()` 只补齐缺少的顶层键。本例每次查询都会重新读取配置，所以修改公告后无需重载。仅读取一次并缓存配置的模块需要主动刷新或重新启用。
+- 如需在 Web 面板给配置字段添加下拉框，在模块根目录创建 `config.options.yaml`。模块和插件共用[配置下拉框的声明格式](../plugins/structure.md#配置下拉框)。
 
 ## 让插件调用模块
 
