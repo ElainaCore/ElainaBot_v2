@@ -102,6 +102,8 @@ async def test_message_latex_boxes(panel):
 
 async def test_message_tikz_local_render_and_fallback(panel):
     page, show = panel
+    requests = []
+    page.on('request', lambda request: requests.append(urlsplit(request.url).path))
     source = (
         r'\begin{tikzpicture}\draw[teal,->] (0,0) -- (2,1) node[right]{终点};\end{tikzpicture}' '\n\n'
         r'$\tikz{\fill[red] (0,0) circle (4pt);}$' '\n\n'
@@ -122,6 +124,20 @@ async def test_message_tikz_local_render_and_fallback(panel):
     assert '终点' in unquote(images[0][1])
     assert 'fill="red"' in unquote(images[1][1])
     assert 'tikz-arrowed-path' in unquote(images[2][1])
+    assert '/web/assets/messageLatex.js' not in requests
+    async with page.workers[0].expect_event('close', timeout=5000):
+        await page.locator('.nav-item').first.click()
+    assert not page.workers
+
+
+async def test_message_mixed_renderers(panel):
+    page, show = panel
+    bubble = (await show(r'$x^2$ $\tikz{\draw (0,0) -- (1,1);}$ $\frac{1}{2}$')).first
+    await bubble.locator('.md-latex-rendered img').wait_for(timeout=12000)
+    await bubble.locator('.md-latex-rendered svg').nth(1).wait_for(timeout=5000)
+    assert await bubble.locator('.md-latex-rendered').count() == 3
+    assert not await bubble.locator('.md-latex-error').count()
+    assert len(page.workers) == 1
 
 
 async def test_message_latex_errors_stay_local(panel):

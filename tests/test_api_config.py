@@ -1,5 +1,7 @@
 """API 测试: 配置模块 (config, config/save, config-file/read, config-file/save)"""
 
+from pathlib import Path
+
 from tests.helpers import assert_error_response, assert_success_response
 
 
@@ -55,6 +57,42 @@ class TestConfigSave:
 
 class TestConfigFileRead:
     """config-file/read 接口测试"""
+
+    async def test_module_selectors_are_scoped_to_the_file(self, api_client, api_config_dir, auth_cookies):
+        folder = Path(api_config_dir) / 'modules' / 'notice_board'
+        (folder / 'data').mkdir(parents=True)
+        declaration = folder / 'config.options.yaml'
+        declaration.write_text(
+            """config.yml:
+  mode: [short, long]
+  display.size:
+    label: 字号
+    default: 12
+    options: [12, {label: 大, value: 18}, {bad: entry}, .nan]
+  invalid: {options: wrong}
+other.json:
+  mode: [true, false]
+""",
+            encoding='utf-8',
+        )
+
+        async def read(name):
+            path = folder / 'data' / name
+            path.write_text('{"mode":"short","display":{}}', encoding='utf-8')
+            resp = await api_client.post('/api/config-file/read', json={'path': str(path)}, cookies=auth_cookies)
+            assert resp.status == 200
+            result = await resp.json()
+            assert result['parsed'] == {'mode': 'short', 'display': {}}
+            return result['selectors']
+
+        assert await read('config.yml') == {
+            'mode': {'options': [{'value': 'short'}, {'value': 'long'}]},
+            'display.size': {'label': '字号', 'default': 12, 'options': [{'value': 12}, {'value': 18, 'label': '大'}]},
+        }
+        assert await read('other.json') == {'mode': {'options': [{'value': True}, {'value': False}]}}
+        assert await read('unlisted.yaml') == {}
+        declaration.write_text('config.yml: [', encoding='utf-8')
+        assert await read('config.yml') == {}
 
     async def test_read_config_file(self, api_client, auth_cookies):
         resp = await api_client.post(

@@ -15,6 +15,7 @@ from core.network.access import TokenManager
 from core.network.http_compat import HttpResponse
 from core.network.websocket import WSClient
 from core.server.http_server import HttpServer
+from core.server.webhook import WebhookHandler
 from core.storage.log import SharedLogService
 from modules.image_hosting.beds import bilibili, cnb, cos, qq_channel
 from web.tools._bot.api import _record_openapi_error
@@ -177,6 +178,41 @@ async def test_presigned_upload_keeps_error_body_without_signed_url(errors):
     assert 'private-' not in str(errors)
 
 
+async def test_only_post_with_appid_logs_webhook_errors(errors):
+    webhook = WebhookHandler({'123': SimpleNamespace(secret='dummy')}, AsyncMock())
+    app = HttpServer(SimpleNamespace(_handle_webhook=webhook.handle, _handle_health=AsyncMock()), '').init_app()
+    async with TestClient(TestServer(app)) as client:
+        for method, url in [('GET', '/'), ('GET', '/?appid=123'), ('HEAD', '/'), ('OPTIONS', '/')]:
+            rejected = await client.request(method, url)
+            assert rejected.status == 405
+            assert rejected.headers['Allow'] == 'POST'
+        for url in ('/', '/?appid=', '/?other=123'):
+            assert (await client.post(url)).status == 400
+        assert (await client.post('/?appid=%20')).status == 404
+        assert not errors
+
+        assert (await client.post('/?appid=123', json={})).status == 401
+        assert (await client.post('/', headers={'X-Bot-Appid': '123'}, json={})).status == 401
+        assert (await client.post('/?appid=999', json={})).status == 404
+    assert [entry['appid'] for entry in errors] == ['123', '123', '999']
+    assert all(entry['module_name'] == 'Webhook' for entry in errors)
+
+
+@pytest.mark.parametrize(('exc_type', 'status'), [(web.HTTPBadRequest, 400), (RuntimeError, 500)])
+async def test_webhook_exception_logging_requires_appid(errors, exc_type, status):
+    async def webhook(request):
+        raise exc_type()
+
+    app = HttpServer(SimpleNamespace(_handle_webhook=webhook, _handle_health=AsyncMock()), '').init_app()
+    async with TestClient(TestServer(app)) as client:
+        assert (await client.post('/')).status == status
+        assert not errors
+        assert (await client.post('/?appid=321', headers={'X-Bot-Appid': '123'})).status == status
+    assert len(errors) == 1
+    assert errors[0]['module_name'] == 'Webhook'
+    assert errors[0]['appid'] == '123'
+
+
 async def test_server_errors_and_forwarding(errors):
     async def webhook(request):
         return web.json_response({'error': 'invalid signature'}, status=401)
@@ -200,11 +236,14 @@ async def test_server_errors_and_forwarding(errors):
         assert (await client.get('/api/test?token=private-query')).status == 200
         assert (await client.get('/api/forward')).status == 200
         assert (await client.get('/api/logs/recent')).status == 200
-    assert len(errors) == 4
+        assert (await client.post('/api/test')).status == 405
+    assert len(errors) == 5
+    assert errors[0]['module_name'] == 'Webhook'
     assert errors[0]['appid'] == '321'
     assert '资源不存在' in errors[1]['content']
     assert '参数错误' in errors[2]['content']
     assert '拒绝访问' in errors[3]['content']
+    assert 'POST /api/test HTTP 405' in errors[4]['content']
     assert 'private-' not in str(errors)
 
 
