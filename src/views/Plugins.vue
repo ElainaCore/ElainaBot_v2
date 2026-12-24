@@ -6,7 +6,7 @@ import axios from '../utils/axios'
 import { useAppStore } from '../stores/app'
 import { formatFileSize } from '../utils/format'
 import SvgIcon from '../components/SvgIcon.vue'
-import CosRegionSelect from '../components/CosRegionSelect.vue'
+import ConfigSelect from '../components/ConfigSelect.vue'
 
 const msg = useMessage()
 const appStore = useAppStore()
@@ -23,8 +23,21 @@ const deletedBotIds = new WeakMap()
 const MAX_EDIT = 50 * 1024
 
 const editor = reactive({ show: false, filename: '', content: '', originalContent: '', path: '', readonly: false, modified: false, saving: false })
-const cfgEditor = reactive({ show: false, filename: '', path: '', format: 'raw', raw: '', parsed: null, comments: {}, viewMode: 'visual', modified: false, saving: false })
-const imageHosting = computed(() => /(?:^|\/)modules\/image_hosting\/data\/config\.yaml$/.test(cfgEditor.path.replaceAll('\\', '/')))
+const cfgEditor = reactive({ show: false, filename: '', path: '', format: 'raw', raw: '', parsed: null, comments: {}, selectors: {}, viewMode: 'visual', modified: false, saving: false })
+
+// 兼容尚未补齐字段的旧配置。仅展示缺省值，选择后才写入配置。
+const selectorDefaults = computed(() => {
+  const defaults = new Map()
+  for (const [field, rule] of Object.entries(cfgEditor.selectors)) {
+    if (!Object.hasOwn(rule, 'default')) continue
+    const path = field.split('.')
+    const key = path.pop(), parent = path.join('.')
+    if (!key || key === '__proto__') continue
+    if (!defaults.has(parent)) defaults.set(parent, [])
+    defaults.get(parent).push([key, rule.default])
+  }
+  return defaults
+})
 
 const ConfigNode = defineComponent({
   name: 'ConfigNode',
@@ -36,17 +49,18 @@ const ConfigNode = defineComponent({
     return () => {
       const d = props.data
       const field = props.path.join('.')
-      if (imageHosting.value && props.path.length === 2 && (field === 'qq_file.upload_host' || field === 'cos.region')) {
-        return h(CosRegionSelect, {
-          value: d, uploadHost: field === 'qq_file.upload_host', region: cfgEditor.parsed.cos?.region,
+      if ((d == null || typeof d !== 'object') && Object.hasOwn(cfgEditor.selectors, field)) {
+        return h(ConfigSelect, {
+          field, value: d, rule: cfgEditor.selectors[field], config: cfgEditor.parsed, comment: comment(props.path),
           onChange: value => update(props.path, value),
         })
       }
       if (d == null) return h('div', { class: 'cfg-row' }, [h('span', { class: 'cfg-key' }, props.path.length ? props.path[props.path.length - 1] : 'null'), h('span', { class: 'cfg-val null' }, 'null')])
       if (typeof d === 'object' && !Array.isArray(d)) {
         const entries = Object.entries(d)
-        // 旧配置在模块首次重载前也能直接选择上传 Host。
-        if (imageHosting.value && field === 'qq_file' && !('upload_host' in d)) entries.push(['upload_host', '默认'])
+        for (const [key, value] of selectorDefaults.value.get(field) || []) {
+          if (!Object.hasOwn(d, key)) entries.push([key, value])
+        }
         return h('div', { class: 'cfg-section' }, entries.map(([k, v]) => {
           const np = [...props.path, k], c = comment(np)
           return v !== null && typeof v === 'object'
@@ -283,7 +297,11 @@ async function readConfig(file) {
     const res = await axios.post('/api/config-file/read', { path: file.path })
     if (!res.data.success) { msg.error(res.data.message || '读取失败'); return }
     const canVisual = ['yaml', 'json'].includes(res.data.format) && res.data.parsed !== null
-    Object.assign(cfgEditor, { show: true, filename: res.data.filename, path: file.path, format: res.data.format, raw: res.data.raw, parsed: res.data.parsed ? JSON.parse(JSON.stringify(res.data.parsed)) : null, comments: res.data.comments || {}, viewMode: canVisual ? 'visual' : 'raw', modified: false, saving: false })
+    Object.assign(cfgEditor, {
+      show: true, filename: res.data.filename, path: file.path, format: res.data.format, raw: res.data.raw,
+      parsed: res.data.parsed, comments: res.data.comments || {}, selectors: res.data.selectors || {},
+      viewMode: canVisual ? 'visual' : 'raw', modified: false, saving: false,
+    })
   } catch { msg.error('读取配置失败') }
 }
 function openModuleConfig(mod) { expanded['m_' + mod.name] = true; if (mod.config_files?.length === 1) readConfig(mod.config_files[0]) }
@@ -316,16 +334,7 @@ function onCfgUpdate(path, value) {
   obj[path[path.length - 1]] = value
   cfgEditor.modified = true
   if (cfgEditor.format === 'json') cfgEditor.raw = JSON.stringify(cfgEditor.parsed, null, 2)
-  else if (cfgEditor.format === 'yaml') cfgEditor.raw = toYaml(cfgEditor.parsed)
-}
-function toYaml(obj, indent = 0) {
-  const pad = '  '.repeat(indent)
-  if (obj == null) return pad + 'null\n'
-  if (typeof obj !== 'object') return typeof obj === 'string' ? (obj === '' ? "''" : /[:#\[\]{}|>&*!?,]/.test(obj) || /^\s|\s$/.test(obj) ? (obj.includes("'") ? `"${obj.replace(/"/g, '\\"')}"` : `'${obj}'`) : obj) : String(obj)
-  let out = ''
-  if (Array.isArray(obj)) { if (!obj.length) return pad + '[]\n'; for (const v of obj) out += typeof v === 'object' && v !== null ? pad + '-\n' + toYaml(v, indent + 1) : pad + '- ' + toYaml(v) + '\n' }
-  else { for (const [k, v] of Object.entries(obj)) out += typeof v === 'object' && v !== null ? pad + k + ':\n' + toYaml(v, indent + 1) : pad + k + ': ' + toYaml(v) + '\n' }
-  return out
+  else if (cfgEditor.format === 'yaml') cfgEditor.raw = yaml.dump(cfgEditor.parsed, { lineWidth: -1, noRefs: true })
 }
 async function saveCfg() {
   if (cfgEditor.saving) return
