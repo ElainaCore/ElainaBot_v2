@@ -72,37 +72,21 @@ def test_locked_deprecated_file_is_retried_on_next_start(tmp_path, migrate, monk
     assert not legacy.exists()
 
 
-def test_migrate_panel_keeps_modified_and_unpacked_assets(tmp_path, migrate):
-    marker = tmp_path / 'data/migrations/deprecated-files-v3'
-    marker.parent.mkdir(parents=True)
-    marker.touch()
+@pytest.mark.parametrize('truncated', [False, True])
+def test_migration_preserves_current_panel_assets_with_old_gzip(tmp_path, migrate, truncated):
+    """升级时即便遗留同名压缩包，仍须保留现用的 JS 和 CSS，清理清单中的旧文件。"""
     assets = tmp_path / 'web/dist/assets'
     assets.mkdir(parents=True)
-    (tmp_path / 'web/deprecated_files.json').write_text('{}')
-    for name in ['vendor.js', 'OpenAPI.css', 'charts.js', 'naive-ui.js', 'custom.js']:
-        (assets / name).write_bytes(b'original\n')
-        if name != 'naive-ui.js':
-            (assets / (name + '.gz')).write_bytes(gzip.compress(b'original\n'))
-    (assets / 'charts.js').write_bytes(b'custom')
-    migrate(tmp_path)
-    assert not (assets / 'vendor.js').exists()
-    assert not (assets / 'OpenAPI.css').exists()
-    assert gzip.decompress((assets / 'vendor.js.gz').read_bytes()) == b'original\n'
-    assert (assets / 'charts.js').read_bytes() == b'custom'
-    assert (assets / 'naive-ui.js').is_file()
-    assert (assets / 'custom.js').is_file()
-
-
-def test_migrate_panel_retries_corrupt_asset(tmp_path, migrate):
-    assets = tmp_path / 'web/dist/assets'
-    assets.mkdir(parents=True)
-    (tmp_path / 'web/deprecated_files.json').write_text('{}')
     plain = assets / 'vendor.js'
     plain.write_bytes(b'original')
-    packed = assets / 'vendor.js.gz'
-    packed.write_bytes(gzip.compress(b'original')[:-6])
+    packed = gzip.compress(plain.read_bytes())
+    (assets / 'vendor.js.gz').write_bytes(packed[:-6] if truncated else packed)
+    (assets / 'Plugins.css').write_bytes(b'custom')
+    stale = assets / 'index2.js'
+    stale.write_bytes(b'old')
+    manifest = {'web/dist/assets/index2.js': hashlib.sha256(stale.read_bytes()).hexdigest()}
+    (tmp_path / 'web/deprecated_files.json').write_text(json.dumps(manifest))
     migrate(tmp_path)
     assert plain.read_bytes() == b'original'
-    packed.write_bytes(gzip.compress(b'original'))
-    migrate(tmp_path)
-    assert not plain.exists()
+    assert (assets / 'Plugins.css').read_bytes() == b'custom'
+    assert not stale.exists()
