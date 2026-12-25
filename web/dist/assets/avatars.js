@@ -1,0 +1,1 @@
+function t(n,o){return!n||!o?"":`https://q.qlogo.cn/qqapp/${encodeURIComponent(n)}/${encodeURIComponent(o)}/0`}function e(n){return`https://q1.qlogo.cn/g?b=qq&nk=${encodeURIComponent(n)}&s=100`}function r(n){return`https://p.qlogo.cn/gh/${encodeURIComponent(n)}/${encodeURIComponent(n)}/100/`}export{r as g,e as q,t as u};

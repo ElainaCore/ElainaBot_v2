@@ -131,25 +131,28 @@ class PluginManager(_LoaderMixin, _WatcherMixin, _DispatchMixin, _BlacklistMixin
                 'priority': h['priority'],
             }
             for h in self._all_handlers
+            if h.get('event_kind') != 'nudge'
         ]
 
     def get_web_plugin_info(self):
         result = {}
         for p in self._plugins.values():
-            cmds = [
-                {
+            cmds, nudges = [], []
+            for h in p.handlers:
+                entry = {
                     'name': h.get('name', ''),
-                    'pattern': h.get('pattern', ''),
                     'desc': h.get('desc', ''),
                     'owner_only': h.get('owner_only', False),
                     'group_only': h.get('group_only', False),
                 }
-                for h in p.handlers
-            ]
+                if h.get('event_kind') == 'nudge':
+                    nudges.append({**entry, 'direct_only': h['direct_only'], 'self_only': h['nudge_self_only']})
+                else:
+                    cmds.append({**entry, 'pattern': h.get('pattern', '')})
             desc = ''
             if p.module and getattr(p.module, '__doc__', None):
                 desc = p.module.__doc__.strip().split('\n')[0]
-            result[p.name] = {'commands': cmds, 'description': desc, 'meta': p.meta}
+            result[p.name] = {'commands': cmds, 'nudge_handlers': nudges, 'description': desc, 'meta': p.meta}
         return result
 
     # ==================== 禁用插件持久化 ====================

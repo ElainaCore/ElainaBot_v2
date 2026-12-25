@@ -29,6 +29,7 @@ bots:
       button_enter_to_send: false      # 按钮自动发送转换为回调
       interaction_explicit_only: false # 回调事件需显式订阅 INTERACTION_CREATE，默认无需声明
       send_default_response: false     # 无匹配命令时发送默认回复
+      default_response_on_nudge: false # 未匹配戳一戳处理器时发送默认回复，需同时开启 send_default_response
       send_error_response: true        # 消息发送失败且未补救时是否回复错误模板
       default_response_excluded_regex: []  # 排除默认回复的正则列表
       suppress_bot_system_reply: true  # 抑制其他机器人导致的默认回复 (所有消息类型)
@@ -69,7 +70,7 @@ bots:
       ignore_at_other_bot: true        # 忽略仅@其他机器人的消息 (未@自己时静默跳过)
       ignore_at_other_user: true       # 忽略仅@其他用户的消息 (未@自己时静默跳过)
       ignore_bot_sender: true          # 屏蔽其他机器人发送的消息 (author.bot=true)
-      quiet_at_self: false             # 全量消息中@机器人时, 抑制黑名单/维护等默认回复 (仍匹配插件)
+      quiet_at_self: false             # 全量群中 @ 或戳当前机器人时，抑制黑名单、维护等默认回复 (仍匹配插件)
       strip_bot_name_at: false         # 全量消息匹配前, 消除 @机器人名 文本
 
   # 添加更多机器人只需复制上方配置块:

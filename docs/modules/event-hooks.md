@@ -51,6 +51,8 @@ WebSocket、Webhook 和进入框架事件处理流程的自定义适配器共用
 
 因此在 `before_event` 中返回 `None` 能阻止后续插件分发和内置处理。已经完成的群生命周期通知不会被撤销。要在插件去重前接收进退群通知，使用[群生命周期订阅](group-lifecycle.md)。
 
+模块在 `before_event` 中可以用 `event.event_kind == 'nudge'` 区分[戳一戳](../plugins/events.md#戳一戳)和普通消息。两者的 `event.event_type` 可能相同。只处理普通消息时使用 `event.event_kind == 'message'`。
+
 ### 注册和返回值
 
 | 方式 | 写法 | 用途 |

@@ -5,6 +5,8 @@ import html
 import re
 from urllib.parse import unquote
 
+from core.message.nudge import targets_self
+
 
 class MessageUtils:
     """消息解析静态工具类 — 不可实例化，仅容纳无状态纯函数和正则模式"""
@@ -127,6 +129,10 @@ def _parse_common_fields(event, d):
     """提取公共字段 (id/author/content/group/image)"""
     event.message_id = d.get('id', '')
     event.message_type = d.get('message_type')
+    nudge = d.get('nudge')
+    if isinstance(nudge, dict) and event.is_nudge:
+        event.nudge = nudge
+        event.is_nudge_self = targets_self(event.nudge_to, direct=event.is_direct)
     ark_data = d.get('ark_data')
     event.ark_data = ark_data if isinstance(ark_data, dict) else {}
     ark_type = event.ark_data.get('ark_type')

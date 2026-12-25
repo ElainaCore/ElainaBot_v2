@@ -15,7 +15,7 @@ from weakref import WeakSet
 from core.base.config import cfg
 from core.base.logger import FRAMEWORK, PLUGIN, get_logger, report_error
 from core.base.tasks import spawn
-from core.message.event import INTERACTION_CREATE, MESSAGE_TYPES
+from core.message.event import GROUP_MESSAGE_CREATE, INTERACTION_CREATE, MESSAGE_TYPES, NUDGE_SOURCE_TYPES, is_non_at_group_message
 from core.message.sender import MessageSender
 from core.plugin.bot_scope import bot_is_visible, plugin_bot_scope
 from core.plugin.context import _make_reply_log_cb
@@ -29,6 +29,10 @@ _non_at_debug_ts: dict[str, float] = {}  # {appid: last_log_time}
 _BLACKLIST_REPLY_COOLDOWN = 60
 _HANDLER_TIMEOUT = 300
 
+_Handler = dict[str, Any]
+_Match = tuple[_Handler, re.Match[str] | None]
+_Candidate = tuple[_Handler, re.Match[str] | None, bool | None]
+
 
 # ==================== 场景位掩码 ====================
 
@@ -38,11 +42,19 @@ _S_CHANNEL: int = 4
 
 
 def _scene_mask(h: dict[str, Any]) -> int:
-    return (_S_GROUP if h['group_only'] else 0) | (_S_DIRECT if h['direct_only'] else 0) | (_S_CHANNEL if h['channel_only'] else 0)
+    return (
+        (_S_GROUP if h['group_only'] else 0)
+        | (_S_DIRECT if h['direct_only'] else 0)
+        | (_S_CHANNEL if h['channel_only'] else 0)
+    )
 
 
 def _event_scene(event: Event) -> int:
-    return (_S_GROUP if event.is_group else 0) | (_S_DIRECT if event.is_direct else 0) | (_S_CHANNEL if event.is_channel else 0)
+    return (
+        (_S_GROUP if event.is_group else 0)
+        | (_S_DIRECT if event.is_direct else 0)
+        | (_S_CHANNEL if event.is_channel else 0)
+    )
 
 
 def _strip_leading_bot_name_at(content, bot_name):
@@ -56,10 +68,14 @@ def _strip_leading_bot_name_at(content, bot_name):
     return content.replace(prefix, '').strip()
 
 
-# 仅为注册时可证明首词固定的表达式建索引，所有候选仍由原正则确认。
-# 同时考虑去除或补上一个斜杠的重试。索引只保留注册信息，不记录消息正文。
-_LITERAL_COMMAND = re.compile(r'\^(?:[/#]\??|\(\?:#\|/\)\?)?(\w{1,64})(?:\$|\\b|\\s\+\(\.[+*]\)\$)')
-_FIRST_WORD = re.compile(r'/?[/#]?(\w{1,64})\b')
+# 只索引完整首词或有限的字面量别名，所有候选仍由原正则确认。
+# 参数前必须有词边界或必选空白，后缀含 | 时回退以免漏掉另一分支。
+_LITERAL_COMMAND = re.compile(
+    r'(?:\(\?s\))?\^(?:[/#]\??|\(\?:#\|/\)\?)?'
+    r'(?:(\w{1,64})|\(\?:((?:\w{1,64}\|){1,7}\w{1,64})\))'
+    r'(?:\$|\\s\*\$|(?:\\b|\\s\+| \+)[^|]*)'
+)
+_FIRST_WORD = re.compile(r'/?[/#]?(\w{1,64})\b')  # 包含增减一个斜杠的重试
 
 
 def _command_index(handlers):
@@ -71,7 +87,9 @@ def _command_index(handlers):
         pattern = h.get('compiled')
         if (isinstance(pattern, re.Pattern) and pattern.flags in (re.UNICODE, re.UNICODE | re.DOTALL)
                 and not callable(h.get('fallback')) and (match := _LITERAL_COMMAND.fullmatch(pattern.pattern))):
-            commands.setdefault(match[1], []).append((len(common), h))
+            words = (match[1],) if match[1] else dict.fromkeys(match[2].split('|'))
+            for word in words:
+                commands.setdefault(word, []).append((len(common), h))
         else:
             common.append(h)
     return (common, commands) if len(commands) >= 8 else None
@@ -119,6 +137,9 @@ class _DispatchMixin:
         self._detached_sync: dict[int, tuple[str, asyncio.Future]] = {}
         self._dispatch_calls: dict[str, dict[asyncio.Future, asyncio.Task | None]] = {}
         self._command_indexes: dict[int, Any] = {}
+        self._explicit_handlers: dict[str, list[_Handler]] = {}
+        self._group_bypass: dict[bool, list[_Handler]] = {False: [], True: []}
+        self._nudge_handlers: dict[tuple[str, bool], list[_Handler]] = {}
         self._retiring_bots: set[str] = set()
         self._retired_senders: WeakSet[MessageSender] = WeakSet()
 
@@ -226,29 +247,47 @@ class _DispatchMixin:
         """按 event_type 预分组 handler, 计算场景掩码, 构建合并列表"""
         by_et: dict[str, list[dict[str, Any]]] = {}
         any_et: list[dict[str, Any]] = []
+        nudges: dict[tuple[str, bool], list[_Handler]] = {}
         for h in self._all_handlers:
             h['_smask'] = _scene_mask(h)
+            # 按来源和是否戳自己分开，戳其他成员时无需扫描默认的 self_only 处理器。
+            if h.get('event_kind') == 'nudge':
+                for et in h['event_types'] or NUDGE_SOURCE_TYPES:
+                    nudges.setdefault((et, True), []).append(h)
+                    if not h['nudge_self_only']:
+                        nudges.setdefault((et, False), []).append(h)
+                continue
             if h['event_types']:
                 for et in h['event_types']:
                     by_et.setdefault(et, []).append(h)
             else:
                 any_et.append(h)
+        self._nudge_handlers = nudges
+        self._explicit_handlers = by_et
         self._handlers_any_et = any_et
         self._et_merged = {
-            et: list(_merge_by_priority(any_et, specific))
+            et: list(_merge_by_priority(any_et, specific)) if any_et else specific
             for et, specific in by_et.items()
         }
+        # 全量群受限时只有明确绕过 @ 检查的处理器有资格参与匹配。
+        # 仍引用原处理器，机器人绑定和动态 fallback 在事件到达时判断。
+        self._group_bypass = {
+            explicit: [h for h in self._handlers_for(GROUP_MESSAGE_CREATE, explicit_only=explicit) if h.get('ignore_at_check')]
+            for explicit in (False, True)
+        }
+        routes = [any_et, *self._et_merged.values(), *self._group_bypass.values()]
+        if any_et:
+            routes.extend(by_et.values())
         self._command_indexes = {
-            id(handlers): index for handlers in (any_et, *self._et_merged.values())
+            id(handlers): index for handlers in routes
             if (index := _command_index(handlers)) is not None
         }
 
     def _handlers_for(self, et: str, *, explicit_only: bool = False) -> list[dict[str, Any]]:
         """返回该事件类型的 handler 列表 (预合并, O(1) 查找)"""
-        handlers = self._et_merged.get(et, self._handlers_any_et)
         if explicit_only:
-            return [h for h in handlers if et in (h['event_types'] or ())]
-        return handlers
+            return self._explicit_handlers.get(et) or []
+        return self._et_merged.get(et, self._handlers_any_et)
 
     # ---------- 分发 ----------
 
@@ -284,8 +323,7 @@ class _DispatchMixin:
     async def _dispatch_event(self, event: Event, sender: Any, *, explicit_only: bool, wait_handlers: bool = False) -> bool:
         content: str = event.content or ''
         user_id: str = event.user_id or ''
-        appid: str = event.appid or self._appid
-        event.appid = appid
+        appid: str = event.appid
         et: str = event.event_type
         event._sender = sender
         is_interaction = et == INTERACTION_CREATE
@@ -295,20 +333,19 @@ class _DispatchMixin:
             explicit_only = True
 
         _get = cfg.get_bot_setting
+        is_nudge = getattr(event, 'is_nudge', False)
         is_message = et in MESSAGE_TYPES
         is_notification = not is_message and not is_interaction
-        is_group_msg: bool = et == 'GROUP_MESSAGE_CREATE'
-        is_at_self: bool = getattr(event, 'is_at_self', False)
-        is_non_at: bool = is_group_msg and not is_at_self
+        is_group_msg: bool = et == GROUP_MESSAGE_CREATE
+        is_non_at: bool = is_non_at_group_message(event)
 
-        suppress_reply: bool = is_non_at or (is_group_msg and is_at_self and _get(appid, 'non_at_message.quiet_at_self', False))
+        suppress_reply: bool = is_non_at or (is_group_msg and _get(appid, 'non_at_message.quiet_at_self', False))
         if not suppress_reply and getattr(event, 'is_bot', False) and _get(appid, 'message.suppress_bot_system_reply', False):
             suppress_reply = True
 
         # 仅@其他机器人/用户的全量消息标记待跳过, ignore_at_check=True 的 handler 仍可匹配
         skip_at_other = (
-            is_group_msg
-            and not is_at_self
+            is_non_at
             and (
                 (getattr(event, 'is_at_other_bot', False) and _get(appid, 'non_at_message.ignore_at_other_bot', False))
                 or (getattr(event, 'is_at_other_user', False) and _get(appid, 'non_at_message.ignore_at_other_user', False))
@@ -338,11 +375,19 @@ class _DispatchMixin:
             # 维护与黑名单限制用户命令；明确订阅平台通知的观察器仍可处理入退群等状态。
             if is_notification and (bl or maintenance):
                 explicit_only = True
+            handlers = self._handlers_for(et, explicit_only=explicit_only)
+            if not handlers:
+                return False
             return await self._match_handlers(
-                self._handlers_for(et, explicit_only=explicit_only), content, event, appid,
+                handlers, content, event, appid,
                 is_non_at=False, non_at_ok=False, scene=_event_scene(event),
                 user_id=user_id, et=et, content=content, wait_handlers=wait_handlers,
             )
+
+        if is_nudge:
+            nudges = self._nudge_handlers.get((et, getattr(event, 'is_nudge_self', False)))
+            if not nudges and suppress_reply:
+                return False
 
         # 非AT群消息权限
         non_at_ok: bool = False
@@ -357,7 +402,43 @@ class _DispatchMixin:
                     _non_at_debug_ts[appid] = time.time()
                     log.debug(f'[{appid}] 收到全量群消息但 non_at_message 未启用 (group={gid})')
 
-        # 拦截器
+        ignore_at_only = skip_at_other or (is_non_at and not non_at_ok)
+        if is_nudge:
+            if nudges:
+                matches = self._iter_nudges(nudges, event, appid, content, ignore_at_only)
+                if await self._dispatch_matches(matches, event, appid, is_non_at, user_id, et, content, wait_handlers):
+                    return True
+        else:
+            if self._all_interceptors and await self._intercept_message(event, appid):
+                return True
+            if ignore_at_only:
+                handlers = self._group_bypass[explicit_only]
+                if not handlers:
+                    return False
+            else:
+                handlers = self._handlers_for(et, explicit_only=explicit_only)
+            handler_content = content
+            if is_group_msg and _get(appid, 'non_at_message.strip_bot_name_at', False):
+                handler_content = _strip_leading_bot_name_at(content, getattr(sender, '_bot_name', '') or '')
+            if await self._match_handlers(
+                handlers, handler_content, event, appid, is_non_at, non_at_ok,
+                _event_scene(event), user_id, et, content, skip_at_other, fallback_stage=False, wait_handlers=wait_handlers,
+            ):
+                return True
+
+        # 无匹配 → 默认回复
+        should_default: bool = (
+            not suppress_reply
+            and (et in ('GROUP_AT_MESSAGE_CREATE', 'C2C_MESSAGE_CREATE') or is_group_msg)
+            and (not is_nudge or _get(appid, 'message.default_response_on_nudge', False))
+        )
+        if should_default and _get(appid, 'message.send_default_response', True):
+            excluded: list[str] = _get(appid, 'message.default_response_excluded_regex', []) or []
+            if not any(re.search(p, content) for p in excluded if p):
+                await self._run_dispatch_work(appid, event.reply(template_name='default', template_vars={'user_id': user_id}), wait_handlers)
+        return False
+
+    async def _intercept_message(self, event: Event, appid: str) -> bool:
         for ic in self._all_interceptors:
             allowed = ic.get('_allowed_bots')
             if allowed is not None and appid not in allowed:
@@ -376,26 +457,37 @@ class _DispatchMixin:
                 if id(event) in self._detached_sync:
                     return True
 
-        # 普通处理器先完成原文和斜杠兼容匹配，均未命中才进入 fallback。
-        scene = _event_scene(event)
-        handlers = self._handlers_for(et, explicit_only=explicit_only)
-        handler_content = content
-        if is_group_msg and _get(appid, 'non_at_message.strip_bot_name_at', False):
-            handler_content = _strip_leading_bot_name_at(content, getattr(sender, '_bot_name', '') or '')
-
-        if await self._match_handlers(
-            handlers, handler_content, event, appid, is_non_at, non_at_ok,
-            scene, user_id, et, content, skip_at_other, fallback_stage=False, wait_handlers=wait_handlers,
-        ):
-            return True
-
-        # 无匹配 → 默认回复
-        should_default: bool = not suppress_reply and (et in ('GROUP_AT_MESSAGE_CREATE', 'C2C_MESSAGE_CREATE') or (is_group_msg and is_at_self))
-        if should_default and _get(appid, 'message.send_default_response', True):
-            excluded: list[str] = _get(appid, 'message.default_response_excluded_regex', []) or []
-            if not any(re.search(p, content) for p in excluded if p):
-                await self._run_dispatch_work(appid, event.reply(template_name='default', template_vars={'user_id': user_id}), wait_handlers)
         return False
+
+    def _iter_nudges(
+        self, handlers: list[_Handler], event: Event, appid: str, content: str, ignore_at_only: bool,
+    ) -> Iterator[_Candidate]:
+        """专属处理器优先于戳一戳兜底。仅旧版处理器对原文做一次正则匹配。"""
+        scene = _event_scene(event)
+        fallbacks: list[_Candidate] = []
+        found = False
+        for h in handlers:
+            allowed = h['_allowed_bots']
+            if allowed is not None and appid not in allowed:
+                continue
+            if h['_smask'] & ~scene or (ignore_at_only and not h.get('ignore_at_check', False)):
+                continue
+            match = None
+            if h['compiled'] is not None:
+                match = h['compiled'].search(content)
+                if match is None:
+                    continue
+            fallback = h.get('fallback', False)
+            if callable(fallback):
+                fallback = _evaluate_fallback(self, h, event, fallback)
+            if fallback:
+                if not found:
+                    fallbacks.append((h, match, None))
+            else:
+                found = True
+                yield h, match, None
+        if not found:
+            yield from fallbacks
 
     def _iter_matches(
         self, handlers: list[dict[str, Any]], text: str, event: Event, appid: str,
@@ -453,12 +545,21 @@ class _DispatchMixin:
         fallback_stage: bool | None = None,
         wait_handlers: bool = False,
     ) -> bool:
-        """内循环: 收集命中的 handler, 遇到 block=True 即停止, 随后顺序执行"""
-        matched: list[tuple[dict[str, Any], re.Match[str]]] = []
+        """按指令索引筛选正则处理器。"""
         ignore_at_only = skip_at_other or (is_non_at and not non_at_ok)
         if self._command_indexes and (index := self._command_indexes.get(id(handlers))):
             handlers = _command_candidates(index, try_content)
+        if not handlers:
+            return False
         matches = self._iter_matches(handlers, try_content, event, appid, scene, ignore_at_only, fallback_stage)
+        return await self._dispatch_matches(matches, event, appid, is_non_at, user_id, et, content, wait_handlers)
+
+    async def _dispatch_matches(
+        self, matches: Iterator[_Candidate], event: Event, appid: str, is_non_at: bool,
+        user_id: str, et: str, content: str, wait_handlers: bool,
+    ) -> bool:
+        """各分发路径共用权限、阻断和顺序执行逻辑。"""
+        matched: list[_Match] = []
         for h, m, stage in matches:
             # 权限
             if h['owner_only'] and not self._is_owner(event):
@@ -482,7 +583,7 @@ class _DispatchMixin:
 
     async def _fire_chain(
         self,
-        matched: list[tuple[dict[str, Any], re.Match[str]]],
+        matched: list[_Match],
         event: Event,
         user_id: str,
         et: str,
@@ -505,7 +606,7 @@ class _DispatchMixin:
 
     async def _run_chain(
         self,
-        matched: list[tuple[dict[str, Any], re.Match[str]]],
+        matched: list[_Match],
         event: Event,
         user_id: str,
         et: str,
@@ -513,9 +614,9 @@ class _DispatchMixin:
     ) -> None:
         """顺序执行 handler 链: 逐个绑定日志上下文, 结束后清理 event 引用"""
         try:
+            log_service = self._get_log_service(event)
             for h, match in matched:
                 plugin_name: str = h['name'] or h.get('_plugin', '')
-                log_service = self._get_log_service(event)
                 event._reply_log_cb = _make_reply_log_cb(plugin_name, log_service)
                 event._reply_plugin_name = plugin_name or ''
                 await self._exec_handler(h, event, match, plugin_name, user_id, et, content)
@@ -529,20 +630,14 @@ class _DispatchMixin:
         self,
         h: dict[str, Any],
         event: Event,
-        match: re.Match[str],
+        match: re.Match[str] | None,
         plugin_name: str,
         user_id: str,
         et: str,
         content: str,
     ) -> None:
         timeout_ctx = None
-        ctx: dict[str, str] = {
-            'handler': h['name'],
-            'user_id': user_id,
-            'group_id': event.group_id or '',
-            'event_type': et,
-            'content': content[:200],
-        }
+        group_id = event.group_id
         try:
             fn = h['func']
             timeout_ctx = asyncio.timeout(_HANDLER_TIMEOUT)
@@ -552,15 +647,25 @@ class _DispatchMixin:
                     return
                 async with timeout_ctx:
                     if h['is_coro']:
-                        await fn(event, match)
+                        if match is None:
+                            await fn(event)
+                        else:
+                            await fn(event, match)
                     else:
-                        await self._run_sync_handler(fn, event, match)
-        except TimeoutError as e:
-            # 区分处理器整体超时与 handler 内部抛出的 TimeoutError (如渲染/网络超时)
-            err = f'处理器 [{h["name"]}] 超时(300s)' if timeout_ctx is not None and timeout_ctx.expired() else e
-            report_error(PLUGIN, plugin_name or '?', err, context=ctx)
+                        args = () if match is None else (match,)
+                        await self._run_sync_handler(fn, event, *args)
         except Exception as e:
-            report_error(PLUGIN, plugin_name or '?', e, context=ctx)
+            # 区分处理器整体超时与 handler 内部抛出的 TimeoutError (如渲染/网络超时)
+            expired = isinstance(e, TimeoutError) and timeout_ctx is not None and timeout_ctx.expired()
+            err = f'处理器 [{h["name"]}] 超时({_HANDLER_TIMEOUT}s)' if expired else e
+            ctx = {
+                'handler': h['name'],
+                'user_id': user_id,
+                'group_id': group_id or '',
+                'event_type': et,
+                'content': content[:200],
+            }
+            report_error(PLUGIN, plugin_name or '?', err, context=ctx)
         finally:
             if id(event) not in self._detached_sync:
                 event._reply_log_cb = None

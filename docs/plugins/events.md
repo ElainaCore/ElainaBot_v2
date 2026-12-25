@@ -2,7 +2,7 @@
 
 [开发文档](../README.md) · [插件入门](README.md) · [按功能查阅](README.md#按功能查阅)
 
-[处理器参数](#处理器参数) · [事件类型](#事件类型) · [Event 字段](#event-字段) · [匹配顺序](#匹配顺序) · [拦截与兜底](#拦截与兜底)
+[处理器参数](#处理器参数) · [事件类型](#事件类型) · [Event 字段](#event-字段) · [戳一戳](#戳一戳) · [匹配顺序](#匹配顺序) · [拦截与兜底](#拦截与兜底)
 
 ## 把指令限定在特定场景
 
@@ -24,6 +24,7 @@ async def show_scene(event, match):
 | --- | --- |
 | 所有普通消息 | `event_types=MESSAGE_TYPES`，去掉 `group_only=True` |
 | 只收 QQ 单聊 | `event_types=['C2C_MESSAGE_CREATE']`，去掉 `group_only=True`。单独使用 `direct_only=True` 也能匹配频道私信 |
+| 只在当前机器人被戳时回复 | 用 [`@on_nudge()`](#戳一戳) 装饰只接收 `event` 的函数，可加 `group_only=True` 限定群聊 |
 | 只让机器人主人在群里使用 | 在原例加 `owner_only=True`。框架检查当前机器人的 `owner_ids`，群管理员不会自动成为机器人主人 |
 | 按钮点击 | `event_types=['INTERACTION_CREATE']`，正则匹配按钮的 `data`。[完整示例](interactions.md#让按钮触发回复) |
 | 入群申请 | `event_types=['GROUP_JOIN_REQUEST']`，用 `r'.*'` 接收通知。[示例与字段](groups.md#入群申请事件) |
@@ -42,6 +43,7 @@ async def show_scene(event, match):
 | `group_only` | `False` | 仅群聊场景 |
 | `direct_only` | `False` | 私聊场景，含频道私信 |
 | `channel_only` | `False` | 频道场景，含频道私信 |
+| `nudge_self_only` | `False` | 旧插件兼容参数。设为 `True` 时只进入[戳一戳](#戳一戳)分发，保留 `(event, match)` 签名 |
 | `event_types` | `None` | 只接收指定事件类型 |
 | `cooldown` | `0` | 仅为兼容旧插件保留，设置后不会自动限制触发频率 |
 | `ignore_at_check` | `False` | 允许匹配框架已收到的未 @ 群消息，无法让平台额外下发消息 |
@@ -87,13 +89,28 @@ async def show_scene(event, match):
 
 单聊推送默认开启，新增和迁移的好友记录默认使用 `members.allow_proactive_msg=1`。开关事件本身能确认好友关系，首次收到也会补齐好友记录。关闭推送时该字段设为 `0`，重新开启时恢复为 `1`，两种操作都保留单聊映射。批量推送请筛选 `allow_proactive_msg=1`。使用 `await bot.log_service.can_push_to_friend(user_id)` 可按单聊 OpenID 或已映射的 Union ID 检查名单资格。平台返回 `40054013` 时按删除好友处理。
 
-省略 `event_types` 或传入空列表时，处理器默认参与各种事件的匹配，要求显式订阅的情况除外。`MESSAGE_REACTION_ADD`、`MESSAGE_REACTION_REMOVE` 和 `GUILD_UPDATE` 只由框架记录，不会分发给插件处理器。
+省略 `event_types` 或传入空列表时，普通 `@handler` 参与消息、按钮和通知的匹配，要求显式订阅的情况除外。[戳一戳](#戳一戳)独立分发，即使指定 `MESSAGE_TYPES` 或单独指定来源事件也不会交给普通处理器。`MESSAGE_REACTION_ADD`、`MESSAGE_REACTION_REMOVE` 和 `GUILD_UPDATE` 只由框架记录，不会分发给插件处理器。
 
 在面板「机器人配置 → 消息处理」可以开启「回调事件需显式订阅」（`message.interaction_explicit_only`，默认 `false`）。开启后，每个接收回调的处理器都要单独在 `event_types` 中声明 `INTERACTION_CREATE`。保存后只影响该机器人后续的回调事件。[按钮示例](interactions.md#让按钮触发回复)
 
+### 消息内容与交互事件
+
+写 AI 聊天、关键词回复等会匹配大段文字的插件时，建议用 `@handler(r'^.+$', event_types=MESSAGE_TYPES, fallback=True)`。这样按钮数据和入退群通知不会触发聊天。需要进一步区分来源时，可以按下表选择处理器。
+
+| 收到的内容 | 框架如何分发 |
+| --- | --- |
+| 文本 `0`、ARK 卡片 `3`、并行消息 `101`、聊天记录 `102`、引用消息 `103` | 走普通消息处理器。图片、语音和文件等附件见 `event.attachments` |
+| 单聊、群 @ 或群全量消息的顶层 `message_type=104` | 仅走 [`@on_nudge()`](#戳一戳)。引用内容里出现 `104` 不会再次触发戳一戳 |
+| 用户点击[单聊自动建议](messages.md#单聊自动建议) | QQ 将建议文字作为用户消息发送，可能匹配普通指令和聊天兜底 |
+| [指令按钮](interactions.md#按钮字段)填入或自动发送的文字 | 实际发送后按消息处理。启用 `message.button_enter_to_send` 时，框架会把带 `enter=True` 的 `type=2` 按钮转成回调按钮 |
+| 回调按钮、快捷菜单回调、消息反馈 | 属于 `INTERACTION_CREATE`，可用 `event.interaction_data` 查看原始交互数据 |
+| 入退群、好友或订阅状态变化 | 各有独立的通知类型，建议在 `event_types` 中逐项声明 |
+
+平台字段详见 [QQ 单聊消息事件](https://bot.q.qq.com/wiki/develop/api-v2/autogen/event/c2c_message_create.html)、[发送单聊消息](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_messages.post.html)、[消息类型](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/message/type/overview.html) 和 [互动事件](https://bot.q.qq.com/wiki/develop/api-v2/autogen/event/interaction_create.html)。
+
 ## Event 字段
 
-处理器收到的 `event` 是一个 `core.message.event.Event` 对象，`match` 是正则匹配结果 `re.Match`。OpenID 是平台提供的标识，不能直接用 QQ 号代替。按用途选字段，尤其要区分群成员 OpenID 和单聊 OpenID。
+处理器收到的 `event` 是一个 `core.message.event.Event` 对象。`@handler` 还会收到正则匹配结果 `match`（`re.Match`）。OpenID 是平台提供的标识，不能直接用 QQ 号代替。按用途选字段，尤其要区分群成员 OpenID 和单聊 OpenID。
 
 | 我要做什么 | 用哪个字段 |
 | --- | --- |
@@ -109,10 +126,11 @@ async def show_scene(event, match):
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | `event.appid` | `str` | 当前机器人 AppID |
-| `event.event_type` | `str` | 事件类型 |
+| `event.event_kind` | `str` | 框架分发类别，普通消息为 `message`，戳一戳为 `nudge`，按钮回调为 `interaction`，其余为 `notification` |
+| `event.event_type` | `str` | 平台原始事件类型，例如 `GROUP_MESSAGE_CREATE` |
 | `event.event_id` | `str` | 事件 ID |
 | `event.message_id` | `str` | 消息 ID |
-| `event.message_type` | `int 或 None` | 平台消息内容类型，如复合消息为 `103` |
+| `event.message_type` | `int 或 None` | 平台消息内容类型，如引用消息为 `103`，[戳一戳](#戳一戳)为 `104` |
 | `event.ark_data` | `dict` | 平台 Ark 消息数据，包含 `ark_type`、`ark_name`、`fields` 等，缺省为 `{}` |
 | `event.ark_type` | `str` | `ark_data.ark_type`，如图片为 `picture`，缺省为空字符串 |
 | `event.user_id` | `str` | 按身份配置转换后的用户 ID |
@@ -155,6 +173,53 @@ if event.ark_type == 'picture':
 ```
 
 复合消息的 Ark 数据需从 `event.msg_elements` 逐项读取。
+
+### 戳一戳
+
+**完整示例 · `plugins/nudge/main.py`**。在 QQ 单聊或群里戳机器人，它会回复一条普通文本。`@on_nudge()` 只接收 `event`，即使文案为空也能触发。直接发送「小华戳了戳你」仍按普通文字处理。
+
+```python
+from core.plugin.decorators import on_nudge
+
+
+@on_nudge(name='回应戳一戳')
+async def reply_to_nudge(event):
+    sender = event.nudge_from
+    name = sender.get('member_nickname') or sender.get('username')
+    await event.reply(f'{name}，我在呢！' if name else '我在呢！', msg_type=0)
+```
+
+QQ 通过原来的 [单聊](https://bot.q.qq.com/wiki/develop/api-v2/autogen/event/c2c_message_create.html)、[群 @](https://bot.q.qq.com/wiki/develop/api-v2/autogen/event/group_at_message_create.html) 和 [群全量](https://bot.q.qq.com/wiki/develop/api-v2/autogen/event/group_message_create.html) 消息事件下发戳一戳，无需额外订阅。`104` 是接收时的 `message_type`。回复文本使用 `msg_type=0`。
+
+| 字段 | 说明 |
+| --- | --- |
+| `event.is_nudge` | 以上三类事件中，`message_type == 104` 时为 `True` |
+| `event.is_nudge_self` | 当前机器人是否被戳。单聊收到有效的接收者信息时，缺省的 `is_you` 按 `True` 处理。群聊要求 `nudge.to.is_you` 明确为 `True`。缺少接收者时返回 `False` |
+| `event.nudge` | 平台提供的 `d.nudge` 字典，缺失或格式无效时为 `{}` |
+| `event.nudge_from` / `event.nudge_to` | 发起者和接收者字典，缺失或格式无效时为 `{}`。单聊取 `user_openid`，群聊取 `member_openid`，群昵称取 `member_nickname` |
+| `event.nudge_action` | 动作文案，例如「戳一戳」，缺失时为空字符串。`event.content` 仍是整条消息的文案 |
+
+当 `event.event_kind == 'nudge'` 时，框架只分发一次。普通消息拦截器、指令正则、斜杠重试和普通消息的 `fallback` 都会跳过。机器人绑定、黑名单、维护模式和主人权限仍生效。面板在插件详情中单列「戳一戳」，收到的事件保留在消息记录中，处理器不会计入指令次数。
+
+| 需要的范围 | 装饰器 |
+| --- | --- |
+| 仅戳当前机器人，包含单聊、群 @ 和群全量 | `@on_nudge()`，默认 `self_only=True` |
+| 仅 QQ 单聊 | `@on_nudge(direct_only=True)` |
+| 仅群 @ 和群全量 | `@on_nudge(group_only=True)` |
+| 仅群全量模式 | `@on_nudge(event_types=['GROUP_MESSAGE_CREATE'])` |
+| 包含戳其他群成员的事件 | `@on_nudge(group_only=True, self_only=False)` |
+
+群全量模式下，即使关闭 `non_at_message.enabled` 且群不在白名单里，戳当前机器人也能触发处理器。`event.is_at_self` 仍只表示实际的 @。戳其他成员时仍检查未 @ 消息设置。要接收平台已下发的全部群内戳一戳，可再加 `ignore_at_check=True`。
+
+`@on_nudge` 支持同步或异步函数，`name`、`desc`、`owner_only`、`priority` 和 `block` 与 `@handler` 用法相同。只有非兜底戳一戳处理器均未命中时，才会运行 `fallback=True` 的处理器。`fallback` 也可以是接收 `event` 的同步判断函数。[示例插件](../../plugins/alone/示例插件.py)中的戳一戳回复默认已注释，启用时请一并取消 `on_nudge` 导入和处理器的注释。
+
+**迁移旧插件**。原有 `@handler(r'', nudge_self_only=True)` 会自动进入戳一戳分发，保留 `(event, match)` 签名和对 `event.content` 的一次正则匹配。以前在普通处理器或拦截器中检查 `event.is_nudge` 的插件，需要把这段逻辑移到单独的 `@on_nudge()` 函数。要阻止后续戳一戳处理器执行，可设置 `priority` 和 `block=True`。
+
+框架始终启用戳一戳事件。插件使用 `@on_nudge()` 即可接收，无需在面板开启。
+
+「机器人配置 → 功能开关 → 戳一戳触发无指令回复」（`message.default_response_on_nudge`）默认关闭，不影响插件回复。若希望戳一戳处理器（含兜底）均未命中时发送默认模板，请同时开启此项和「无指令回复」（`message.send_default_response`）。排除正则和群全量模式的静默设置仍然生效。
+
+「消息记录」居中显示发起者、动作和接收者，支持按双方昵称或动作搜索。关闭「记录消息原始响应」时，新记录仍保存这三项显示信息和是否戳到当前机器人的标记。旧记录缺少结构化信息时按原文显示。
 
 ### 入群申请字段
 

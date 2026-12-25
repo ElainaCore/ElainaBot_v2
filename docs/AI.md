@@ -56,8 +56,9 @@ async def greet(event, match):
 | 参数 | 规则 |
 | --- | --- |
 | `pattern`、`name`、`desc` | 使用 `re.DOTALL` 和 `search()`。整条命令用 `r'^指令$'`。`match.group(1)` 读取第一个捕获组。`name` 默认函数名，`desc` 用于说明 |
-| `event_types` | 传非空列表、集合或 `MESSAGE_TYPES`。不传或传空列表时默认匹配各类可分发事件。单个事件也要放入列表 |
+| `event_types` | 传非空列表、集合或 `MESSAGE_TYPES`。不传或传空列表时可匹配普通消息、回调和通知。单个事件也要放入列表。普通 `@handler` 不接收戳一戳 |
 | `group_only`、`direct_only`、`channel_only` | 场景限制，默认均为 `False`。频道私信同时属于私聊与频道。只限 QQ 单聊用 `event_types=['C2C_MESSAGE_CREATE']` |
+| `nudge_self_only=False` | 兼容旧插件。设为 `True` 时进入戳一戳分发，保留 `(event, match)`。新插件使用 `@on_nudge()` |
 | `owner_only=True` | 校验当前机器人的 `owner_ids`。群管理员权限需另行检查。敏感按钮的接收处理器也要校验 |
 | `priority=0`、`block=False` | 数字大者先执行。命中 `block=True` 时停止收集后续处理器。函数内 `return` 只结束当前函数 |
 | `fallback=False` | 普通消息先匹配原文，再尝试加或去掉开头的 `/`，都未命中才用原文尝试兜底。可传同步函数，返回 `False` 时参加普通匹配 |
@@ -65,6 +66,19 @@ async def greet(event, match):
 | `cooldown=0` | 仅为兼容保留，限频需自行实现 |
 
 `@interceptor(priority=100)` 装饰 `async def check(event)`，仅在普通消息处理器之前执行，返回 `True` 终止分发。按钮和平台通知直接按事件内容匹配。维护模式和黑名单限制消息与回调，通知观察器应显式订阅所需事件。
+
+[戳一戳](plugins/events.md#戳一戳)是独立的框架事件，`event.event_kind == 'nudge'`。`event.event_type` 保留 QQ 原始事件类型。普通消息拦截器、正则和兜底都收不到它。
+
+```python
+from core.plugin.decorators import on_nudge
+
+
+@on_nudge()
+async def reply_to_nudge(event):
+    await event.reply('我在呢！', msg_type=0)
+```
+
+戳一戳事件始终启用，覆盖单聊、群 @ 和全量群。`@on_nudge()` 默认仅响应戳当前机器人的事件，可加 `direct_only=True` 或 `group_only=True`。若平台下发戳其他人的事件，`self_only=False` 可接收，仍遵循群内未 @ 设置。戳一戳处理器之间独立应用 `priority`、`block` 和 `fallback`。戳一戳默认不触发无指令回复，需同时开启 `message.send_default_response` 和 `message.default_response_on_nudge`。
 
 | 事件 | 取值或处理 |
 | --- | --- |
@@ -81,6 +95,7 @@ async def greet(event, match):
 
 - `event.appid` 是本次机器人。`event.user_id` 可能已按配置转换，`event.raw_user_id` 是当前场景的原始 ID。群成员 OpenID、单聊 OpenID、跨应用 `union_openid` 和 QQ 号用途不同。跨机器人关联群可读 `event.union_group_openid`，调用当前机器人接口用 `event.group_id`。
 - `event.content` 是清洗后的文字，`event.raw_content` 是原文。可用 `event.image_url`、`attachments`、`mentions`、`is_group`、`is_direct`、`is_channel`、`member_role`。字段可能为空。`event.get('d/author/id')` 读取原载荷。分发后 `event.raw` 可能释放，延迟任务只保存必要字段。
+- 收到戳一戳时 `event.message_type == 104`，`event.is_nudge` 为真。用 `event.is_nudge_self` 判断是否戳当前机器人，群聊依据 `nudge.to.is_you`，无需匹配文案或检查 @。通过 `event.nudge_from`、`event.nudge_to`、`event.nudge_action` 读取双方和动作，原始对象是 `event.nudge`。回复文本用 `await event.reply('我在呢！', msg_type=0)`。
 
 ## 3. 回复、交互和主动发送
 

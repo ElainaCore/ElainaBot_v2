@@ -37,6 +37,7 @@ from core.plugin.web_pages import get_page_html, get_pages, match_route
 from core.storage.log import SharedLogService
 from web.response import error, json_body, ok
 from web.tools._bots import configured_bot_payload, iter_bots, running_bot_payload
+from web.tools._message.history import logged_nudge
 from web.tools._message.shared import set_context as _msg_set_ctx
 
 log = logging.getLogger('ElainaBot.web.api')
@@ -382,6 +383,7 @@ def _query_bot_logs(log_type, appid_filter, post_fn=None):
 
 
 def _tag_direction(r):
+    r['nudge'] = logged_nudge(r)
     if r.get('direction') == 'send':
         r['is_bot'] = True
 

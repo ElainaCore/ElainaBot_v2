@@ -273,6 +273,7 @@ async def handle_get_chat_history(request: web.Request):
                 'bot_qq': r.get('bot_qq', '') if is_bot else '',
                 'nickname': (r.get('bot_name', '') or 'Bot') if is_bot else nicks.get(uid, f'用户{uid[-6:]}' if uid else '未知用户'),
                 'content': content,
+                'nudge': r.get('nudge'),
                 'timestamp': r.get('timestamp', ''),
                 'is_self': is_bot,
                 'source': source,

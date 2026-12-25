@@ -127,6 +127,7 @@ def _scan_plugins():
                 'last_modified': mtime,
                 'enabled': enabled,
                 'commands': pinfo.get('commands', []),
+                'nudge_handlers': pinfo.get('nudge_handlers', []),
                 'description': pinfo.get('description', ''),
                 'meta': pinfo.get('meta', {}),
             }
@@ -195,6 +196,7 @@ def _scan_plugin_dirs():
                 'files': files,
                 'allowed_bots': bots_map.get(dir_name, []),
                 'commands': pinfo.get('commands', []),
+                'nudge_handlers': pinfo.get('nudge_handlers', []),
                 'description': pinfo.get('description', ''),
                 'meta': pinfo.get('meta', {}),
             }

@@ -90,6 +90,7 @@ MESSAGE_TYPES = frozenset(
     }
 )
 GROUP_TYPES = frozenset({GROUP_AT_MESSAGE_CREATE, GROUP_MESSAGE_CREATE})
+NUDGE_SOURCE_TYPES = GROUP_TYPES | {C2C_MESSAGE_CREATE}
 DIRECT_TYPES = frozenset({C2C_MESSAGE_CREATE, DIRECT_MESSAGE_CREATE})
 CHANNEL_TYPES = frozenset({AT_MESSAGE_CREATE, DIRECT_MESSAGE_CREATE, MESSAGE_CREATE})
 GROUP_STATE_TYPES = frozenset({
@@ -202,6 +203,13 @@ _PROXY_METHODS = {
 }
 
 
+def is_non_at_group_message(event):
+    """全量群消息中既没有 @ 也没有戳当前机器人。分发和互动统计使用同一判断。"""
+    return event.event_type == GROUP_MESSAGE_CREATE and not (
+        getattr(event, 'is_at_self', False) or getattr(event, 'is_nudge_self', False)
+    )
+
+
 class Event:
     """事件数据容器"""
 
@@ -217,6 +225,8 @@ class Event:
         'raw',
         'message_id',
         'message_type',
+        'nudge',
+        'is_nudge_self',
         'ark_data',
         'ark_type',
         'content',
@@ -297,6 +307,8 @@ class Event:
         self.raw = None
         self.message_id = None
         self.message_type = None
+        self.nudge = {}
+        self.is_nudge_self = False
         self.ark_data = {}
         self.ark_type = ''
         self.content = ''
@@ -438,6 +450,36 @@ class Event:
             return data
         except (IndexError, KeyError, TypeError, ValueError):
             return None
+
+    @property
+    def is_nudge(self):
+        return self.message_type == 104 and self.event_type in NUDGE_SOURCE_TYPES
+
+    @property
+    def event_kind(self):
+        """框架分发类别。event_type 保留平台原始类型，供回复和场景判断使用。"""
+        if self.is_nudge:
+            return 'nudge'
+        if self.event_type in MESSAGE_TYPES:
+            return 'message'
+        if self.event_type == INTERACTION_CREATE:
+            return 'interaction'
+        return 'notification'
+
+    @property
+    def nudge_from(self):
+        sender = self.nudge.get('from')
+        return sender if isinstance(sender, dict) else {}
+
+    @property
+    def nudge_to(self):
+        target = self.nudge.get('to')
+        return target if isinstance(target, dict) else {}
+
+    @property
+    def nudge_action(self):
+        action = self.nudge.get('action')
+        return action if isinstance(action, str) else ''
 
     @property
     def chat_type(self):

@@ -65,6 +65,16 @@ async def send_file(event, match):
 # ==================== 消息类型 ====================
 
 
+# from core.plugin.decorators import on_nudge
+#
+# @on_nudge(name='戳一戳示例', desc='在单聊或群聊中戳机器人时回复', fallback=True)
+# async def reply_to_nudge(event):
+#     # 默认只接收戳当前机器人的事件。其他非兜底戳一戳处理器命中时会跳过此示例。
+#     sender = event.nudge_from
+#     name = sender.get('member_nickname') or sender.get('username')
+#     await event.reply(f'{name}，我在呢！' if name else '我在呢！', msg_type=0)
+
+
 @handler(r'^强制md$', name='强制markdown', desc='msg_type=2 强制 markdown', owner_only=True)
 async def force_markdown(event, match):
     await event.reply('# Markdown 标题\n**加粗** / [链接](https://i.elaina.vin/)', msg_type=2)

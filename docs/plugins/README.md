@@ -37,7 +37,7 @@ async def say_hello(event, match):
 | `from … import …` | 从框架引入要用的名字，放在文件开头 |
 | `@handler(...)` | 把紧跟着的函数登记为处理器。`name` 是面板里的名称 |
 | `r'^你好$'` | 指令的匹配规则。`^` 表示开头，`$` 表示结尾，所以「你好呀」不会命中 |
-| `event_types=MESSAGE_TYPES` | 只接收消息，跳过按钮回调、入群通知等事件 |
+| `event_types=MESSAGE_TYPES` | 只接收普通消息，跳过戳一戳、按钮回调、入群通知等事件 |
 | `async def say_hello(event, match)` | 框架在命中时调用这个异步函数。`event` 是本次事件，`match` 是匹配结果 |
 | `await event.reply(...)` | 等待框架回复当前会话。`msg_type=0` 指定纯文本 |
 
@@ -117,6 +117,7 @@ async def show_greetings(event, match):
 | --- | --- |
 | 拆分文件、写配置、加载资源、启动和停止定时任务 | [插件结构](structure.md) · [配置与数据](structure.md#插件上下文) · [生命周期钩子](structure.md#生命周期钩子) |
 | 限定群聊或主人、获取用户信息、处理指令冲突 | [处理器参数](events.md#处理器参数) · [事件类型](events.md#事件类型) · [Event 字段](events.md#event-字段) · [匹配顺序](events.md#匹配顺序) |
+| 在单聊、群 @ 和群全量模式下回应戳一戳 | [用 `@on_nudge()` 接收独立事件](events.md#戳一戳) |
 | 回复文字、图片、语音、文件，引用或撤回消息 | [消息 API](messages.md) · [Markdown 图片素材](messages.md#markdown-图片素材) · [引用与撤回](messages.md#引用与撤回) |
 | 给单聊加建议、分段回复、定时推送 | [单聊自动建议](messages.md#单聊自动建议) · [私聊流式消息](messages.md#私聊流式消息) · [主动消息](messages.md#主动消息) |
 | 做可点击的按钮、订阅通知、设置菜单 | [按钮与回调](interactions.md) · [订阅消息](interactions.md#订阅消息) · [菜单与指令面板](interactions.md#自定义菜单与指令面板) |

@@ -10,7 +10,9 @@ from pathlib import Path
 from urllib.parse import parse_qs
 
 import web.tools._message.shared as shared
+from core.message.event import C2C_MESSAGE_CREATE, GROUP_TYPES
 from core.message.media_preview import cached_preview, find_preview, media_type, preview_from_label, preview_from_media, preview_label, remember_preview
+from core.message.nudge import summarize_nudge
 from core.message.parsers.base import MessageUtils
 
 _COLS = 'id,timestamp,message_id,reference_id,user_id,group_id,content,raw_message,plugin_name,direction'
@@ -88,16 +90,46 @@ def _restore_media_content(row, sender=None):
     row['content'] = f'{caption}\n{label}' if caption else label
 
 
-def _read(inst, kind, day, sql, params, *, include_raw=True):
+def logged_nudge(row):
+    """兼容只保存了 QQ 原始事件的旧日志。普通文本不能作为戳一戳的判断依据。"""
+    raw = row.get('raw_message')
+    if row.get('direction') != 'receive' or raw == '[recalled]':
+        return None
+    try:
+        if row.get('nudge'):
+            summary = json.loads(row['nudge'])
+            if isinstance(summary, dict) and all(isinstance(summary.get(k), str) for k in ('from_name', 'to_name', 'action')):
+                return {k: summary[k] for k in ('from_name', 'to_name', 'action')} | {'is_you': summary.get('is_you') is True}
+        if not isinstance(raw, str) or '"nudge"' not in raw:
+            return None
+        payload = json.loads(raw)
+        if not isinstance(payload, dict):
+            return None
+        event_type, data = payload.get('t'), payload.get('d')
+        if (event_type == C2C_MESSAGE_CREATE or event_type in GROUP_TYPES) and isinstance(data, dict) and data.get('message_type') == 104:
+            return summarize_nudge(data.get('nudge'), direct=event_type == C2C_MESSAGE_CREATE)
+    except (TypeError, ValueError, RecursionError):
+        pass
+    return None
+
+
+def _read(inst, kind, day, sql, params, *, include_raw=True, message_details=False):
     path = Path(inst.log_service._resolve_db_path(kind, day))
     if not path.is_file():
         return []
     with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=2)) as conn:
         conn.row_factory = sqlite3.Row
         conn.execute('PRAGMA query_only=ON')
+        if message_details:
+            # 只读历史库不执行迁移，按当天实际存在的列投影。
+            has_nudge = any(col['name'] == 'nudge' for col in conn.execute('PRAGMA table_info(log)'))
+            columns = _COLS + (',nudge' if has_nudge else '')
+            sql = f'SELECT {columns} FROM log WHERE {sql}'
         rows = []
         for entry in conn.execute(sql, params):
             row = dict(entry)
+            if message_details:
+                row['nudge'] = logged_nudge(row)
             _restore_media_content(row, getattr(inst, 'sender', None))
             if not include_raw:
                 raw = row.pop('raw_message', '')
@@ -163,8 +195,8 @@ def query_page(chat_type, chat_id, appid='', *, cursor='', before_date='', limit
     for (bot_id, day_str), selected in by_source.items():
         where, params = _chat_where(chat_type, chat_id)
         placeholders = ','.join('?' for _ in selected)
-        sql = f'SELECT {_COLS} FROM log WHERE {where} AND id IN ({placeholders})'
-        for detail in _read(bots[bot_id], 'message', day_str, sql, (*params, *selected), include_raw=include_raw):
+        condition = f'{where} AND id IN ({placeholders})'
+        for detail in _read(bots[bot_id], 'message', day_str, condition, (*params, *selected), include_raw=include_raw, message_details=True):
             selected[detail['id']].update(detail)
     # 日期库可能恰在两次查询之间被保留策略回收。
     page = [row for row in reversed(rows) if row['_kind'] != 'message' or 'content' in row]

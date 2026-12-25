@@ -38,7 +38,9 @@ from core.message.event import (
     SILENT_TYPES,
     SUBSCRIBE_MESSAGE_STATUS,
     Event,
+    is_non_at_group_message,
 )
+from core.message.nudge import summarize_nudge
 from core.message.parsers import IdentityHelper
 from core.message.parsers.base import MessageUtils
 from core.storage._base import PendingLogWritesError
@@ -609,11 +611,9 @@ class EventHandlerMixin:
         return content
 
     def _message_log_data(self, event, content):
-        # 仅全量群消息区分是否艾特机器人; 非全量消息收不到未艾特消息, 一律算艾特
-        at_bot = event.is_at_self if event.event_type == GROUP_MESSAGE_CREATE else True
         # record_raw_message 关闭时不存原始响应, 大幅减少日志体积
         raw_json = json.dumps(event.raw, ensure_ascii=False) if cfg.get('settings', 'logging.record_raw_message', True) else ''
-        return {
+        data = {
             'message_id': event.message_id or '',
             'user_id': event.user_id or '',
             'reference_id': getattr(event, 'message_reference_id', '') or '',
@@ -621,8 +621,11 @@ class EventHandlerMixin:
             'content': content,
             'raw_message': raw_json,
             'direction': 'receive',
-            'at_bot': at_bot,
+            'at_bot': not is_non_at_group_message(event),
         }
+        if getattr(event, 'is_nudge', False):
+            data['nudge'] = summarize_nudge(event.nudge, direct=event.is_direct)
+        return data
 
     def _record_message_event(self, bot, event, appid):
         content = self._message_content(event)
@@ -630,7 +633,8 @@ class EventHandlerMixin:
         stamp = now_str()
         record = getattr(bot.log_service, 'record_command', None)
         accepted = bot.log_service.add_sync('message', dict(log_data, timestamp=stamp, command_tracked=record is not None))
-        if accepted and record is not None and log_data['at_bot'] and event.event_type in MESSAGE_TYPES:
+        if (accepted and record is not None and log_data['at_bot']
+                and event.event_type in MESSAGE_TYPES and not getattr(event, 'is_nudge', False)):
             event._record_command = partial(record, stamp, log_data['user_id'], log_data['group_id'])
         self._push_web_log(
             'message',

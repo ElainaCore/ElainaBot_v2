@@ -64,6 +64,7 @@ _BOT_DEFAULTS = {
     'message.button_enter_to_send': False,
     'message.interaction_explicit_only': False,
     'message.send_default_response': False,
+    'message.default_response_on_nudge': False,
     'message.send_error_response': True,
     'message.default_response_excluded_regex': [],
     'message.suppress_bot_system_reply': False,
