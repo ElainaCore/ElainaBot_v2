@@ -40,6 +40,7 @@ from core.message.event import (
     Event,
     is_non_at_group_message,
 )
+from core.message.group_notice import summarize_group_change
 from core.message.nudge import summarize_nudge
 from core.message.parsers import IdentityHelper
 from core.message.parsers.base import MessageUtils
@@ -873,7 +874,7 @@ class EventHandlerMixin:
     # ==================== 生命周期 ====================
 
     def _log_lifecycle(self, bot, log_type, extra=None, raw_event=None):
-        entry = {'type': log_type, 'user_id': '', 'group_id': ''}
+        entry = {'type': log_type, 'user_id': '', 'group_id': '', 'timestamp': now_str()}
         if extra:
             entry.update(extra)
         if raw_event:
@@ -985,6 +986,7 @@ class EventHandlerMixin:
                 report_error(FRAMEWORK, '群状态同步', exc, context={'appid': bot.appid, 'group_id': gid, 'event_type': et})
         self._log_lifecycle(bot, et.lower(), {
             'group_id': gid or '', 'user_id': event.user_id or '', 'group_state': state,
+            'group_notice': summarize_group_change(event),
         }, raw_event=event.raw)
 
     async def _handle_group_join_request(self, bot, event):

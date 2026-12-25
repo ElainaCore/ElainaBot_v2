@@ -231,25 +231,30 @@ async def handle_get_chat_history(request: web.Request):
         )
     except (ValueError, TypeError):
         return web.json_response({'success': False, 'message': '无效的消息分页参数'}, status=400)
-    rows = [row for row in all_rows if row['_kind'] == 'message']
-    lifecycle_rows = [row for row in all_rows if row['_kind'] == 'lifecycle']
-
-    # 收集需要查询的 user_id (仅非bot消息), 批量取昵称
-    uid_set = set()
-    for r in rows:
-        if r.get('direction') != 'send':
-            uid = r.get('user_id', '')
-            if uid:
-                uid_set.add(uid)
-    for r in lifecycle_rows:
-        uid = r.get('user_id', '')
-        if uid:
-            uid_set.add(uid)
+    # 群设置变更使用操作人的昵称和头像。
+    uid_set = {r['user_id'] for r in all_rows if r.get('direction') != 'send' and r.get('user_id')}
     nicks = await loop.run_in_executor(None, _batch_get_nicknames, list(uid_set)) if uid_set else {}
 
+    # 保持游标分页时的归并顺序，包括同一秒内的消息和事件。
     messages: list[dict[str, object]] = []
-    for r in rows:
+    for r in all_rows:
         uid = r.get('user_id', '')
+        nickname = nicks.get(uid, f'用户{uid[-6:]}' if uid else '未知用户')
+        if r['_kind'] == 'lifecycle':
+            messages.append({
+                'id': f"lc_{r['id']}_{r['_date']}",
+                'event_type': r['event_type'],
+                'event_id': r.get('event_id', ''),
+                'user_id': uid,
+                'appid': r['appid'],
+                'nickname': nickname,
+                'content': r.get('content', ''),
+                'timestamp': r['timestamp'],
+                'is_self': False,
+                'message_id': '', 'reference_id': '', 'bot_qq': '',
+                'source': '', 'raw_message': '', 'recalled': False,
+            })
+            continue
         content = r.get('content', '')
         is_bot = r.get('direction') == 'send'
 
@@ -271,7 +276,7 @@ async def handle_get_chat_history(request: web.Request):
                 'user_id': uid,
                 'appid': r.get('appid', ''),
                 'bot_qq': r.get('bot_qq', '') if is_bot else '',
-                'nickname': (r.get('bot_name', '') or 'Bot') if is_bot else nicks.get(uid, f'用户{uid[-6:]}' if uid else '未知用户'),
+                'nickname': (r.get('bot_name', '') or 'Bot') if is_bot else nickname,
                 'content': content,
                 'nudge': r.get('nudge'),
                 'timestamp': r.get('timestamp', ''),
@@ -283,32 +288,6 @@ async def handle_get_chat_history(request: web.Request):
                 'recalled': recalled,
             }
         )
-
-    # 将成员加入/退出事件混入消息列表
-    for r in lifecycle_rows:
-        uid = r.get('user_id', '')
-        evt_type = r.get('type', '')
-        messages.append(
-            {
-                'id': f"lc_{r.get('id', 0)}_{r.get('_date', '')}",
-                'message_id': '',
-                'reference_id': '',
-                'user_id': uid,
-                'appid': r.get('appid', ''),
-                'bot_qq': '',
-                'nickname': nicks.get(uid, f'用户{uid[-6:]}' if uid else '未知用户'),
-                'content': '',
-                'timestamp': r.get('timestamp', ''),
-                'is_self': False,
-                'source': '',
-                'raw_message': '',
-                'recalled': False,
-                'event_type': 'member_add' if evt_type == 'group_member_add' else 'member_remove',
-            }
-        )
-
-    # 按 timestamp 排序, 将消息和事件混合
-    messages.sort(key=lambda m: str(m.get('timestamp', '')))
 
     # 取最近一条非 bot 消息的 message_id 用于发送回复 (仅初始加载)
     last_msg_id = ''
@@ -963,7 +942,7 @@ async def handle_get_user_groups(request: web.Request):
 
 
 async def handle_get_group_members(request: web.Request):
-    """读取指定群的全部已记录成员，不返回成员扩展资料。"""
+    """读取指定群的成员 ID 和昵称，用户表中没有昵称时使用群成员资料。"""
     body = await request.json()
     group_id = body.get('group_id')
     appid = body.get('appid', '')
@@ -974,7 +953,14 @@ async def handle_get_group_members(request: web.Request):
         return _bot_unavailable(appid)
     members = await asyncio.get_running_loop().run_in_executor(
         None, bot.log_service.query_data,
-        'SELECT user_id FROM group_members WHERE group_id=? ORDER BY user_id',
+        """
+        SELECT m.user_id,
+               COALESCE(NULLIF(TRIM(u.name), ''),
+                        CASE WHEN json_valid(m.extra) THEN TRIM(json_extract(m.extra, '$.username')) END,
+                        '') AS nickname
+        FROM group_members m LEFT JOIN users u ON u.user_id=m.user_id
+        WHERE m.group_id=? ORDER BY m.user_id
+        """,
         (group_id.strip(),),
     )
     return web.json_response({'success': True, 'data': {

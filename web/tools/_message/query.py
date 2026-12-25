@@ -13,7 +13,7 @@ from pathlib import Path
 import web.tools._message.shared as _shared
 from web.tools._bots import iter_bots
 from web.tools._message.chat_index import chat_snapshot
-from web.tools._message.history import _read
+from web.tools._message.history import CHAT_EVENT_FILTER, CHAT_EVENT_TYPES, _read
 
 log = logging.getLogger('ElainaBot.web.message')
 
@@ -100,11 +100,11 @@ def _query_older_messages_sync(chat_type, chat_id, appid_filter, before_date_str
 
 
 def _query_lifecycle_events_sync(chat_type, chat_id, appid_filter, dates, limit=100):
-    """查某个群聊的成员加入/退出事件"""
+    """查某个群聊的成员进退和群设置变更事件"""
     if not _shared._bot_manager or chat_type != 'group':
         return []
-    sql = "SELECT * FROM log WHERE group_id = ? AND type IN ('group_member_add', 'group_member_del') ORDER BY id DESC LIMIT ?"
-    params = (chat_id, limit)
+    sql = f'SELECT * FROM log WHERE group_id = ? AND {CHAT_EVENT_FILTER} ORDER BY id DESC LIMIT ?'
+    params = (chat_id, *CHAT_EVENT_TYPES, limit)
     results = []
     for appid, inst in iter_bots(_shared._bot_manager, appid_filter):
         for d in dates:

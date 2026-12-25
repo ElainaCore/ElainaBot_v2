@@ -10,12 +10,16 @@ from pathlib import Path
 from urllib.parse import parse_qs
 
 import web.tools._message.shared as shared
-from core.message.event import C2C_MESSAGE_CREATE, GROUP_TYPES
+from core.message.event import C2C_MESSAGE_CREATE, GROUP_STATE_TYPES, GROUP_TYPES, Event
+from core.message.group_notice import summarize_group_change
 from core.message.media_preview import cached_preview, find_preview, media_type, preview_from_label, preview_from_media, preview_label, remember_preview
 from core.message.nudge import summarize_nudge
 from core.message.parsers.base import MessageUtils
 
 _COLS = 'id,timestamp,message_id,reference_id,user_id,group_id,content,raw_message,plugin_name,direction'
+_MEMBER_EVENTS = {'group_member_add': 'member_add', 'group_member_del': 'member_remove'}
+CHAT_EVENT_TYPES = (*_MEMBER_EVENTS, *(event.lower() for event in GROUP_STATE_TYPES))
+CHAT_EVENT_FILTER = f"type IN ({','.join('?' for _ in CHAT_EVENT_TYPES)})"
 
 
 def _bots(appid):
@@ -113,22 +117,43 @@ def logged_nudge(row):
     return None
 
 
-def _read(inst, kind, day, sql, params, *, include_raw=True, message_details=False):
+def _logged_group_change(row, raw):
+    """从当时的事件恢复操作人和变更内容，不依赖当前群设置。"""
+    try:
+        payload = json.loads(raw) if raw else {}
+    except (TypeError, ValueError, RecursionError):
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    # 按日志类型复用实时事件解析器，也兼容只保存了 d 部分的记录。
+    event = Event.from_websocket(row['appid'], {
+        't': row['type'].upper(), 'id': payload.get('id') or payload.get('event_id'),
+        'd': payload.get('d', payload),
+    })
+    event.user_id = event.user_id or row.get('user_id')
+    return summarize_group_change(event)
+
+
+def _read(inst, kind, day, sql, params, *, include_raw=True, details=False):
     path = Path(inst.log_service._resolve_db_path(kind, day))
     if not path.is_file():
         return []
     with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=2)) as conn:
         conn.row_factory = sqlite3.Row
         conn.execute('PRAGMA query_only=ON')
-        if message_details:
+        if details:
             # 只读历史库不执行迁移，按当天实际存在的列投影。
-            has_nudge = any(col['name'] == 'nudge' for col in conn.execute('PRAGMA table_info(log)'))
-            columns = _COLS + (',nudge' if has_nudge else '')
+            fields = {col['name'] for col in conn.execute('PRAGMA table_info(log)')}
+            columns, optional = ('id', 'extra') if kind == 'lifecycle' else (_COLS, 'nudge')
+            if optional in fields:
+                columns += f',{optional}'
             sql = f'SELECT {columns} FROM log WHERE {sql}'
+        if kind == 'lifecycle':
+            return [dict(entry) for entry in conn.execute(sql, params)]
         rows = []
         for entry in conn.execute(sql, params):
             row = dict(entry)
-            if message_details:
+            if details:
                 row['nudge'] = logged_nudge(row)
             _restore_media_content(row, getattr(inst, 'sender', None))
             if not include_raw:
@@ -163,7 +188,8 @@ def query_page(chat_type, chat_id, appid='', *, cursor='', before_date='', limit
             for kind in (('message', 'lifecycle') if chat_type == 'group' else ('message',)):
                 where, params = _chat_where(chat_type, chat_id)
                 if kind == 'lifecycle':
-                    where += " AND type IN ('group_member_add','group_member_del')"
+                    where += f' AND {CHAT_EVENT_FILTER}'
+                    params += CHAT_EVENT_TYPES
                 if boundary and day_str == boundary[0][:10]:
                     timestamp, last_appid, ident, last_kind = boundary
                     if bot_id == last_appid:
@@ -189,17 +215,20 @@ def query_page(chat_type, chat_id, appid='', *, cursor='', before_date='', limit
     # 归并完主键后才取正文；紧凑视图逐行提取引用，避免整页原文同时驻留。
     by_source = {}
     for row in rows:
-        if row['_kind'] == 'message':
-            by_source.setdefault((row['appid'], row['_date']), {})[row['id']] = row
+        if row.get('type') in _MEMBER_EVENTS:
+            row['event_type'] = _MEMBER_EVENTS[row['type']]
+        else:
+            by_source.setdefault((row['appid'], row['_date'], row['_kind']), {})[row['id']] = row
     bots = dict(instances)
-    for (bot_id, day_str), selected in by_source.items():
+    for (bot_id, day_str, kind), selected in by_source.items():
         where, params = _chat_where(chat_type, chat_id)
         placeholders = ','.join('?' for _ in selected)
         condition = f'{where} AND id IN ({placeholders})'
-        for detail in _read(bots[bot_id], 'message', day_str, condition, (*params, *selected), include_raw=include_raw, message_details=True):
-            selected[detail['id']].update(detail)
+        for detail in _read(bots[bot_id], kind, day_str, condition, (*params, *selected), include_raw=include_raw, details=True):
+            row = selected[detail['id']]
+            row.update(_logged_group_change(row, detail.get('extra')) if kind == 'lifecycle' else detail)
     # 日期库可能恰在两次查询之间被保留策略回收。
-    page = [row for row in reversed(rows) if row['_kind'] != 'message' or 'content' in row]
+    page = [row for row in reversed(rows) if 'event_type' in row or 'content' in row]
     return page, next_cursor, oldest, has_more
 
 
