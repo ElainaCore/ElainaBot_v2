@@ -12,6 +12,7 @@ from typing import cast
 
 import psutil
 from aiohttp import web
+from aiohttp.http_exceptions import BadHttpMessage
 from aiohttp.web import AppRunner, TCPSite
 
 from core.base.config import cfg
@@ -21,6 +22,20 @@ from core.network.api_errors import collect_api_errors, error_message, is_api_er
 from core.server.webhook import request_appid
 
 log = logging.getLogger('ElainaBot.http_server')
+
+
+def _summarize_http2_preface(record: logging.LogRecord) -> bool:
+    # aiohttp 在进入中间件前就会拒绝 HTTP/2 连接前言，只需记录来源和状态码。
+    exc = record.exc_info[1] if record.exc_info else None
+    if isinstance(exc, BadHttpMessage) and exc.message.startswith('Pause on PRI/Upgrade:'):
+        peer = record.args[0] if isinstance(record.args, tuple) and record.args else '未知地址'
+        log.info('HTTP/1.1 端口收到来自 %s 的 HTTP/2 连接，已返回 400', peer)
+        return False
+    return True
+
+
+_request_log = logging.getLogger('aiohttp.server.ElainaBot')
+_request_log.addFilter(_summarize_http2_preface)
 
 
 def _record_response_error(request, response, seen):
@@ -141,7 +156,11 @@ class HttpServer:
 
     def init_app(self) -> web.Application:
         """初始化 aiohttp Application (仅注册核心路由, Web 面板需在 bot_registry 就绪后调用 mount_web_panel)"""
-        self._app = web.Application(client_max_size=20 * 1024 * 1024, middlewares=[_api_error_middleware])
+        self._app = web.Application(
+            client_max_size=20 * 1024 * 1024,
+            middlewares=[_api_error_middleware],
+            handler_args={'logger': _request_log},
+        )
         assert self._app is not None
         self._app.router.add_post('/', self._bot_manager._handle_webhook)
         self._app.router.add_get('/health', self._bot_manager._handle_health)

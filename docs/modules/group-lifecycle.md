@@ -4,11 +4,11 @@
 
 [监听进退群](#监听进退群) · [身份字段](#选择正确的身份字段) · [处理顺序](#处理顺序) · [读取结果](#在插件中读取结果) · [超时与卸载](#超时与卸载)
 
-如果只想收到入群通知后发一条欢迎消息，插件用 `@handler` 订阅 `GROUP_MEMBER_ADD` 即可，发送限制见[主动消息](../plugins/messages.md#主动消息)。如果成员退群后，要先让本地权限缓存失效，再允许后续群指令读取缓存，就用模块订阅。
+发[入群欢迎消息](../plugins/messages.md#回复平台事件)用插件订阅 `GROUP_MEMBER_ADD`。若后续群指令要等权限缓存更新，使用模块订阅。
 
 ## 监听进退群
 
-**完整示例 · `modules/group_watch/main.py`**。模块只记事件类型和身份字段是否存在，不发送消息，也不依赖插件。
+**完整示例 · `modules/group_watch/main.py`**
 
 ```python
 __module_meta__ = {
@@ -32,7 +32,7 @@ async def setup(ctx):
     return ctx.subscribe_group_lifecycle(on_change, appid=None, timeout=5.0)
 ```
 
-按[模块入门](README.md#启用和验证)启用。测试环境收到带 `group_openid` 和 `member_openid` 的 `GROUP_MEMBER_ADD` 时，日志应出现「群变动 GROUP_MEMBER_ADD，群标识可用=True，成员标识可用=True」。发送普通群消息不会触发这个回调。
+[启用模块](README.md#启用和验证)后，收到 `GROUP_MEMBER_ADD` 时查看日志。群和成员标识齐全时，两项均为 `True`。
 
 | 参数 | 含义 |
 | --- | --- |
@@ -40,7 +40,7 @@ async def setup(ctx):
 | `appid=None` | 默认订阅所有机器人。传字符串 AppID 时只订阅该机器人 |
 | `timeout=5.0` | 每次回调独立计算的超时秒数，使用有限正数 |
 
-`ctx.subscribe_group_lifecycle()` 无需 `await`，返回 `GroupLifecycleSubscription`。示例直接返回订阅对象，其他代码可通过 `app.module_manager.get('group_watch')` 取得。也可以在自己的服务实例中保存订阅。
+订阅无需 `await`，返回 `GroupLifecycleSubscription`。本例可通过 `app.module_manager.get('group_watch')` 取得订阅对象。
 
 ## 选择正确的身份字段
 
@@ -65,35 +65,28 @@ async def setup(ctx):
 | `transport`、`session_id` | `websocket`、`webhook` 或自定义适配器回退的 `internal`。只有已知会话时才有会话 ID |
 | `connection_context` | 内置传输接收当时的[连接上下文](connection-status.md#关联事件与补发范围)，未接入的适配器可能为 `None` |
 
-通知登记在插件去重之前。重复、迟到或同秒投递都可能进入回调，`delivery_id` 不能用作平台去重键。Webhook 接收次序和时间戳都无法独立确定平台上的先后关系。框架不会持久化这条通知队列，也不保证恰好投递一次。
+通知在插件去重前登记，可能重复、乱序或缺失。队列不持久化。`delivery_id` 只关联本次投递，不能用于平台去重。
 
-**缓存处理示例**。同一条退群通知重复到达时，两次执行 `cache.pop(key, None)` 都安全。若缺少群或成员原生身份，先把相关范围标记为待核验，避免把不同对象写入同一个 `None` 键。若业务需要阻止未核验的操作，在查询或执行处检查该标记。
+重复退群可用 `cache.pop(key, None)` 安全失效缓存。缺少群或成员 ID 时先标记待核验，避免写入同一个 `None` 键。
 
 ## 处理顺序
 
-假设同一机器人依次收到 A 群的退群通知、A 群的查询指令、B 群的查询指令。A 群指令要等退群通知所有匹配回调产生结果。B 群指令通常可以立即继续。
+**同一机器人的同群事件必须等前一次变动的所有回调产生结果。** 失败、超时和取消也算有结果，依赖权限的操作须另查更新是否成功。
 
-```text
-A 群退群通知 → 并发运行订阅者 → 收齐每个订阅者的结果 → A 群后续消息继续
-B 群查询指令 → 正常处理
-```
-
-这里的等待只覆盖已登记的生命周期回调。**收齐结果包括失败、超时和取消**。业务要在失败时拒绝访问，应在模块或插件中明确检查数据是否有效。
-
-| 情况 | 框架如何安排 |
+| 情况 | 等待范围 |
 | --- | --- |
-| 同一机器人、同一群连续收到两次变动 | 后一通知等待前一通知的所有结果。同一通知的各订阅者并发执行，超时独立 |
-| 同群后续收到普通消息、群交互或其他群事件 | 在内置事件记录、欢迎回复、插件调度前等待相关群变动。不会等所有历史插件任务完成 |
-| 不同机器人或不同群 | 一般互不等待。同一回调可能并发处理多个群，业务数据必须区分作用域 |
-| 进退群通知缺少原生群标识 | 等待范围扩大到该机器人。其他群业务事件可用解析后的群 ID 帮助本地排序，仍缺身份时也按该机器人保守等待 |
-| 私聊、频道、好友事件 | 不参加群生命周期等待 |
-| 已经开始的查询、历史记录后台写入、插件自行创建的任务 | 不会被追溯等待。长期查询在写回前应复核自己的版本或授权状态 |
+| 同一次变动 | 各订阅者并发执行，独立计时 |
+| 同群后续变动、消息或交互 | 在内置记录、欢迎回复和插件调度前等待 |
+| 不同机器人或群 | 通常互不等待。同一回调可能同时处理多个群 |
+| 变动缺少原生群 ID | 等待范围扩大到该机器人。其他群事件可用解析出的群 ID 排序，仍缺失时也按机器人等待 |
+| 私聊、频道、好友事件 | 不等待 |
+| 已开始的查询、历史记录写入、自建任务 | 不追溯等待，写回前复核版本或授权 |
 
-在回调中，需要计入完成结果的工作必须直接 `await`。调用 `asyncio.create_task()` 后立即返回，框架只能确认回调已返回。不要在回调内等待同群的下一条指令，否则该指令也在等待当前回调。
+在回调中直接 `await` 必须完成的操作。`create_task()` 启动的后台任务不计入结果。**不要等待同群的下一条指令**，它也在等当前回调。
 
 ## 在插件中读取结果
 
-**可选插件 · `plugins/group_receipt/main.py`**。它读取这次进退群事件的结果。无需在插件中再次订阅模块 API。
+**可选插件 · `plugins/group_receipt/main.py`**
 
 ```python
 from core.plugin.context import ctx
@@ -119,11 +112,14 @@ async def inspect_delivery(event, match):
         ctx.log.info('订阅者 %s，结果 %s', result.owner, result.status)
 ```
 
-仅启用本页示例模块和插件时，收到一次正常通知应看到「订阅者 群变动观察，结果 success」。停用该模块后再次收到通知，插件仍能处理事件，若无其他订阅者则得到空元组。
+示例成功时记录「订阅者 群变动观察，结果 success」。无匹配订阅者时 `wait()` 返回空元组。
 
-- `event.group_lifecycle_delivery` 是本次通知的回执对象 `GroupLifecycleDelivery`，其他事件上为 `None`。`delivery.event` 是本次通知快照。`delivery.results` 在处理中为 `None`，完成后为结果元组。取消调用者对 `delivery.wait()` 的等待不会取消实际通知。
-- `GroupLifecycleResult` 包含 `event`、`subscription_id`、`owner`、`status`、`error_type` 和单调时间 `started_at`、`finished_at`。用 `result.event.delivery_id` 关联投递，用 `subscription_id` 区分同名模块或重载前后的订阅。
-- `subscription.results` 为最近 100 条已结束结果的只读元组快照。`delivery` 保留本次完整结果。若需要审计记录，模块要自行持久化。
+| 对象 | 可读信息 |
+| --- | --- |
+| `event.group_lifecycle_delivery` | 本次 `GroupLifecycleDelivery` 回执，其他事件为 `None`。`delivery.event` 是通知快照 |
+| `delivery.results` | 处理中为 `None`，完成后为本次完整结果元组。取消等待不会取消通知 |
+| `GroupLifecycleResult` | `event.delivery_id` 关联投递，`subscription_id` 区分同名或重载后的订阅。另含 `owner`、`status`、`error_type` 和单调时间 `started_at`、`finished_at` |
+| `subscription.results` | 最近 100 条已结束结果的只读元组。审计记录需自行持久化 |
 
 | `result.status` | 如何解释 |
 | --- | --- |
@@ -137,16 +133,15 @@ async def inspect_delivery(event, match):
 
 ## 超时与卸载
 
-- Python 采用协作式取消。不要吞掉 `asyncio.CancelledError`，阻塞事件循环的代码也无法被超时机制强行打断。超时任务真正退出前，同一订阅在**该机器人**上的其他群也可能收到 `busy`。其他订阅仍可工作。
-- `subscription.cancel()` 可重复调用。停用、重载、卸载以及 `setup` 异常或取消时，框架自动关闭本上下文的订阅，旧上下文不能重新订阅。订阅按上下文隔离，同名模块不共享订阅所有权。
-- 新订阅只接收登记后的通知。旧任务如果仍在运行，需要防止它把结果写回新实例。缺历史数据时应主动查询并核验，不能把订阅成功当作同步完成。
+- 取消依赖协程配合。避免阻塞事件循环或吞掉 `asyncio.CancelledError`。旧回调退出前应防止它写回新实例。
+- `subscription.cancel()` 可重复调用。停用、重载或 `setup` 失败、取消时，框架关闭当前上下文的订阅。同名模块互不影响。
+- 新订阅只接收登记后的通知。缺少历史数据时需主动查询。
 
 ## 传输与队列细节
 
-内置 WebSocket 和 Webhook 通过同步的 `on_event_received` 在入队或启动分发前登记接收顺序。配置更新创建的新客户端也会接入。只调用异步 `_on_event` 的适配器从协程开始执行时才登记，无法还原先前的传输接收顺序。这一步不改变 READY 或 RESUMED。
-
-- WebSocket 等待中的普通事件和群变动通知按机器人与群排队。每类队列每个作用域只运行一个处理任务，每个事件仍保留自己的数据和完成凭据。队列不合并事件，也没有硬性容量上限，持续积压会增加内存占用。
-- 交互确认倒计时从接收开始。WebSocket 交互先等群变动结果，再占用交互并发名额。等待过长仍会返回默认确认。关闭连接会取消等待或分发中的交互，清理计时器和队列，已经独立运行的插件任务需自行清理。
-- 已登记的生命周期通知由通知管理器继续处理。仅关闭连接不会把通知标成成功或取消。若还需判断服务端补发进度，请结合[连接状态](connection-status.md)和业务回执。
+- 内置 WebSocket 和 Webhook 在入队前通过同步的 `on_event_received` 登记顺序。只调用 `_on_event` 的适配器从协程开始执行时登记。
+- WebSocket 按机器人、群和事件类别排队。每个队列一个处理任务，不合并事件，无硬性容量上限。
+- 交互从接收时开始计时，等待群变动后才占用交互并发名额。等太久仍会默认确认。
+- 关闭连接会取消等待或分发中的交互。已登记的群变动继续处理，独立插件任务需自行清理。[补发进度](connection-status.md#关联事件与补发范围)
 
 实现见[群生命周期管理器](../../core/module/group_lifecycle.py)和[事件入口](../../core/bot/event.py)。平台实际下发的事件取决于权限与订阅设置，参见 [QQ 事件订阅与通知](https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/interface-framework/event-emit.html)。

@@ -4,19 +4,17 @@
 
 [订阅状态](#订阅状态) · [同步查询](#同步查询) · [状态转换](#状态转换) · [补发范围](#关联事件与补发范围) · [回调结果](#回调结果与卸载) · [异常排查](#异常排查)
 
-先确定要判断哪件事。连接建立、会话恢复、业务处理完成发生在不同阶段。
-
-| 想知道什么 | 应检查什么 |
+| 判断目标 | 检查项 |
 | --- | --- |
-| WebSocket 是否已建立 | `phase='connected'` 表示连接刚建立，鉴权流程还在后面 |
-| 是否登录了一个新会话 | `phase='ready'`，`login_kind` 为 `first` 或 `new` |
-| 旧会话这一轮服务端补发是否结束 | `phase='replay_complete'` 且 `continuity='resumed'`，同时核对来源与本轮恢复标识 |
-| Webhook 能否收到下一次平台推送 | 需要另行监测 HTTP 服务和实际投递。此接口只记录本地来源的创建、停止与接收上下文 |
-| 业务数据是否全部更新 | 关联事件回执、数据库写入和自有任务结果。只看 READY、RESUMED 或连接通知成功无法判断 |
+| WebSocket 已连接 | `phase='connected'`，尚未鉴权 |
+| 新会话已登录 | `phase='ready'`，`login_kind` 为 `first` 或 `new` |
+| 本轮服务端补发已结束 | `phase='replay_complete'` 且 `continuity='resumed'`，再核对[本轮恢复标识](#关联事件与补发范围) |
+| Webhook 可达 | 另查 HTTP 服务和实际投递。此接口只记录本地状态 |
+| 业务已完成 | 查事件回执、数据库写入和任务结果 |
 
 ## 订阅状态
 
-**完整示例 · `modules/connection_watch/main.py`**。它记录状态变化，不控制连接，不发送聊天消息。
+**完整示例 · `modules/connection_watch/main.py`**
 
 ```python
 __module_meta__ = {'name': '连接状态观察', 'version': '1.0.0'}
@@ -39,16 +37,18 @@ async def setup(ctx):
     )
 ```
 
-按[模块入门](README.md#启用和验证)启用后查看日志。验证订阅无需人为断开生产连接。
+[启用模块](README.md#启用和验证)后查看日志。启动时模块先于机器人加载，可能没有初始快照。
 
-- 机器人已经注册时，默认先收到每个匹配来源的「当前快照」。例如已登录的 WebSocket 可能是 `ready`，Webhook 通常为 `unknown`。
-- 框架启动时模块先于机器人加载。此时可以没有初始快照，随后会收到「状态变化」。重新启用模块会建立新订阅。
-- 只看一个机器人时传字符串 AppID。只看 WebSocket 时传 `transport='websocket'`。两个参数默认都是 `None`，表示不限范围。
-- `replay_current=False` 只接收之后发布的变化。默认的初始快照带 `is_snapshot=True`，沿用现有 `revision`，不会回放整段连接历史。
+| 订阅参数 | 作用 |
+| --- | --- |
+| `observe` | 接收单个 `ConnectionStatus` 的异步函数 |
+| `appid=None`、`transport=None` | 默认不限来源，可指定字符串 AppID 或 `transport='websocket'` |
+| `timeout=5.0` | 每次回调的超时秒数，须为有限正数 |
+| `replay_current=True` | 先发每个已注册来源的当前快照，`is_snapshot=True`，沿用原 `revision`。设为 `False` 只收新变化 |
 
 ## 同步查询
 
-以下片段放在接收 `ctx` 的模块方法里，或作为独立辅助函数使用。调用 `read_status(ctx, appid)` 即可，查询不需要 `await`。
+在模块中调用 `read_status(ctx, appid)`，无需 `await`。
 
 ```python
 def read_status(ctx, appid, transport='websocket'):
@@ -64,7 +64,7 @@ def read_status(ctx, appid, transport='websocket'):
 | `ctx.connection_statuses` | 当前可见来源的快照元组，可能包含已停止的旧来源 |
 | `ctx.get_connection_capabilities(appid, *, transport='websocket')` | 当前 `ConnectionCapabilities` 或 `None`。处理历史通知时优先用该通知自带的 `status.capabilities` |
 
-`None` 表示当前查询没有对应来源。`phase='unknown'` 表示已登记来源但当前阶段不确定。`phase='stopped'` 保留最后一次停止事实，不能据此推断新机器人实例的状态。
+`unknown` 表示来源已登记、阶段待定。`stopped` 只说明该来源已停止，查询新实例时需核对 `bot_generation`。
 
 ### 传输能力
 
@@ -74,9 +74,9 @@ def read_status(ctx, appid, transport='websocket'):
 | `unverified_gateway` | 是 | 否 | 否 |
 | `http_callback` | 否 | 否 | 否 |
 
-官方能力只在通过默认官方 API 发现受认可的 `wss` 网关后报告。当前 API 基址为 `https://api.bot.qq.com` 或 `https://api.sgroup.qq.com`，网关使用上述主机之一、默认 TLS 端口且不含用户名。能力会随网关发现结果变化。
-
-手动指定 WS 地址（即使填入官方 URL）、自定义 API 或其他网关均为 `unverified_gateway`。这些连接即使尝试 Resume，也不能仅凭名为 RESUMED 的事件推断连续性。Webhook 收到 HTTP 事件或名为 READY、RESUMED 的回调，也不会生成 WebSocket 的断线恢复通知。
+- 官方网关需由默认 API 自动发现。API 和网关主机为 `api.bot.qq.com` 或 `api.sgroup.qq.com`，网关使用 `wss`、默认 TLS 端口且不含用户名。
+- 手动指定 WS 地址（含官方 URL）或使用自定义 API 时，按 `unverified_gateway` 处理。此时收到 RESUMED 也无法证明连续性。
+- Webhook 收到 READY 或 RESUMED 不会生成 WebSocket 恢复通知。
 
 ## 状态转换
 
@@ -100,7 +100,7 @@ stateDiagram-v2
     replay_complete --> disconnected
 ```
 
-图中列出常见路径。任何阶段都可以因本地关闭进入 `stopped`。连接已建立后断开报告 `disconnected`，建连前失败报告 `unknown`。自动重连时随后进入 `reconnecting`，**等待 1 秒再尝试，次数不限**。主动关闭或停用机器人会停止重连。
+本地关闭可从任何阶段进入 `stopped`。断开或建连失败后每隔 1 秒重连，直到主动关闭或停用机器人。
 
 ### 怎样读 `continuity` 和 `login_kind`
 
@@ -113,11 +113,14 @@ stateDiagram-v2
 | `login_kind='new'` | 同一实例收到后续有效的新 READY，旧会话已替换 |
 | `login_kind='resume'` | 尝试或完成旧会话恢复。其他阶段可为 `None` |
 
-自动重连时，仍保存会话 ID 和序列号的客户端会尝试 Resume。成功恢复保持 `bot_generation`、`session_id`、`session_generation`，更换 `connection_generation`、`resume_attempt_id`。若会话不可恢复，框架清除协议会话 ID 与序列号，下一次 Hello 使用 Identify。允许恢复的无效会话仍可重试 Resume。
+有会话 ID 和序列号时，重连会尝试 Resume。
+
+- 成功恢复保留 `bot_generation`、`session_id`、`session_generation`，更换 `connection_generation` 和 `resume_attempt_id`。
+- 允许恢复时可重试。不可恢复时清除会话 ID 和序列号，下次 Hello 改用 Identify。
 
 ## 关联事件与补发范围
 
-`ConnectionStatus.context`、内置传输的 `Event.connection_context` 和 `GroupLifecycleEvent.connection_context` 都使用不可变的 `ConnectionContext`。未接入的自定义适配器可能没有这个上下文。
+状态的 `context` 和普通事件、群变动事件的 `connection_context` 都是不可变的 `ConnectionContext`。自定义适配器可能未提供。
 
 | 字段 | 如何使用 |
 | --- | --- |
@@ -130,11 +133,11 @@ stateDiagram-v2
 | `receive_index` | 当前 WSClient 已读 JSON 对象帧计数，短断重连继续递增。HTTP 为当前机器人实例读取的回调计数 |
 | `sequence` | 该帧实际整数 `s`。缺失或非法时为 `None`，不代表业务完成位置 |
 
-标识符只用于判断是否相等。新的机器人实例或 WSClient 可能重新计数，不能跨代比较 `receive_index`，也不能按 UUID 排序。
+标识符只比较相等性，`receive_index` 只在同一实例内比较。
 
 ### 一次断线恢复的例子
 
-以下数字只用于说明读取位置与平台序号的区别。假设同一机器人、同一会话的本次恢复标识为 R。
+假设本次 `resume_attempt_id` 为 R。
 
 | 时刻 | 本地 `receive_index` | 平台序号 | 可以得出什么结论 |
 | --- | --- | --- | --- |
@@ -143,7 +146,7 @@ stateDiagram-v2
 | 收到可信 RESUMED | 102 | `replay_end_sequence=43` | `replay_end_receive_index=102` 固定，本轮服务端补发结束 |
 | 继续收到普通消息 | 103 | `sequence=44` | 即便仍带标识 R，也已超出本轮补发范围 |
 
-`resuming` 通知携带起点 `resume_from_sequence`。原始 seq 非整数时起点为 `None`，布尔值也不算整数。`replay_complete` 额外携带实际结束序号和固定结束位置。下面的辅助函数只判断**接收位置是否落在同一轮内**，不证明事件已按业务要求处理完成。
+`resuming` 的 `resume_from_sequence` 只接受整数，布尔值或其他类型记为 `None`。判断补发范围时，核对恢复标识和接收位置。
 
 ```python
 def received_during_replay(event, completed):
@@ -163,21 +166,21 @@ def received_during_replay(event, completed):
     )
 ```
 
-如果接收时要登记任务，先保存必要的身份和位置，等完成通知到达后再关联。需要确认退群处理成功时，再检查[群生命周期回执](group-lifecycle.md#在插件中读取结果)。其他插件、持久化和自建任务需要各自记录完成情况。应用重启后没有上一进程的恢复证明。
+接收事件时保存上下文，等补发结束再关联。处理是否成功需查[群生命周期回执](group-lifecycle.md#在插件中读取结果)或业务记录。应用重启后不能关联上一进程的恢复。
 
 ### 快照可能落后于查询
 
-- `status.revision` 在当前管理器发布新状态时递增。普通读帧可以更新查询结果里的 `context`，无需增加 `revision`。之前交给回调的不可变快照不会变化。
-- 旧来源被替换后不能覆盖新来源。已经排队的旧通知仍会送达。要按当前状态采取行动，重新查询并对比 `runtime_id`、机器人与连接标识以及 `revision`。
-- `status.reason` 说明状态变化原因。`status.capabilities.reason` 说明能力来源。通知不包含凭据、配置快照或异常消息。
+- 发布新状态时 `revision` 递增。读帧可单独更新查询到的 `context`，已发快照保持不变。
+- 已替换来源的通知仍可能出队。使用前重查并比较 `runtime_id`、机器人、连接标识和 `revision`。
+- `status.reason` 是变化原因，`status.capabilities.reason` 是能力来源。
 
 ## 回调结果与卸载
 
-`ctx.subscribe_connection_status()` 只接受单参数异步回调和有限正数超时秒数。返回 `ConnectionStatusSubscription`，可读取 `subscription_id`、`owner`、`appid`、`transport`、`timeout`、`active` 和 `results`。
+状态同步入队，回调异步执行。同一订阅、机器人和传输的回调串行执行。队列不持久化，积压会占用内存。
 
-状态在读取或启停路径上同步更新并入队。回调由独立任务执行，同一订阅、同一机器人、同一传输按顺序处理，不同组合互不等待。每个组合使用一个队列处理任务，积压仍会消耗内存，不提供持久队列或全局限流。
-
-`subscription.results` 保留最近 100 个 `ConnectionStatusResult`。`result.status` 是原状态快照，**处理结果看 `result.outcome`**。另有 `subscription_id`、`owner`、`error_type`。
+- `ConnectionStatusSubscription` 提供 `subscription_id`、`owner`、`appid`、`transport`、`timeout`、`active`。
+- `subscription.results` 保留最近 100 条 `ConnectionStatusResult`，含订阅标识、所属模块及 `error_type`。
+- **回调结果看 `result.outcome`**，`result.status` 是触发回调时的状态快照。
 
 | `outcome` | 含义 |
 | --- | --- |
@@ -187,7 +190,7 @@ def received_during_replay(event, completed):
 | `unsubscribed`、`unloaded` | 手动取消或上下文关闭，涵盖排队和在途通知 |
 | `busy` | 同一订阅、机器人和传输上一次被取消的回调尚未退出，本次没有执行 |
 
-`subscription.cancel()` 可重复调用。停用、重载、`setup` 失败或取消都会关闭原上下文的订阅。新实例使用新订阅身份。取消是协作式的，旧任务若迟迟不退出仍可能产生副作用。回调失败会记录日志，不改变连接事实或暂停其他消费者。
+`subscription.cancel()` 可重复调用。停用、重载或 `setup` 失败、取消时自动注销。取消需协程配合，旧任务仍可能运行。回调失败只记录日志，不改变连接状态。
 
 ## 异常排查
 
@@ -200,13 +203,14 @@ def received_during_replay(event, completed):
 | `unexpected_resumed`、`unproven_resumed` | 未发起本轮恢复，或网关、会话、序号不足以确认本轮结束。补发序号缺失、非法或倒退均会影响判断 |
 | `unexpected_hello` | 同一连接重复 Hello，不重发鉴权也不更换恢复轮次。本轮失去连续性证明，新的连接仍可尝试恢复 |
 | `invalid_payload` | 无法解析为 JSON 对象，本轮恢复不再授予连续性证明 |
-| `unknown_opcode`、`invalid_opcode` | 不支持的整数 opcode，或缺少整数 `op`（含布尔值、浮点数）。保持 `unknown`，不触发对应协议动作。帧仍按接收规则处理序号，单凭这一项不撤销本轮后续有效 RESUMED 的证明资格 |
+| `unknown_opcode`、`invalid_opcode` | `op` 未知或非整数时保持 `unknown`。仍处理序号，后续有效 RESUMED 仍可确认本轮恢复 |
 | 重复 READY 或 RESUMED | 同一连接已经接受的有效消息不会重复创建会话或补发结束位置 |
 
 ### 自定义传输集成
 
-`WSClient.connect()` 是返回协程的同步工厂，支持 `await client.connect()` 和 `asyncio.create_task(client.connect())`。不能依赖 `inspect.iscoroutinefunction(WSClient.connect)` 判断它能否等待。
+`WSClient.connect()` 是返回协程的同步方法，支持 `await client.connect()` 或 `asyncio.create_task(client.connect())`。
 
-调用时记录所属的启动代际。`await client.close()` 使此前创建但尚未执行的连接协程失效，这些协程不会再建连或发布状态。主动关闭还会清除协议恢复参数。对当前客户端重新调用 `connect()` 才会重新启动，使用 Identify，并在有效 READY 时创建新会话。已被替换的旧客户端不能通过排队连接或再次调用 `connect()` 取回状态来源。
+- `await client.close()` 清除恢复参数，并使先前创建但未执行的连接协程失效。
+- 当前客户端再次 `connect()` 会使用 Identify，有效 READY 创建新会话。被替换的旧客户端不能重新接管状态。
 
 实现见[连接状态管理器](../../core/module/connection_status.py)和 [WebSocket 客户端](../../core/network/websocket.py)。平台协议参见 [QQ 事件订阅与通知](https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/interface-framework/event-emit.html)。

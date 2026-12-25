@@ -4,11 +4,13 @@
 
 [完整示例](#让按钮触发回复) · [按钮字段](#按钮字段) · [订阅消息](#订阅消息) · [自定义菜单与指令面板](#自定义菜单与指令面板)
 
-只想让用户点一下就发送一条单聊指令，可以先用[单聊自动建议](messages.md#单聊自动建议)。要在后台处理点击，可以给按钮设置 `type=1` 并监听交互事件。
+单聊中点选文字发指令，用[自动建议](messages.md#单聊自动建议)。要在后台处理点击，用 `type=1` 回调按钮。
 
 ## 让按钮触发回复
 
-**完整示例 · `plugins/button_demo/main.py`**。私聊发送 `状态面板`，应收到一个「查看状态」按钮。点击后应收到「状态正常」。直接发送 `demo_status` 不会触发回调。
+私聊发送 `状态面板`，点击「查看状态」后应收到「状态正常」。直接发送 `demo_status` 不触发回调。
+
+**完整示例 · `plugins/button_demo/main.py`**
 
 ```python
 from core.message.event import C2C_MESSAGE_CREATE, INTERACTION_CREATE
@@ -27,15 +29,20 @@ async def on_query_status(event, match):
     await event.reply('状态正常', msg_type=0)
 ```
 
-第一个处理器发送按钮，第二个处理器接收点击。`text` 是用户看到的文字，`data` 会成为回调的 `event.content`。修改 `data` 时，同步修改第二个处理器的匹配规则。
+按钮的 `data` 会成为回调的 `event.content`。回调正则应匹配 `data`。
 
-`event.set_callback_code(0)` 立即确认点击，`await event.reply(...)` 发送聊天消息。框架默认在 2 秒或分发结束时返回回调码 `0`。确需等待较长处理时，可先调用 `event.set_ack_timeout(seconds)`。通常不需要旧式 `await event.ack_interaction(...)` REST 应答。
+| 需求 | 写法 |
+| --- | --- |
+| 只处理回调 | `event_types=[INTERACTION_CREATE]` |
+| 同时处理普通消息 | `event_types=MESSAGE_TYPES \| {INTERACTION_CREATE}` |
+| 立即确认点击 | `event.set_callback_code(0)`。聊天消息另用 `await event.reply(...)` 发送 |
+| 延长确认时间 | `event.set_ack_timeout(seconds)`。默认在分发结束或满 2 秒时确认 |
 
-机器人开启「回调事件需显式订阅」时，每个接收按钮的处理器都要在 `event_types` 里声明 `INTERACTION_CREATE`。若同一入口还需处理普通消息，从 `core.message.event` 导入 `MESSAGE_TYPES` 和 `INTERACTION_CREATE`，再用 `event_types=MESSAGE_TYPES | {INTERACTION_CREATE}`。无人匹配时框架仍会发送默认确认。
+开启「机器人配置 → 消息处理 → 回调事件需显式订阅」后，处理器必须声明 `INTERACTION_CREATE`。配置键 `message.interaction_explicit_only` 默认关闭。
 
 ## 按钮字段
 
-本节都是**异步处理器内的片段**。按钮按行排列，外层列表是整块键盘，内层每个列表是一行。下例在一行内放入跳转、回调和输入三种按钮。
+`buttons` 是二维列表，每个内层列表是一行。下例依次放置跳转、回调和输入按钮。
 
 ```python
 buttons = [
@@ -49,7 +56,7 @@ buttons = [
 await event.reply('请选择操作', msg_type=2, buttons=buttons)
 ```
 
-将按钮的 `group_id` 设为相同值即可启用互斥。这里的 `group_id` 是按钮分组名。要处理投票，再按上例为 `vote_up` 和 `vote_down` 注册回调。
+投票按钮用同一 `group_id` 在客户端互斥。服务端仍需校验投票权限和次数。
 
 ```python
 buttons = [[
@@ -74,32 +81,24 @@ await event.reply('请选择', msg_type=2, buttons=buttons)
 | `tips` | 无 | 客户端不支持时的提示 |
 | `modal` | 无 | 二次确认内容，可传字符串或字典 |
 | `subscribe` | 无 | 订阅模板 ID、ID 列表或原生订阅字典 |
-| `group_id` | 无 | 相同值的按钮由客户端互斥，框架自动写入最终按钮根级 |
+| `group_id` | 无 | 互斥分组名，写入按钮根级 |
 
-框架依次检查 `permission`、`role`、`list` 和 `admin`，采用首个生效的权限设置。默认允许所有人。平台原生 `action`、`render_data`、`subscribe_data`、`click_limit`、`unsupport_tips` 和 `anchor` 也可直接传入。客户端互斥不代替服务端业务校验。
-
-设置整组按钮字号时，复用上面定义的 `buttons`，以下两种写法任选其一。
+- 权限按 `permission`、`role`、`list`、`admin` 顺序取首个生效值，默认允许所有人。
+- 原生字段支持 `action`、`render_data`、`subscribe_data`、`click_limit`、`unsupport_tips` 和 `anchor`。
+- 整组字号可选 `small`、`middle`、`large`。下列写法任选其一。
 
 ```python
-await event.reply(
-    '小按钮',
-    msg_type=2,
-    buttons=buttons,
-    button_font_size='small',  # small / middle / large
-)
+await event.reply('小按钮', msg_type=2, buttons=buttons, button_font_size='small')
 
-await event.reply(
-    '自定义小按钮样式',
-    msg_type=2,
-    buttons={'rows': buttons, 'style': {'font_size': 'small'}},
-)
+keyboard = {'rows': buttons, 'style': {'font_size': 'small'}}
+await event.reply('小按钮', msg_type=2, buttons=keyboard)
 ```
 
 ## 订阅消息
 
 ### 1. 发送订阅按钮
 
-以下片段放在群消息处理器内。把 `template_id` 换成当前机器人的有效模板 ID。订阅按钮必须附加在 Markdown 消息上。
+订阅按钮需附在 Markdown 消息上。以下群聊示例中的 `template_id` 换成当前机器人的模板 ID。
 
 ```python
 template_id = '102134274_1749040268'
@@ -120,13 +119,21 @@ await event.reply('日报订阅', buttons=buttons, msg_type=2)
 
 ### 2. 等待平台确认授权
 
-状态变化会产生 `SUBSCRIBE_MESSAGE_STATUS` 事件，结果位于 `event.subscribe_results`。框架会自动记录目标、模板和 `subscribe_id`。
+`SUBSCRIBE_MESSAGE_STATUS` 的授权结果在 `event.subscribe_results`。框架自动记录目标、模板和 `subscribe_id`。
 
-在 `bot.yaml` 的对应机器人下，将平台的单次授权模板 ID 填入 `subscribe.once_template_ids` 列表。例如 `once_template_ids: ["102134274_1749040268"]`，引号可避免 YAML 将数字间的下划线当作分隔符。框架会同步修正这些模板已有记录的类型，保留授权状态。其余模板沿用该目标已有的授权类型，首次入库时默认为永久。插件也可在处理同一通知时调用 `subscribe_record(..., once_template_ids=[...])` 补充单次类型。
+单次授权模板写在 `config/bot.yaml` 对应机器人的 `subscribe` 下。ID 加引号以保留下划线。
+
+```yaml
+subscribe:
+  once_template_ids: ["102134274_1749040268"]
+```
+
+- 列出的模板会同步更新已有记录的类型，保留授权状态。也可在处理通知时调用 `subscribe_record(..., once_template_ids=[...])`。
+- 其他模板沿用已有类型，首次记录默认为永久授权。
 
 ### 3. 使用授权发送通知
 
-下面的片段放在另一个负责发日报的异步群聊处理器内，使用同一个模板 ID。没有授权记录或缺少 `subscribe_id` 时跳过发送。省略 `subscribe_id` 会被当作普通主动消息处理。
+发送前按群和模板查询授权。**缺少 `subscribe_id` 时跳过发送**，否则会变成普通主动消息。成功后只消费本次使用的单次授权。
 
 ```python
 import asyncio
@@ -157,13 +164,13 @@ if record and record.get('subscribe_id'):
 
 ## 自定义菜单与指令面板
 
-以下是配置管理片段，建议放在仅主人可用的异步指令中。自定义菜单仅在单聊窗口生效。**更新会覆盖完整配置**，先查询并保存现有菜单，确认需要替换后再执行写操作。
+菜单仅在单聊生效。建议用 `owner_only=True` 限制操作。**更新会覆盖整个菜单**，先查询并保存现有配置。
 
 ```python
 menu, error = await event.sender.get_global_menu(return_error=True)
 ```
 
-只需要查询时到这里为止。下面的片段会把菜单替换成两个选项。
+以下调用将菜单替换为「帮助」和「官网」。
 
 ```python
 ok, response = await event.sender.update_global_menu({
@@ -196,7 +203,7 @@ ok, response = await event.sender.update_global_menu({
 
 ### 指令面板
 
-指令面板支持 `c2c`、`group`、`channel`、`dm`。下面的片段在群聊里执行，给当前群创建指令入口。还要在插件中注册相应的命令处理器，点击后才有功能。
+为当前群创建 `/签到` 入口。插件仍需注册对应指令。
 
 ```python
 page = await event.sender.get_panels('group', limit=20)
@@ -247,7 +254,7 @@ ok, response = await event.sender.create_panel(
 | `user_openids` | 单聊指定用户列表，单次最多 20 个 |
 | `group_openids` | 群聊指定群列表，单次最多 20 个 |
 
-以下片段给已有面板添加一个群。请将 `panel_id` 和 `group_openid` 换成目标面板 ID 和群 OpenID。
+给已有面板添加一个群。
 
 ```python
 ok, response = await event.sender.update_panel_targets(
@@ -257,5 +264,4 @@ ok, response = await event.sender.update_panel_targets(
 )
 ```
 
-查询方法默认失败返回 `None`。需要错误详情时传 `return_error=True`。写操作
-统一返回 `(ok, response)`。
+查询失败默认返回 `None`，传 `return_error=True` 可取错误详情。

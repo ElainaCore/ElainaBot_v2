@@ -6,7 +6,7 @@
 
 ## Web 面板扩展
 
-**完整示例 · `plugins/my_plugin/main.py`**。加载后在 Web 面板打开「我的插件」，应看到「插件已加载」。示例同时注册一个需要面板登录认证的 GET 接口。
+**完整示例 · `plugins/my_plugin/main.py`**
 
 ```python
 from aiohttp import web
@@ -36,15 +36,13 @@ def cleanup_page():
 
 ### 页面
 
-`key` 必须全局唯一。`source_name` 填插件目录名。在 `on_unload` 中调用 `unregister_page()` 注销页面。需要把 HTML 拆成文件时，按以下顺序修改。
+`key` 全局唯一，`source_name` 用插件目录名。卸载时调用 `unregister_page()`。
 
-1. 在 `plugins/my_plugin/assets/panel.html` 写入页面内容。
-2. 在 `main.py` 顶部加上 `from core.plugin.context import ctx`。
-3. 将 `html=...` 这一行替换为 `html_file=ctx.get_resource_path('assets/panel.html'),`，保留行尾逗号。
+要把 HTML 放进单独文件，先[导入 `ctx`](structure.md#插件上下文)，再把 `html=...` 换成 `html_file=ctx.get_resource_path('assets/panel.html')`。
 
 ### HTTP 路由
 
-`register_route` 可以像示例那样装饰一个函数，也可以传入 `handler` 参数。示例接口成功时返回 `{"ok": true}`。
+`register_route` 可作装饰器或直接传 `handler`。上例 `GET /api/ext/my-plugin/status` 返回 `{"ok": true}`。
 
 | 参数 | 说明 |
 | --- | --- |
@@ -53,46 +51,24 @@ def cleanup_page():
 | `handler` | 接收 `aiohttp.web.Request` 的异步处理函数 |
 | `auth` | 默认 `True`，复用 Web 面板登录认证 |
 
-路由应在插件导入期间注册，以便框架记录插件所有者并在卸载时自动清理。仅对确实需要公开访问的回调使用 `auth=False`，并自行实现签名校验、防重放和限流。
+导入时注册的路由随插件卸载自动清理。仅公开回调用 `auth=False`，并自行校验签名、防重放和限流。
 
 ## 图床模块
 
-如果只想在 QQ Markdown 中展示图片，可使用[平台素材](messages.md#markdown-图片素材)。需要 HTTP 链接时，插件可通过 `Application.module_manager` 获取 Image Hosting 模块。
-
-**片段 · 异步处理器内**。先准备好 `image_bytes`，可以参考[读取本地图片](messages.md#回复文本与媒体)。图床不可用或上传失败时，`url` 为 `None`。
+QQ Markdown 内嵌图片可用[平台素材](messages.md#markdown-图片素材)。需要 HTTP 地址时，在异步处理器内上传[图片字节](messages.md#回复文本与媒体)。
 
 ```python
 from core.application import get_app
 
 app = get_app()
-hosting = app.module_manager.get('image_hosting') if app else None
-
-if hosting is not None:
-    url = await hosting.upload_any(image_bytes, 'report.png')
-else:
-    url = None  # 模块未启用或加载失败
-```
-
-如果优先用 COS，可把上例的 `if hosting is not None:` 及后面的分支替换为下面这段。模块加载后，`status()` 可以检查各图床是否可用。
-
-```python
-if hosting is None:
-    await event.reply('图床模块未加载', msg_type=0)
+hosting = app.module_manager.get('image_hosting') if app and app.module_manager else None
+url = await hosting.upload_any(image_bytes, 'report.png', sender=event.sender) if hosting else None
+if not url:
+    await event.reply('图床不可用或上传失败', msg_type=0)
     return
-status = hosting.status()
-if status.get('cos'):
-    result = await hosting.upload_cos_url(
-        image_bytes,
-        'report.png',
-        user_id=event.user_id,
-    )
-else:
-    result = await hosting.upload_any(image_bytes, 'report.png')
 ```
 
-`upload_any()` 按优先级尝试可用图床，有 `upload_url()` 时优先使用，否则用 `upload()`。返回首个以 `http` 开头的字符串，全部失败时返回 `None`。指定图床上传时，按对应 API 处理 URL、结果字典或 `(False, reason)`。
-
-配置、图床列表、动态方法和扩展规范见 [Image Hosting 模块接入文档](../modules/image-hosting.md)。模块实例由框架管理生命周期。
+`upload_any()` 按优先级返回第一个可用链接。指定图床或查询可用性见[图床模块](../modules/image-hosting.md#动态-api)。
 
 ## 插件事件钩子
 

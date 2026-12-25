@@ -6,7 +6,7 @@
 
 ## 把问候插件拆成三个文件
 
-沿用[入门教程](README.md)的 `hello` 目录和两条指令。这次让「你好」和「问候 小明」共用一项设置。以后换问候语时，只改一个配置文件就行。
+让[入门教程](README.md)中的「你好」和「问候 小明」共用一项配置。
 
 ```text
 plugins/hello/
@@ -17,11 +17,9 @@ plugins/hello/
     └── config.yaml   # 首次加载下面的代码时生成
 ```
 
-下面是**三个文件的完整内容**，保留入门教程前两步的功能。建议先建两个新文件，最后替换入口，避免热重载时导入还没写好的文件。如果做了第三步的可选练习，替换前先把 `show_greetings` 连同它的 `@handler` 一起移到 `commands.py` 末尾。
+按以下顺序创建文件，最后替换入口。要保留可选菜单，将 `show_greetings` 和它的装饰器一起移到 `commands.py` 末尾。
 
 ### 1. 新建 `plugins/hello/greeting.py`
-
-这个函数只接收字符串并返回字符串。测试名字过长等情况时，不用连接 QQ。
 
 ```python
 def make_greeting(greeting: str, name: str | None) -> str:
@@ -34,7 +32,7 @@ def make_greeting(greeting: str, name: str | None) -> str:
 
 ### 2. 新建 `plugins/hello/commands.py`
 
-开头的 `.greeting` 指同一目录下的 `greeting.py`。两个处理器共用加载时读到的 `settings`。
+两个处理器共用加载时读取的 `settings`。
 
 ```python
 from core.message.event import MESSAGE_TYPES
@@ -59,7 +57,7 @@ async def greet_friend(event, match):
 
 ### 3. 替换 `plugins/hello/main.py`
 
-入口导入 `commands` 时，Python 会执行文件里的 `@handler`。旧处理器已经移到 `commands.py`，不需要再在入口里定义一遍。
+导入 `commands` 时注册处理器，删除入口里的旧定义以免重复回复。
 
 ```python
 from . import commands  # noqa: F401
@@ -73,33 +71,31 @@ __plugin_meta__ = {
 
 ### 4. 验证配置生效
 
-确认重载后有 **2 个处理器**（保留菜单时有 3 个）。打开自动生成的 `plugins/hello/data/config.yaml`，把 `greeting` 的值改成下面这样。
+确认加载了 2 个处理器（保留菜单时为 3 个）。修改 `plugins/hello/data/config.yaml`。
 
 ```yaml
 greeting: 早上好
 ```
 
-在面板重载 `hello`。发送 `你好` 应收到「早上好！」。发送 `问候 小明` 应收到「早上好，小明！」。如果回复仍是「你好」，检查修改的是否为这个插件自己的配置文件。
+在面板重载 `hello`。发 `你好` 应收到「早上好！」，发 `问候 小明` 应收到「早上好，小明！」。
 
 ## 加载规则
 
-框架启动时扫描 `plugins/` 的一级子目录。放在 `plugins/` 根目录的 `.py` 不会加载。先按需求选择一种组织方式。
+框架扫描 `plugins/` 的一级子目录，跳过 `_` 或 `.` 开头的目录和根目录散放的 `.py` 文件。
 
-| 适用情况 | 路径示例 | 框架怎样加载 |
+| 形式 | 加载规则 | 示例 |
 | --- | --- | --- |
-| 普通插件，独立的小命令 | `plugins/alone/weather.py` | 目录里没有入口时，按文件名顺序加载该层不以 `_` 开头的 `.py` 文件，不递归导入子目录 |
-| 包式插件，独立配置、多个文件或页面 | `plugins/hello/main.py` | 自动执行一个入口，其他文件由入口直接或间接导入 |
+| 包式插件 | 按 `index.py`、`app.py`、`main.py` 顺序只加载第一个入口。其他文件用相对导入 | `plugins/hello/main.py` |
+| 普通插件 | 无入口时按文件名顺序加载本层非 `_` 开头的 `.py` 文件 | `plugins/alone/weather.py` |
 
-- **新建大型插件用 `main.py`**。为兼容旧插件，加载器按 `index.py`、`app.py`、`main.py` 的顺序找第一个入口。一个目录只保留一种入口。给 `alone/` 加入口会改变同目录其他插件的加载方式。
-- 以 `_` 或 `.` 开头的一级目录会跳过。文件监视器检查已加载目录及其子目录里不以 `_` 开头的 `.py` 文件。它发现修改后重载整个插件目录。
-- 目录中有 `requirements.txt` 时，框架加载前会检查并安装缺失的依赖。普通插件共用所在目录的依赖文件和 `data/`，建议给配置起独立文件名，如 `ctx.ensure_config({'city': '上海'}, filename='weather.yaml')`。
-- 包式插件已注册为 `plugins.<目录名>`，用相对导入即可。继续拆分时可把命令放进 `handlers/commands.py`，在入口写 `from .handlers import commands`。无需修改 `sys.path`。
-
-加载行为可对照[加载器](../../core/plugin/_loader.py)和[文件监视器](../../core/plugin/_watcher.py)。
+- 新包用 `main.py`。**不要给 `alone/` 加入口**，否则同目录其他文件不会自动加载。
+- 目录内的插件共用 `requirements.txt` 和 `data/`。框架自动安装缺失依赖。独立配置可用 `ctx.ensure_config({}, filename='weather.yaml')`。
+- [文件监视器](../../core/plugin/_watcher.py)约每 2 秒检查已加载目录及子目录下非 `_` 开头的 `.py` 文件，改动会重载整目录。
+- 禁用状态保存在 `data/plugins_disabled.json`。[加载器源码](../../core/plugin/_loader.py)
 
 ## 插件元数据
 
-在入口模块顶层声明 `__plugin_meta__`，Web 面板会读取其中的展示信息。以下字段按需填写。
+在入口顶层声明 `__plugin_meta__`。以下字段均可选，面板忽略未知字段和空值。
 
 ```python
 __plugin_meta__ = {
@@ -113,23 +109,11 @@ __plugin_meta__ = {
 }
 ```
 
-| 字段 | 说明 |
-| --- | --- |
-| `name` | 展示名称 |
-| `author` | 作者 |
-| `description` | 简介 |
-| `version` | 插件版本 |
-| `github` | 源码仓库 |
-| `homepage` | 项目主页 |
-| `license` | 许可证 |
-
-未列出或值为空的字段会被忽略。普通插件的目录级元数据取第一个成功加载的模块，面板还可以单独读取各文件中的字典。包式插件在入口统一声明。
+普通插件的目录信息取自首个成功加载的文件，面板也可读取各文件自己的元数据。
 
 ## 插件上下文
 
-`ctx` 代表当前插件目录。框架只在加载时临时设置 `core.plugin.context.ctx`。**在模块顶层导入并保存它**，处理器和钩子可以一直使用这个引用。在处理器里临时从 `core.plugin.context` 取值可能拿到 `None`。
-
-**片段 · 文件顶部**。配置和运行数据都相对于插件的 `data/`，资源路径相对于插件根目录。
+框架只在加载时设置 `ctx`，请**在文件顶部导入**。在处理器内临时导入可能得到 `None`。
 
 ```python
 from core.plugin.context import ctx
@@ -138,7 +122,7 @@ config = ctx.ensure_config({'enabled': True, 'timeout': 30})
 asset_path = ctx.get_resource_path('assets/panel.html')
 ```
 
-**片段 · 异步处理器内**。下面的写入会覆盖同名文件，文件不存在时 `read_data_async` 返回 `None`。
+`ctx.data_dir` 指向插件的 `data/`。写入会覆盖同名文件，读取不存在的文件返回 `None`。
 
 ```python
 await ctx.save_data_async('state.txt', 'ready')
@@ -160,15 +144,11 @@ await event.reply(state or '暂无状态', msg_type=0)
 | `get_resource_path(filename)` | 返回插件资源绝对路径 |
 | `hook(hook_name, *, priority=100)` / `register_hook(hook_name, callback, *, priority=100)` | 用装饰器或已有函数注册[事件和发送钩子](extensions.md#插件事件钩子) |
 
-`ensure_config()` 只补齐第一层键，不会递归合并嵌套字典。凭据、Token 和用户数据应保存在 `data/` 中。发布插件前应通过插件自己的忽略规则或打包清单排除敏感数据。
-
-多个机器人共用同一插件目录。需要分开保存时，可用 `event.appid` 区分数据文件。文件名由插件决定，避免直接使用用户输入作为路径。
+多机器人共用插件目录，按 `event.appid` 区分文件。避免用用户输入拼接路径。发布时排除 `data/` 中的凭据和用户数据。
 
 ## 配置下拉框
 
-插件和模块都可以在自己的根目录放一份 `config.options.yaml`，与 `main.py` 同级。Web 面板每次打开配置时读取声明，无需重新构建前端。第一层键是 `data/` 下的配置文件名，第二层键是用点分隔的字段路径。
-
-例如，在 `plugins/hello/config.options.yaml` 写入以下声明，打开 `data/config.yaml` 时，面板会为 `mode` 和 `reply.style` 显示下拉框。
+在插件或模块入口旁创建 `config.options.yaml`。第一层是 `data/` 下的文件名，第二层是字段路径。面板每次打开配置时读取。
 
 ```yaml
 config.yaml:
@@ -184,15 +164,19 @@ prefs.json:
   retries: [0, 1, 3]
 ```
 
-- 简写列表直接使用选项值。完整写法中，`label` 用于显示，`value` 写入配置。字符串、数字、布尔值和 `null` 会保留类型，形似数字或布尔值的字符串请加引号。
-- `default` 仅用于父级已存在、字段缺失的情况。打开配置不会写入默认值，运行时默认值仍由插件或模块提供。
-- `aliases` 将旧值映射到对应选项，字符串匹配忽略首尾空白和大小写。未匹配的值以「当前值」显示。在用户另选之前，原值会保留。
-- 选项可用 `group` 分组，也可用 `suffix_from` 指定另一个字段路径，把它的当前值显示在选项文字后面。可参考[图床的地域联动声明](../../modules/image_hosting/config.options.yaml)。
-- 未声明或声明无效的字段使用原有控件。下拉框只影响可视化编辑，源码模式仍可填写其他值。
+| 写法 | 面板行为 |
+| --- | --- |
+| 值列表 | 直接显示选项值。数字、布尔值和 `null` 保留类型，字符串有歧义时加引号 |
+| `label`、`value` | 显示 `label`，保存 `value` |
+| `default` | 父级存在且字段缺失时显示，不写入文件。运行时默认值由代码提供 |
+| `aliases` | 匹配旧值，忽略首尾空白和大小写。未匹配时显示「当前值」，用户改选前保留原值 |
+| `group`、`suffix_from` | 分组选项或追加另一字段的当前值，见[地域联动示例](../../modules/image_hosting/config.options.yaml) |
+
+未声明或声明无效时使用原控件。源码模式不受下拉选项限制。
 
 ## 机器人配置
 
-[机器人配置](../../config/bot.example.yaml)位于 `config/bot.yaml`。以下片段写在处理器里，`event.appid` 指定本次接收消息的机器人。
+在处理器中用 `event.appid` 读取当前机器人的[配置](../../config/bot.example.yaml)。
 
 ```python
 from core.base.config import cfg
@@ -206,11 +190,17 @@ bot_config = cfg.get_bot_config(event.appid)
 server_port = cfg.get('settings', 'server.port', 5200)
 ```
 
-面板「插件」中的「可用机器人」同时控制事件接收和机器人查询。例如，框架配置了 A、B 两个机器人，某插件只勾选 A，那么该插件的 `cfg.get_bot_configs()` 只列出 A，`cfg.get_bot_config(B)` 和 `get_app().get_bot(B)` 都返回 `None`。处理器、拦截器、加载与卸载钩子以及插件注册的 Web 路由遵循同一设置。
+### 限定可用机器人
 
-普通插件文件优先使用自己的绑定，没有单独设置时继承目录绑定。包式插件使用目录绑定。未设置绑定时可使用全部机器人。保存后，插件下一次查询就会使用新范围，包括已启动的异步任务。自行创建线程或专用线程池时，用 `contextvars.copy_context().run` 将当前插件上下文传入工作线程。
+面板「插件 → 可用机器人」限制处理器、拦截器、钩子和 Web 路由的可见范围。
 
-以下 YAML 是 `bots` 中单个机器人的 `non_at_message` 设置。合并时与 `message` 同级，注意保持原文件的缩进。
+- 普通插件优先使用文件绑定，其次继承目录绑定。包式插件用目录绑定。未绑定时可用全部机器人。
+- `cfg.get_bot_configs()` 只列出可见机器人。范围外的 `cfg.get_bot_config(appid)` 和 `get_app().get_bot(appid)` 返回 `None`。
+- 保存后下次查询即生效，包括已有异步任务。自建线程用 `contextvars.copy_context().run` 传递插件上下文。
+
+### 群全量消息
+
+在 `config/bot.yaml` 的单个机器人下配置，与 `message` 同级。只影响平台已下发的群全量消息。
 
 ```yaml
 non_at_message:
@@ -223,13 +213,12 @@ non_at_message:
   strip_bot_name_at: false
 ```
 
-平台已下发群全量消息时，此配置决定哪些未 @ 消息可以参与匹配。当 `enabled: false` 时，只有 `group_whitelist` 中的群和声明 `ignore_at_check=True` 的处理器可以响应未 @ 消息。
-
-全量群里[戳当前机器人](events.md#戳一戳)会进入独立的 `@on_nudge()` 分发，不受未 @ 开关限制。`quiet_at_self: true` 会抑制戳或 @ 当前机器人时的默认回复、黑名单提示和维护提示，插件仍按各自的权限和匹配规则执行。
+- `enabled: false` 时，未 @ 消息仅对白名单群或设了 `ignore_at_check=True` 的处理器生效。戳当前机器人不受此限制。
+- `quiet_at_self: true` 抑制 @ 或戳机器人时的默认回复、黑名单和维护提示，插件仍按权限匹配。
 
 ## 生命周期钩子
 
-每次重载时，旧插件先停止任务，新插件再启动任务。钩子可以是同步或异步函数。下面的片段放在入口文件顶层，按需将每分钟记录一次日志的部分换成自己的工作。
+在入口顶层定义同步或异步钩子。热重载时先卸载旧插件，再加载新插件。
 
 ```python
 import asyncio
@@ -267,6 +256,4 @@ async def stop_worker():
 | `@on_load` | 插件导入并收集注册项后 | 启动任务、创建客户端、准备缓存 |
 | `@on_unload` | 卸载或热重载前 | 取消任务、关闭客户端、注销页面 |
 
-热重载会执行 `on_unload`，因此插件必须释放自己创建的任务、连接和其他外部资源。
-
-需要在任务中发消息时，见[没有事件时如何获取机器人](messages.md#主动消息)。
+定时发送消息见[定时推送](messages.md#定时推送)。

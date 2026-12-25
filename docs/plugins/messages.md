@@ -2,7 +2,7 @@
 
 [开发文档](../README.md) · [插件入门](README.md) · [按功能查阅](README.md#按功能查阅)
 
-`event` 把常用发送方法交给当前机器人的 `MessageSender`。收到指令时，`event.reply()` 会自动选择会话并关联消息。需要指定其他接收者时，用 `send_to_*()`。
+回复当前会话用 `event.reply()`，指定其他会话用 `event.send_to_*()`，上传和查询用 [`event.sender`](#sender-工具方法)（`MessageSender`）。
 
 | 需求 | 方法 |
 | --- | --- |
@@ -12,11 +12,13 @@
 | 引用上一条消息或撤回自己的回复 | [引用与撤回](#引用与撤回) · [返回值](#返回值) |
 | 定时推送、生成分享链接或查询用户资料 | [主动消息](#主动消息) · [Sender 工具方法](#sender-工具方法) |
 
-除标明「完整示例」和文件级函数的代码外，本页都是**异步处理器内的片段**。同一段中列出多种发法时，选需要的那一行即可。`image_bytes` 和 `file_bytes` 分别指你读取的图片和文件字节。
+无函数定义的片段放在异步处理器内。`image_bytes` 和 `file_bytes` 分别是图片和文件字节。
 
 ## 回复文本与媒体
 
-**完整示例 · `plugins/photo_demo/main.py`**。把一张图片放在 `plugins/photo_demo/assets/demo.png`，私聊发送 `示例配图`。机器人会尝试回复图片和说明。找不到图片时会告诉你要放在哪里。
+将图片放在 `plugins/photo_demo/assets/demo.png`，私聊发送 `示例配图`。
+
+**完整示例 · `plugins/photo_demo/main.py`**
 
 ```python
 import asyncio
@@ -37,7 +39,7 @@ async def send_photo(event, match):
     await event.reply_image(image_bytes, '示例配图')
 ```
 
-**常用片段**。`asyncio.to_thread` 会把上面的同步文件读取放到工作线程。已有可访问的图片 URL 时可以直接传给 `reply_image`。
+媒体支持 URL 或 `bytes`，`reply_file()` 还支持本地路径。
 
 ```python
 await event.reply('Hello!')
@@ -54,7 +56,7 @@ await event.reply('这条消息将在 5 秒后撤回', auto_delete_time=5)
 
 ### `reply()` 参数
 
-传入正文、模板或媒体。如果模板渲染后仍没有正文和媒体，`reply()` 会返回 `None`。除 `content` 和 `buttons` 外，其余参数都按名称传入。
+除 `content` 和 `buttons` 外，参数均按名称传入。模板渲染后无正文和媒体时返回 `None`。
 
 | 参数 | 何时使用 |
 | --- | --- |
@@ -71,7 +73,7 @@ await event.reply('这条消息将在 5 秒后撤回', auto_delete_time=5)
 
 ### 发送到其他会话
 
-媒体方法支持 URL 或 `bytes`，`reply_file()` 还支持本地路径。要把媒体主动发给其他会话，指定 `target_group_id` 或 `target_user_id`。
+媒体方法用 `target_group_id` 或 `target_user_id` 指定接收者。
 
 ```python
 await event.reply_image(
@@ -81,22 +83,18 @@ await event.reply_image(
 )
 ```
 
-媒体上传失败时可能返回 `None`。检查 `event.error` 是否有平台的上传错误，读取本地文件失败时可能没有平台响应。
-
-在 Markdown 正文中使用平台素材图片时，先调用
-[`event.sender.upload_media_image()`](#markdown-图片素材) 获取引用，
-再通过 `event.reply(..., msg_type=2)` 发送。
+上传失败可能返回 `None`。平台错误查 `event.error`，本地读取失败时该字段可能为空。Markdown 内嵌图片见[图片素材](#markdown-图片素材)。
 
 ## 单聊自动建议
 
-在 [QQ 单聊](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_messages.post.html) 中，用户点击建议后会直接发出对应文本。可以给文本和 Markdown 消息附加 1 至 3 条建议，每条最多 20 个字符，不能为纯空白。传入单个字符串、字符串列表或平台格式的 `{'text': '…'}` 列表均可。
+[QQ 单聊](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_messages.post.html)中，点击建议会发送对应文本。仅支持文本和 Markdown，每条消息可附 1–3 条建议，每条最多 20 字，不能全为空白。
 
 ```python
 await event.reply('想了解哪一项？', msg_type=0, suggest_prompt=['使用帮助', '查看示例'])
 await event.send_to_user(user_openid, '**任务完成**', msg_type=2, suggest_prompt=[{'text': '查看结果'}])
 ```
 
-不需要建议时省略参数或传 `None`。群聊、频道和富媒体消息不支持自动建议。建议内容或发送场景不符合要求时，框架会在发送前抛出 `ValueError`。需要自定义样式时，可使用 `buttons` 添加[内联按钮](interactions.md#按钮字段)。
+`suggest_prompt` 接受字符串、字符串列表或 `{'text': '…'}` 列表。参数或场景无效时抛出 `ValueError`。自定义样式用[按钮](interactions.md#按钮字段)。
 
 ## 消息类型
 
@@ -113,7 +111,7 @@ await event.reply(
 )
 ```
 
-设为 `force_verify_image_resource=True` 后，平台会在发送前确认 Markdown 图片资源转存成功。任一图片转存失败时，整条消息发送失败。默认关闭。该参数也适用于 `send_to_group()` 和 `send_to_user()`。
+`force_verify_image_resource=True` 要求所有 Markdown 图片转存成功才发送，默认关闭。`send_to_group()` 和 `send_to_user()` 也支持。
 
 | `msg_type` | 说明 |
 | --- | --- |
@@ -143,9 +141,9 @@ if ref_id:
     await event.reply('第二条', message_reference_id=ref_id)
 ```
 
-需要完全控制引用对象时，可传 `message_reference={...}`，其优先级高于 `message_reference_id`。
+完整引用对象 `message_reference={...}` 优先于 `message_reference_id`。
 
-撤回机器人刚发出的消息时，先检查发送结果。直接写 `await event.recall()` 会尝试撤回触发本次事件的消息，撤回他人消息还需要相应权限。
+撤回自己的回复要传消息 ID。`await event.recall()` 省略 ID 会尝试撤回触发消息，撤回他人消息需要权限。
 
 ```python
 from core.message.response import extract_message_id
@@ -167,11 +165,12 @@ if message_id:
 | `recall()` | 是否撤回成功，类型为 `bool` |
 | `send_wakeup()` | `(ok, 消息 ID 或失败原因)` |
 
-平台响应中的常用字段为 `data['id']` 和 `data['ext_info']['ref_idx']`。返回元组时先看 `ok`，`payload` 是发送的请求体。直接返回字典时，非空也可能包含 `err_code`。详见[发送失败与重试](troubleshooting.md#发送失败与重试)。
+- 元组先看 `ok`，`payload` 是请求体。
+- 字典查 `id` 和 `ext_info.ref_idx`。非空字典也可能是[错误响应](troubleshooting.md#发送失败与重试)。
 
 ## 主动消息
 
-把 `group_id` 换成目标群 OpenID，`user_id` 换成目标用户的单聊 OpenID，`channel_id` 换成目标频道 ID。群成员 OpenID 和单聊 OpenID 用途不同。[如何选 ID](events.md#event-字段)
+群聊用群 OpenID，单聊用用户 OpenID，频道用频道 ID。[群成员 OpenID](events.md#消息与身份) 不能用于单聊推送。
 
 ```python
 ok, data, payload = await event.send_to_group(group_id, '群通知')
@@ -181,16 +180,32 @@ ok, data = await event.send_to_channel(channel_id, '频道通知')
 ok, data = await event.send_image('group', group_id, image_bytes, '图片通知')
 ```
 
-`send_to_group()` 和 `send_to_user()` 支持 `buttons`、`media`、`msg_type`、`skip_suffix`、`message_reference_id` 等消息载荷参数。被动回复时，`msg_id` 和 `event_id` 只能选一个。事件回复使用事件最外层的 `id`。
+`send_to_group()` 和 `send_to_user()` 支持 `buttons`、`media`、`msg_type`、`skip_suffix` 和 `message_reference_id`。
+
+### 单聊推送资格
+
+批量推送筛选 `members.allow_proactive_msg=1`。单个用户可按单聊 OpenID 或已映射的 Union ID 查询。
+
+```python
+allowed = await bot.log_service.can_push_to_friend(user_id)
+```
+
+好友默认允许推送。`C2C_MSG_REJECT` 关闭，`C2C_MSG_RECEIVE` 恢复，两者都保留单聊映射。[错误码 `40054013` 会移除好友记录](troubleshooting.md#错误码与本地数据)。
+
+### 回复平台事件
+
+被动回复时 `msg_id` 和 `event_id` 只能选一个。以下事件使用顶层 `id` 作为 `event_id`。
 
 | 目标 | 框架使用 `event_id` 回复的事件 |
 | --- | --- |
 | [群聊](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_messages.post.html) | `INTERACTION_CREATE`、`GROUP_ADD_ROBOT`、`GROUP_MEMBER_ADD`、`GROUP_BOT_RECV_SCOPE_CHANGE` |
 | 单聊 | `INTERACTION_CREATE`、`FRIEND_ADD`、`C2C_MSG_RECEIVE` |
 
-收到 `GROUP_MEMBER_ADD` 时，可用 `await event.reply('欢迎新成员！')` 向原群发送欢迎消息。框架沿用入群事件的顶层 `id` 作为 `event_id`。缺少群标识或事件 ID 时会跳过发送，不会自动改为主动推送。
+例如收到 `GROUP_MEMBER_ADD` 时，`await event.reply('欢迎新成员！')` 会发到原群。缺少群或事件 ID 时跳过发送。
 
-没有 `event` 的定时任务可以通过公开应用对象获取 Sender。下面的函数放在文件顶层，调用时传入机器人 AppID 和群 OpenID。
+### 定时推送
+
+没有 `event` 时，通过 `get_app()` 按 AppID 获取机器人。
 
 ```python
 from core.application import get_app
@@ -205,11 +220,11 @@ async def notify_group(appid, group_id):
     return ok
 ```
 
-不要依赖 `_bot_manager_ref`、`_bots` 等私有属性。
-
 ## 私聊流式消息
 
-**完整示例 · `plugins/stream_demo/main.py`**。私聊发送 `分段演示`，观察正文分段出现，最后附上两条建议。`reply_stream()` 仅支持 `C2C_MESSAGE_CREATE`。`content_type='text'` 发送普通文本，`content_type='markdown'` 发送 Markdown。两者都接受文本增量。
+`reply_stream()` 仅支持 `C2C_MESSAGE_CREATE`。私聊发送 `分段演示`，正文分段出现，最后附上两条建议。
+
+**完整示例 · `plugins/stream_demo/main.py`**
 
 ```python
 import asyncio
@@ -223,22 +238,18 @@ async def generate_chunks():
         yield text
 
 
-@handler(
-    r'^分段演示$',
-    direct_only=True,
-    event_types=['C2C_MESSAGE_CREATE'],
-)
+@handler(r'^分段演示$', event_types=['C2C_MESSAGE_CREATE'])
 async def stream_reply(event, match):
     await event.reply_stream(
         generate_chunks(),
-        content_type='markdown',  # 普通文本改为 text
+        content_type='markdown',
         suggest_prompt=['继续解释', '举个例子'],
     )
 ```
 
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
-| `chunks` | 必填 | 字符串、同步或异步迭代器。每项可为字符串或 `{'type': 'delta', 'text': '...'}`，也可用 `replace` 替换累计文本 |
+| `chunks` | 必填 | 字符串、同步或异步迭代器 |
 | `content_type` | 机器人配置 | `text` 发送普通文本，`markdown` 发送 Markdown |
 | `input_mode` | `replace` | `replace` 每次提交累计正文，`append` 每次只提交新增正文 |
 | `min_interval` | `0.25` | 中间分片最小发送间隔，单位秒 |
@@ -247,29 +258,26 @@ async def stream_reply(event, match):
 | `suggest_prompt` | `None` | 同单聊自动建议，也可传入接收完整正文并返回建议列表的异步函数 |
 | `is_wakeup` | `False` | 仅主动发送支持，标记召回消息 |
 
-单条字符串代表一段新增文字。生成器每次返回完整累计文本时，改用 `{'type': 'replace', 'text': '累计正文'}`，避免重复拼接。`input_mode` 控制框架向平台提交的形式。
+生成器每次产出的内容有两种格式，`input_mode` 只控制发往平台的格式。
 
-主动发送片段复用上例的 `generate_chunks()`，第一个参数为用户 OpenID。
+- 增量文本用字符串或 `{'type': 'delta', 'text': '...'}`。
+- 累计全文用 `{'type': 'replace', 'text': '...'}`，已发送的前缀不能修改。
+
+主动发送时传入单聊 OpenID。
 
 ```python
-await event.send_stream_to_user(
-    user_openid,
-    generate_chunks(),
-    content_type='text',
-)
+await event.send_stream_to_user(user_openid, generate_chunks(), content_type='text')
 ```
 
-两个方法都返回结束分片的平台响应。没有正文时返回 `None`。参数错误抛出
-`ValueError`，平台发送失败抛出 `RuntimeError`。已发送的正文前缀不能被后续
-`replace` 片段修改。
+参数错误抛出 `ValueError`，平台发送失败抛出 `RuntimeError`。
 
-[流式单聊](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_stream_messages.post.html) 默认以 `input_state=10` 结束。传入建议后，框架先用状态 `1` 发完正文，仅在状态 `20` 的最后一片附上建议。若传入异步函数，框架会在等待建议时先发状态 `11`。
+[流式状态](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_stream_messages.post.html)默认以 `input_state=10` 结束。有建议时先用 `1` 发正文，再用 `20` 发建议。等待异步建议时先发 `11`。
 
 ## Ark 与卡片消息
 
 ### Ark 模板
 
-以下片段用模板 `23` 生成列表。
+支持模板 `23`、`24` 和 `37`，元组顺序由模板决定。下例用 `23` 生成列表。
 
 ```python
 await event.reply_ark(23, (
@@ -278,8 +286,6 @@ await event.reply_ark(23, (
     [['项目 1'], ['项目 2', 'https://example.com']],
 ))
 ```
-
-`reply_ark()` 支持模板 `23`、`24` 和 `37`，元组字段顺序由对应模板定义。
 
 ### 图文卡片
 
@@ -297,8 +303,6 @@ await event.reply_card('tuwen', (
 传入字典时，数据会写入 `card.content`。
 
 ## Sender 工具方法
-
-分享链接、图片尺寸和群成员查询等工具可从 `event.sender` 调用。下面每种调用都可以单独使用。
 
 ```python
 url = await event.sender.get_share_link(callback_data='source_plugin')
@@ -325,7 +329,7 @@ ok, result = await event.sender.force_wakeup(user_id, '强制召回')
 
 ### 用户资料
 
-`get_user_info()` 按用户 OpenID 查询资料。在 QQ 单聊处理器中可以用 `user_openid = event.user_openid` 查询当前用户。示例插件中的主人指令为 `用户资料 <openid>`。
+查询当前单聊用户时，传 `user_openid = event.user_openid`。
 
 ```python
 profile, error = await event.sender.get_user_info(user_openid, return_error=True)
@@ -335,17 +339,17 @@ else:
     print(error)
 ```
 
-成功返回昵称、头像原图地址和主动消息接收状态。用户绑定第三方应用时，平台也会返回 `union_openid`。查询失败默认返回 `None`，传 `return_error=True` 可获取错误详情。
+成功返回昵称、原始头像和推送状态。已绑定第三方应用时还返回 `union_openid`。失败默认返回 `None`。
 
 未建立好友关系时返回 `40184001`，接口限频为 10 QPS。[QQ 用户基本信息接口](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_info.get.html)
 
 ## Markdown 图片素材
 
-`event.sender.upload_media_image()` 将图片上传为 QQ 素材，返回 Markdown 正文可用的 `qqbot-media://` 引用，无需配置图床。
+上传为 QQ 素材后，可在 Markdown 中直接引用，无需图床。
 
 ### 上传并回复
 
-> 每个机器人最多保存 100 张有效素材。满额时，框架会先删除最早上传的一张，再上传新图。即便新图上传失败，已删除的素材也无法恢复。
+> **每个机器人最多 100 张有效素材。** 满额时先删除最早的一张，再上传新图。即使上传失败，旧图也无法恢复。
 
 ```python
 image = await event.sender.upload_media_image('data/chart.png')
@@ -360,12 +364,9 @@ if image:
 | `content_type=None` | 默认按图片格式识别。显式指定时必须与图片格式和扩展名一致 |
 | `return_error=False` | 默认成功返回素材字典，失败返回 `None`。设为 `True` 时返回 `(image, None)` 或 `(None, error)` |
 
-支持 1 字节至 10 MB 的 PNG、JPEG、GIF、WebP 图片。相对路径以框架的工作目录为准。
-要读取插件自带的图片，可传入 `Path(__file__).resolve().parent / 'assets' / 'chart.png'`（先 `from pathlib import Path`）。
+支持 1 字节至 10 MB 的 PNG、JPEG、GIF、WebP。相对路径以工作目录为准。插件内资源用 [`ctx.get_resource_path()`](structure.md#插件上下文) 定位。
 
 ### 处理上传结果
-
-以下片段直接传入图片字节，并在上传失败时读取错误详情。
 
 ```python
 image, error = await event.sender.upload_media_image(
@@ -386,18 +387,17 @@ else:
 | `ttl` | 平台返回的有效期秒数 |
 | `preview_url` | 临时预览地址 |
 
-此方法的错误详情通过 `return_error=True` 读取，`event.error` 不记录素材上传错误。
-
-同一 `MessageSender` 实例串行处理一键上传，先校验图片，再清理旧素材。查询或删除失败会中止上传。
+素材上传错误用 `return_error=True` 获取，`event.error` 不记录。同一 Sender 串行上传，先校验再清理，查询或删除失败即中止。
 
 ### 分页查询与手动删除
 
-`get_media_images(*, cursor='', return_error=False)` 返回当前页字典，包含 `images`、
-`next_cursor` 和 `total`。`images` 内的每项包含 `image_id`、`url`、`file_name`、
-`preview_url`、`created_at`、`expires_at`。时间字段为 Unix 秒级时间戳。
-`next_cursor` 为空字符串时已到末页，`total` 为平台返回的有效素材总数。
+`get_media_images(*, cursor='', return_error=False)` 失败默认返回 `None`。传 `return_error=True` 可同时取得错误详情。
 
-下面的循环会读取所有分页，查询失败时保留已读取的结果。
+| 分页字段 | 含义 |
+| --- | --- |
+| `images` | 每项含 `image_id`、`url`、`file_name`、`preview_url`、`created_at`、`expires_at`，时间单位为 Unix 秒 |
+| `next_cursor` | 下页游标，空串表示末页 |
+| `total` | 有效素材总数 |
 
 ```python
 images = []
@@ -413,9 +413,7 @@ while True:
         break
 ```
 
-查询失败默认返回 `None`。设为 `return_error=True` 后，成功返回 `(page, None)`，失败返回 `(None, error)`。
-
-删除前确认目标的 `image_id`。删除方法返回 `(ok, response)`。
+确认目标的 `image_id` 后删除，已发消息不受影响。
 
 ```python
 ok, response = await event.sender.delete_media_image(image_id)
@@ -423,16 +421,12 @@ if not ok:
     print(response)
 ```
 
-预览地址过期后需重新查询。复用素材时保存 `image_id` 和 `url`，仅所属机器人可用。每次成功发送该素材后，有效期续为 90 天。删除只影响后续发送。
+保存 `image_id` 和 `url` 可供同一机器人复用。每次成功发送后续期 90 天，预览链接过期则重新查询。
 
 ### 底层上传接口
 
-要自己控制上传过程时，可以通过 Sender 申请任务、直传图片并确认完成。
-
-1. 调用 `prepare_media_image(file_name, file_size, content_type, md5, sha1)` 申请上传任务。
-   `file_size` 为字节数，`md5` 为 32 位十六进制字符串，`sha1` 为 40 位十六进制字符串。
-   成功响应包含 `upload_id`、`presigned_url`、`expires_in`。
-2. 向 `presigned_url` 发送二进制 `PUT`，使用与申请一致的 `Content-Type`。
-3. 调用 `complete_media_image(upload_id, md5)` 确认直传完成，成功响应为素材字典。
+1. 调用 `prepare_media_image(file_name, file_size, content_type, md5, sha1)`。文件大小用字节，MD5 和 SHA1 分别为 32、40 位十六进制字符串。
+2. 从响应取 `presigned_url`，在 `expires_in` 内用相同的 `Content-Type` 发送二进制 `PUT`。
+3. 用返回的 `upload_id` 调用 `complete_media_image(upload_id, md5)`，成功后取得素材字典。
 
 两个底层方法均返回 `(ok, response)`。接口字段以[官方素材管理文档](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/message/material-management.html)为准。
