@@ -39,13 +39,12 @@ _DEFAULT_MANIFEST = {
 
 
 class ModuleContext(BaseContext):
-    """模块上下文 — 继承 BaseContext, 额外提供 Hook 注册"""
+    """模块上下文，额外提供群生命周期和连接状态订阅。"""
 
-    __slots__ = ('_hooks', '_group_subscriptions', '_subscriptions_closed', '_connection_subscriptions')
+    __slots__ = ('_group_subscriptions', '_subscriptions_closed', '_connection_subscriptions')
 
     def __init__(self, name, module_dir, hook_manager):
-        super().__init__(name, module_dir, EXTENSION)
-        self._hooks = hook_manager
+        super().__init__(name, module_dir, EXTENSION, hook_manager)
         self._group_subscriptions = WeakSet()
         self._connection_subscriptions = WeakSet()
         self._subscriptions_closed = False
@@ -103,29 +102,6 @@ class ModuleContext(BaseContext):
         for subscription in self._connection_subscriptions:
             subscription._close('unloaded')
         self._connection_subscriptions.clear()
-
-    # ---------- Hook ----------
-
-    def hook(self, hook_name, *, priority=100):
-        """装饰器注册 hook: @ctx.hook('before_send')"""
-
-        def decorator(func):
-            self._hooks.register(hook_name, func, owner=self.name, priority=priority)
-            return func
-
-        return decorator
-
-    def register_hook(self, hook_name, callback, *, priority=100):
-        """直接注册 hook 回调 (非装饰器方式)"""
-        self._hooks.register(hook_name, callback, owner=self.name, priority=priority)
-
-    async def emit(self, hook_name, *args, **kwargs):
-        """触发一个 hook (广播模式)"""
-        await self._hooks.emit(hook_name, *args, **kwargs)
-
-    async def pipeline(self, hook_name, data):
-        """触发一个 hook (管道模式, 可修改/拦截数据)"""
-        return await self._hooks.pipeline(hook_name, data)
 
 
 class ModuleInfo:
@@ -312,7 +288,7 @@ class ModuleManager:
             except BaseException as e:
                 if info.ctx:
                     info.ctx._close_subscriptions()
-                    self._hook_manager.unregister_owner(info.display_name or name)
+                    self._hook_manager.unregister_module(info.display_name or name)
                 self._forget_imports(name)
                 info.module = info.ctx = None
                 if not isinstance(e, Exception):
@@ -338,7 +314,7 @@ class ModuleManager:
             except Exception as e:
                 report_error(EXTENSION, name, e)
             finally:
-                self._hook_manager.unregister_owner(info.display_name or name)
+                self._hook_manager.unregister_module(info.display_name or name)
                 info.module = info.instance = info.ctx = None
                 self._forget_imports(name)
             if _persist:
@@ -463,7 +439,7 @@ class ModuleManager:
                     continue
                 display_name = info.display_name or name
                 info.ctx._close_subscriptions()
-                self._hook_manager.unregister_owner(display_name)
+                self._hook_manager.unregister_module(display_name)
                 module = info.module
                 info.module = info.instance = info.ctx = None
             try:

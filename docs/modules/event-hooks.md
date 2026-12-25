@@ -2,9 +2,9 @@
 
 [开发文档](../README.md) · [模块入门](README.md) · [事件 Hook](event-hooks.md) · [群生命周期](group-lifecycle.md) · [连接状态](connection-status.md)
 
-[改写指令](#给指令增加别名) · [执行顺序](#执行顺序) · [自定义事件](#仅向显式订阅者分发) · [发送钩子](#观察消息发送) · [排错](#常见问题)
+[改写指令](#给指令增加别名) · [执行顺序](#执行顺序) · [后置钩子](#事件处理结束后记录日志) · [自定义事件](#仅向显式订阅者分发) · [发送钩子](#观察消息发送) · [排错](#常见问题)
 
-Hook 是框架在某个处理步骤调用的函数。给一条指令加别名可以直接改插件正则。需要给多个插件统一转换输入、接管适配器事件或观察消息发送时，才需要模块 Hook。
+插件和模块使用同一套 Hook。插件在[文件顶部导入 `ctx`](../plugins/extensions.md#插件事件钩子)，模块在 `setup(ctx)` 中注册。两者可以改写事件、接管适配器事件或观察发送结果。
 
 ## 给指令增加别名
 
@@ -34,11 +34,11 @@ async def setup(ctx):
 | 群聊发送 `看公告` | 模块原样放行，不改写群消息 |
 | 停用别名模块后单聊发送 `看公告` | 不再改写，公告插件仍可响应原指令 |
 
-`event.raw_content` 仍保留原文。最后的 `return event` 和外面的 `if` 对齐，保证不相关的事件也能继续。Python 函数漏写 `return` 会隐式返回 `None`，导致后续处理停止。
+`event.raw_content` 仍保留原文。最后的 `return event` 和外面的 `if` 对齐，保证不相关的事件也能继续。Python 函数漏写 `return` 会隐式返回 `None`，跳过内置处理和插件分发。
 
 ## 执行顺序
 
-WebSocket、Webhook 和进入框架事件处理流程的自定义适配器共用 `before_event`。
+WebSocket、Webhook 和进入框架事件处理流程的自定义适配器共用 `before_event` 和 `after_event`。
 
 ```text
 确认机器人存在
@@ -47,9 +47,10 @@ WebSocket、Webhook 和进入框架事件处理流程的自定义适配器共用
   → before_event 管道
   → 按事件类型进入内置生命周期处理、静默记录、未知事件报告或消息记录
   → 对可分发事件执行插件规则
+  → after_event 广播
 ```
 
-因此在 `before_event` 中返回 `None` 能阻止后续插件分发和内置处理。已经完成的群生命周期通知不会被撤销。要在插件去重前接收进退群通知，使用[群生命周期订阅](group-lifecycle.md)。
+因此在 `before_event` 中返回 `None` 能阻止后续插件分发和内置处理，仍会执行 `after_event`。已经完成的群生命周期通知不会被撤销。要在插件去重前接收进退群通知，使用[群生命周期订阅](group-lifecycle.md)。
 
 模块在 `before_event` 中可以用 `event.event_kind == 'nudge'` 区分[戳一戳](../plugins/events.md#戳一戳)和普通消息。两者的 `event.event_type` 可能相同。只处理普通消息时使用 `event.event_kind == 'message'`。
 
@@ -57,7 +58,7 @@ WebSocket、Webhook 和进入框架事件处理流程的自定义适配器共用
 
 | 方式 | 写法 | 用途 |
 | --- | --- | --- |
-| 装饰器 | `@ctx.hook('before_event', priority=20)` | 在 `setup(ctx)` 内声明回调 |
+| 装饰器 | `@ctx.hook('before_event', priority=20)` | 在插件文件顶层或模块的 `setup(ctx)` 内声明回调 |
 | 直接注册 | `ctx.register_hook('before_event', callback, priority=20)` | 复用已有函数或实例方法，只注册一次 |
 | 管道 | `result = await ctx.pipeline('my_module.prepare', data)` | 上一个回调返回的数据交给下一个回调，返回 `None` 立即终止 |
 | 广播 | `await ctx.emit('my_module.changed', data)` | 按顺序等待每个回调，忽略各自的返回值 |
@@ -66,7 +67,27 @@ WebSocket、Webhook 和进入框架事件处理流程的自定义适配器共用
 - `before_event` 接收一个 `Event`。原样返回、修改后返回，或返回另一个保留原 `appid` 的事件。框架检查管道最终结果，跨机器人替换会抛出 `ValueError`。
 - 普通异常会被记录，后续回调继续接收当前数据。原地修改不会随异常回滚。需要接管事件时，在模块中处理预期错误并明确返回 `None`。
 - 非异步回调在线程中执行。每一步都会等待回调完成，外部请求应设置超时。连接状态与群生命周期订阅只支持异步回调。
-- 框架按模块显示名注销普通 Hook。需提前注销时，通过 `get_app().hook_manager.unregister('before_event', callback)` 传入注册时的**同一个回调对象**。实例方法应预先保存引用。不同模块使用不同显示名。
+- 插件 Hook 遵循可用机器人设置，卸载或重载时按插件身份清理。框架按模块显示名注销普通 Hook。需提前注销时，通过 `get_app().hook_manager.unregister('before_event', callback)` 传入注册时的**同一个回调对象**。实例方法应预先保存引用。不同模块使用不同显示名。
+
+## 事件处理结束后记录日志
+
+每个进入 `before_event` 阶段的事件都会触发一次 `after_event`，无需同时注册前置钩子。框架会先等待匹配的插件处理链结束。事件被拦截、未匹配到插件、只记日志或异常退出时也会触发。找不到机器人、事件类型已下线或被去重时，两个钩子都会跳过。
+
+**完整示例 · `modules/event_log/main.py`**
+
+```python
+__module_meta__ = {'name': '事件结束日志'}
+
+
+async def setup(ctx):
+    @ctx.hook('after_event')
+    async def log_event(event):
+        ctx.log.info('事件处理结束 appid=%s type=%s', event.appid, event.event_type)
+```
+
+- 前置管道放行后，回调收到最终事件。管道返回 `None` 时，回调收到传入管道的原事件，保留原地修改。
+- 优先读取 `event.event_type`、`event.user_id` 等已解析字段。插件处理链可能已释放 `event.raw`，未分发时 `event.sender` 可能为空。
+- `after_event` 只表示本次处理结束。要确认普通回复发送成功，用 [`after_send`](#观察消息发送)。单独调用 `plugin_manager.dispatch()` 不会触发全局事件钩子。
 
 ## 仅向显式订阅者分发
 
@@ -153,7 +174,7 @@ async def record_type(data):
 | --- | --- |
 | 启用模块后其他指令全部失效 | 管道中的每个放行分支是否返回了数据 |
 | 同一条消息触发两遍 | 是否同时使用装饰器和直接注册，或手动分发后仍返回事件 |
-| 模块与插件执行顺序不符合预期 | 两类优先级只在各自阶段内排序 |
+| 执行顺序不符合预期 | 同名 Hook 按优先级从小到大混合排列，插件 `@handler` 在分发阶段单独排序 |
 | 关闭一个模块影响另一个 | 两个模块的显示名是否相同，普通 Hook 会按 owner 批量注销 |
 
 实现可对照 [Hook 管理器](../../core/module/hook.py)、[事件入口](../../core/bot/event.py)和[发送回调](../../core/message/_sender_log.py)。

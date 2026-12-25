@@ -158,6 +158,7 @@ await event.reply(state or '暂无状态', msg_type=0)
 | `list_data()` | 列出 `data/` 下的文件 |
 | `get_data_path(filename)` | 返回数据文件绝对路径 |
 | `get_resource_path(filename)` | 返回插件资源绝对路径 |
+| `hook(hook_name, *, priority=100)` / `register_hook(hook_name, callback, *, priority=100)` | 用装饰器或已有函数注册[事件和发送钩子](extensions.md#插件事件钩子) |
 
 `ensure_config()` 只补齐第一层键，不会递归合并嵌套字典。凭据、Token 和用户数据应保存在 `data/` 中。发布插件前应通过插件自己的忽略规则或打包清单排除敏感数据。
 

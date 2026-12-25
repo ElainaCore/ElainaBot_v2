@@ -2,7 +2,7 @@
 
 [开发文档](../README.md) · [AI 开发指南](../AI.md) · [事件 Hook](event-hooks.md) · [群生命周期](group-lifecycle.md) · [连接状态](connection-status.md) · [图床](image-hosting.md)
 
-只想增加一条聊天指令时，从[插件入门](../plugins/README.md)开始。多个插件要共用同一份配置、一个客户端，或框架收到消息时就需要做处理，可以创建模块。
+响应指令、处理按钮或按机器人绑定运行[事件钩子](../plugins/extensions.md#插件事件钩子)，可以直接写插件。多个插件需要共享同一服务实例，或需要订阅群生命周期、连接状态时，适合写模块。
 
 下面做一个公告服务。模块负责读取公告，插件接收用户的「今日公告」指令。停用模块后，插件仍能解释为什么读不到公告。
 
@@ -128,6 +128,7 @@ async def teardown():
 | 需求 | 接口 | 回调对后续流程的影响 |
 | --- | --- | --- |
 | 为现有指令增加别名 | [`@ctx.hook('before_event')`](event-hooks.md) | 返回事件继续，返回 `None` 接管 |
+| 事件处理结束后记录日志 | [`@ctx.hook('after_event')`](event-hooks.md#事件处理结束后记录日志) | 被拦截或未命中也会执行，忽略返回值 |
 | 成员退群时让旧缓存失效 | [`ctx.subscribe_group_lifecycle()`](group-lifecycle.md) | 同群后续事件等待本次订阅结果 |
 | 连接断开时记录状态 | [`ctx.subscribe_connection_status()`](connection-status.md) | 通知异步排队，传输读取不会等待业务回调 |
 | 插件要发 Markdown 图片 | [图床模块](image-hosting.md) | 按需调用上传方法并检查返回值 |

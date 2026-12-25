@@ -7,7 +7,8 @@
 | 想实现的功能 | 从这里开始 | 代码放在哪里 |
 | --- | --- | --- |
 | 用户发送指令，机器人回复文字、图片或按钮 | [插件入门](plugins/README.md) | `plugins/<目录名>/main.py` |
-| 多个插件共用一个服务，或在指令匹配前处理事件 | [模块入门](modules/README.md) | `modules/<目录名>/main.py` |
+| 在指令匹配前改写事件、处理结束后记录日志 | [插件事件钩子](plugins/extensions.md#插件事件钩子) · [模块事件钩子](modules/event-hooks.md) | 插件文件顶层或模块的 `setup(ctx)` |
+| 共享服务、订阅群生命周期和连接状态 | [模块入门](modules/README.md) | `modules/<目录名>/main.py` |
 | 模块持续收集数据，插件按需展示结果 | [让插件调用模块](modules/README.md#让插件调用模块) | 两个独立目录，按模块目录名取实例 |
 | 让 AI 根据需求生成代码 | [只需提供 AI.md](AI.md) | 文件内包含两套模板、接口用法和自测方法 |
 
@@ -31,7 +32,7 @@
 | 文档 | 何时使用 |
 | --- | --- |
 | [模块入门](modules/README.md) | 从 `setup(ctx)` 到 `teardown()`，启用模块并向插件提供服务 |
-| [事件 Hook](modules/event-hooks.md) | 转换收到的事件、定向分发自定义事件、观察消息发送 |
+| [事件 Hook](modules/event-hooks.md) | 事件前置与后置钩子、定向分发自定义事件、观察消息发送 |
 | [群生命周期](modules/group-lifecycle.md) | 在后续群消息处理前更新成员状态，读取每次通知的处理结果 |
 | [连接与会话状态](modules/connection-status.md) | 查询机器人连接、区分新会话与恢复、判断服务端补发进度 |
 | [图床接入与扩展](modules/image-hosting.md) | 配置已有图床、统一上传、添加新的图床实现 |

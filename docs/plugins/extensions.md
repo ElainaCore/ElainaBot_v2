@@ -2,7 +2,7 @@
 
 [开发文档](../README.md) · [插件入门](README.md) · [按功能查阅](README.md#按功能查阅)
 
-[页面与路由](#web-面板扩展) · [图床](#图床模块) · [模块事件](#模块事件与状态)
+[页面与路由](#web-面板扩展) · [图床](#图床模块) · [插件事件钩子](#插件事件钩子) · [模块事件](#模块事件与状态)
 
 ## Web 面板扩展
 
@@ -94,12 +94,37 @@ else:
 
 配置、图床列表、动态方法和扩展规范见 [Image Hosting 模块接入文档](../modules/image-hosting.md)。模块实例由框架管理生命周期。
 
+## 插件事件钩子
+
+用 [`@handler`](events.md#事件类型) 匹配某条指令。要在所有插件匹配前改写输入，或在事件处理结束后记录日志，可在插件文件顶部导入 `ctx`，直接用 `@ctx.hook()`。只注册钩子的插件无需声明 `@handler` 或 `@on_load`。
+
+**完整示例 · `plugins/notice_alias/main.py`**
+
+```python
+from core.plugin.context import ctx
+
+
+@ctx.hook('before_event', priority=20)
+async def alias(event):
+    if event.event_kind == 'message' and event.content == '看公告':
+        event.content = '今日公告'
+    return event
+
+
+@ctx.hook('after_event')
+async def log_event(event):
+    ctx.log.info('事件处理结束 appid=%s type=%s', event.appid, event.event_type)
+```
+
+- `before_event` 返回事件放行，返回 `None` 会跳过内置处理和插件分发。`after_event` 在拦截时也会触发，忽略返回值。
+- 钩子遵循插件的[可用机器人设置](structure.md#机器人配置)。热重载和卸载时框架自动清理旧回调。无需再手动注册同一个函数。
+- 插件与模块共用[事件和发送钩子](../modules/event-hooks.md)，也可用 `ctx.register_hook()` 直接注册，用 `ctx.emit()` 广播或 `ctx.pipeline()` 传递数据。
+
 ## 模块事件与状态
 
-普通插件通过 [`@handler` 和 `event_types`](events.md#事件类型) 接收消息、回调和群通知。如果功能需要独立运行，或需要在插件执行之前处理事件，按[模块开发教程](../modules/README.md)创建模块。以下接口只在模块上下文中提供。
+需要为多个插件提供共享服务，或使用下列独立订阅时，可以创建[模块](../modules/README.md)。模块通过 `setup(ctx)` 获取上下文，先于插件启动。
 
 | 目标 | 模块 API |
 | --- | --- |
-| 在插件匹配前转换或接管事件 | [`ctx.hook('before_event')`](../modules/event-hooks.md) |
 | 按接收顺序处理成员和机器人进退群 | [`ctx.subscribe_group_lifecycle()`](../modules/group-lifecycle.md) |
 | 获取 WebSocket 或 Webhook 状态，区分重连与补发 | [`ctx.subscribe_connection_status()`](../modules/connection-status.md) |

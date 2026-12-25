@@ -45,6 +45,10 @@ class HookManager:
         """注销某个 owner 的所有 hook"""
         self._remove_hooks(lambda entry: entry[1] == owner)
 
+    def unregister_module(self, owner):
+        """停用模块时保留同名插件注册的回调。"""
+        self._remove_hooks(lambda entry: entry[1] == owner and entry[4] is None)
+
     def unregister_plugin(self, owns):
         """按插件注册时的身份注销，避免误删同名模块的回调。"""
         self._remove_hooks(lambda entry: owns(entry[4]))
@@ -73,10 +77,18 @@ class HookManager:
         self._sorted[hook_name] = result
         return result
 
+    def _active_hooks(self, hook_name):
+        for _, owner, cb, is_coro, scope in self._get_sorted(hook_name):
+            if scope is not None:
+                manager, name, file_name = scope
+                if manager.is_callback_disabled(name, cb, file_name):
+                    continue
+            yield owner, cb, is_coro, scope
+
     async def emit(self, hook_name, *args, **kwargs):
         """广播执行 — 依次调用所有回调, 异常不中断"""
         appids = _hook_bot_ids(args[0] if args else kwargs.get('data', kwargs), kwargs.get('appid'))
-        for _, owner, cb, is_coro, scope in self._get_sorted(hook_name):
+        for owner, cb, is_coro, scope in self._active_hooks(hook_name):
             try:
                 with use_plugin_scope(scope):
                     allowed = current_allowed_bots()
@@ -94,7 +106,7 @@ class HookManager:
         if data is None:
             return None
         appids = _hook_bot_ids(data)
-        for _, owner, cb, is_coro, scope in self._get_sorted(hook_name):
+        for owner, cb, is_coro, scope in self._active_hooks(hook_name):
             try:
                 with use_plugin_scope(scope):
                     allowed = current_allowed_bots()

@@ -1,4 +1,4 @@
-"""通用上下文基类 — data/ 目录读写、YAML 配置管理"""
+"""插件和模块共用的上下文 — Hook、数据文件和 YAML 配置管理"""
 
 import asyncio
 import os
@@ -72,16 +72,40 @@ def _render_yaml_list(lines, key, value, comment, prefix, indent):
 
 
 class BaseContext:
-    """通用上下文 — data/ 读写、YAML 配置管理"""
+    """插件和模块共用的 Hook、路径与配置接口。"""
 
-    __slots__ = ('name', '_root_dir', 'data_dir', 'log')
+    __slots__ = ('name', '_root_dir', 'data_dir', 'log', '_hooks')
 
-    def __init__(self, name, root_dir, log_type):
+    def __init__(self, name, root_dir, log_type, hook_manager=None):
         self.name = name
         self._root_dir = root_dir
+        self._hooks = hook_manager
         self.data_dir = os.path.join(root_dir, 'data')
         self.log = get_logger(log_type, name)
         os.makedirs(self.data_dir, exist_ok=True)
+
+    # ---------- Hook ----------
+
+    def hook(self, hook_name, *, priority=100):
+        """用 @ctx.hook('before_event') 注册回调，优先级数字小的先执行。"""
+
+        def decorator(func):
+            self.register_hook(hook_name, func, priority=priority)
+            return func
+
+        return decorator
+
+    def register_hook(self, hook_name, callback, *, priority=100):
+        """直接注册已有的函数或实例方法。"""
+        self._hooks.register(hook_name, callback, owner=self.name, priority=priority)
+
+    async def emit(self, hook_name, *args, **kwargs):
+        """依次广播，忽略回调的返回值。"""
+        await self._hooks.emit(hook_name, *args, **kwargs)
+
+    async def pipeline(self, hook_name, data):
+        """依次传递回调的返回值，遇到 None 时终止。"""
+        return await self._hooks.pipeline(hook_name, data)
 
     # ---------- 路径 ----------
 

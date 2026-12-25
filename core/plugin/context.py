@@ -2,18 +2,19 @@
 
 from core.base.context import BaseContext
 from core.base.logger import PLUGIN
+from core.module.hook import get_hook_manager
 
 # 当前正在加载的插件上下文 (由 PluginManager 在加载期间赋值)
 ctx = None
 
 
 class PluginContext(BaseContext):
-    """插件上下文 — 继承 BaseContext, 无额外方法"""
+    """插件上下文，注册 Hook 时由框架记录当前插件和文件的身份。"""
 
     __slots__ = ()
 
     def __init__(self, name, plugin_dir):
-        super().__init__(name, plugin_dir, PLUGIN)
+        super().__init__(name, plugin_dir, PLUGIN, get_hook_manager())
 
     @property
     def plugin_dir(self):

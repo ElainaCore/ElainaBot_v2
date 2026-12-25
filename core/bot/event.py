@@ -703,13 +703,28 @@ class EventHandlerMixin:
                         report_error(FRAMEWORK, '记录单聊 OpenID', e, context={'appid': appid})
                 event.user_id, event.union_openid, _ = IdentityHelper.swap_ids(event.raw_user_id, event.union_openid, True)
 
-        # 模块可接管或转换事件；返回 None 表示已经处理，不再进入内置分发。
-        if self._hook_manager.has('before_event'):
-            event = await self._hook_manager.pipeline('before_event', event)
-            if event is None:
-                return
-            if event.appid != appid:
-                raise ValueError('before_event hook must preserve appid')
+        hooks = self._hook_manager
+        try:
+            if hooks.has('before_event'):
+                # 仅在管道放行且校验通过后替换，拦截时后置钩子仍能收到原事件。
+                prepared = await hooks.pipeline('before_event', event)
+                if prepared is None:
+                    return
+                if prepared.appid != appid:
+                    raise ValueError('before_event hook must preserve appid')
+                event = prepared
+            await self._process_event(bot, event, interaction)
+        finally:
+            if hooks.has('after_event'):
+                # 即使提前拦截，也不让后置回调延迟原始按钮的应答。
+                if interaction is not None:
+                    interaction.finish_dispatch()
+                # 原地改写 appid 不能让其他机器人的订阅者收到本次事件。
+                event.appid = appid
+                await hooks.emit('after_event', event)
+
+    async def _process_event(self, bot, event, interaction):
+        appid = event.appid
         et = event.event_type
 
         # 生命周期事件
@@ -727,7 +742,6 @@ class EventHandlerMixin:
                         context={'appid': appid, 'event_type': et, 'user_id': event.user_id},
                     )
             return
-
 
         # 静默事件
         if et in SILENT_TYPES:

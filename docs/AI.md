@@ -8,7 +8,8 @@
 | --- | --- | --- |
 | 指令、消息回复、按钮、群管理、Web 面板 | `plugins/<name>/main.py` | 导入时执行 `@handler` 等装饰器 |
 | 单个简单指令，明确要求独立文件 | `plugins/alone/<name>.py` | 与其他独立文件共用 `alone/data/` |
-| 多插件共享服务、长期连接、全局事件转换、订阅群或连接状态 | `modules/<name>/main.py` | `setup(ctx)` 注册回调并返回服务实例 |
+| 事件前后处理、观察消息发送 | 插件或模块 | `@ctx.hook(...)`，插件可限定可用机器人 |
+| 多插件共享服务、长期连接、订阅群或连接状态 | `modules/<name>/main.py` | `setup(ctx)` 注册回调并返回服务实例 |
 | 后台服务加聊天入口 | 模块和插件各一个目录 | 插件按模块目录名动态取实例，处理服务未启用的情形 |
 
 编写前先确定触发词或事件、支持的会话、谁有权操作、输入输出、持久化范围和失败行为。按用户需要选最小实现。修改已有功能时沿用目标目录的配置与命令，避免破坏旧数据。新建目录建议用小写英文和下划线。
@@ -202,6 +203,8 @@ async def query_arrivals(event, match):
 
 ### 事件 Hook
 
+插件和模块支持相同的 `ctx.hook()`、`ctx.register_hook()`、`ctx.emit()` 和 `ctx.pipeline()`。插件在文件顶部写 `from core.plugin.context import ctx`，直接在顶层声明回调。插件钩子受可用机器人设置限制，卸载和热重载时自动清理。模块在 `setup(ctx)` 中注册。同一个回调只注册一次。
+
 **独立模块入口 · `modules/hello_alias/main.py`**。只转换 QQ 单聊指令，所有分支都放行，供后面的插件匹配。
 
 ```python
@@ -215,6 +218,7 @@ async def setup(ctx):
 
 - `ctx.register_hook(name, callback, priority=100)` 等价于装饰器注册。Hook 的优先级数字**小的先执行**。管道中返回数据继续，返回 `None` 终止。异常通常记录后继续，不能依靠抛异常拦截。
 - `before_event` 在去重和身份转换之后、内置处理及插件匹配之前执行。保留原 `appid`。此时不要假设 `event.sender` 已绑定。接管自定义事件时，拿到 `bot` 后可 `await app.plugin_manager.dispatch(event, bot.sender, explicit_only=True, wait_handlers=True)`，随后返回 `None` 避免重复分发。插件用 `event_types=['自定义事件名']` 订阅。
+- `after_event` 在事件处理结束后广播一次，回调接收 `event`，忽略返回值。前置拦截、未匹配和异常退出也会触发，`event.raw` 可能已释放。
 - 普通回复的 `before_send` 收到含 `appid/event/endpoint/payload/content` 的字典，修改 `payload` 后返回字典，`None` 拦截发送。`after_send` 是成功广播，回调返回值无效。`send_failed` 是失败管道，传入 `data/code/message/endpoint/event/appid`，主动推送时 `event` 可空。仅补救成功才返回 `None`。主动和流式消息不保证经过普通回复的全部 Hook。
 
 ### 独立订阅

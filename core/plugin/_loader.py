@@ -91,20 +91,26 @@ def _read_plugin_meta(module):
     return {k: str(v) for k, v in raw.items() if k in allowed and v}
 
 
-def _sub_key(func, plugin_name, prefix):
-    """从 handler 函数的 __module__ 提取子模块禁用 key (如 system/app/stats)"""
-    mod = getattr(func, '__module__', '') or ''
-    if mod.startswith(prefix):
-        return f'{plugin_name}/{mod[len(prefix):].replace(".", "/")}'
-    return ''
-
-
 class _LoaderMixin:
     """插件加载/卸载/导入逻辑"""
 
     def is_load_disabled(self, name):
         entry = self._find_large_entry(os.path.join(self._dir, name))
         return name in self._disabled_plugins or bool(entry and f'{name}/{os.path.basename(entry)[:-3]}' in self._disabled_plugins)
+
+    def is_callback_disabled(self, name, callback, file_name=''):
+        """普通插件按文件判断，包式插件还需识别入口导入的子模块。"""
+        if not self._disabled_plugins:
+            return False
+        if name in self._disabled_plugins:
+            return True
+        if not file_name:
+            module = getattr(callback, '__module__', '') or ''
+            prefix = f'plugins.{name}.'
+            if not module.startswith(prefix):
+                return False
+            file_name = module[len(prefix):].replace('.', '/')
+        return f'{name}/{file_name}' in self._disabled_plugins
 
     async def load_all(self):
         if not os.path.isdir(self._dir):
@@ -213,7 +219,8 @@ class _LoaderMixin:
                 if strict and (strict_files is None or fname in strict_files):
                     _clear_pending()
                     raise
-        error = '未注册任何处理器 (可能存在导入错误)' if not all_h and py_files else ''
+        # 只注册 Hook 的插件没有消息处理器，按文件是否成功导入判断加载结果。
+        error = '未成功导入任何插件文件' if first_module is None and py_files else ''
         plugin = _finalize_plugin(
             name,
             plugin_dir,
@@ -239,9 +246,8 @@ class _LoaderMixin:
             module = self._import_plugin(name, plugin_dir, entry)
         h, lo, ul, ic = _collect_pending()
         # 过滤禁用子模块
-        prefix = f'plugins.{name}.'
-        h = [x for x in h if _sub_key(x['func'], name, prefix) not in self._disabled_plugins]
-        ic = [x for x in ic if _sub_key(x['func'], name, prefix) not in self._disabled_plugins]
+        h = [x for x in h if not self.is_callback_disabled(name, x['func'])]
+        ic = [x for x in ic if not self.is_callback_disabled(name, x['func'])]
         plugin = _finalize_plugin(name, plugin_dir, module, plugin_ctx, h, lo, ul, ic, start, is_large=True)
         await _run_load_hooks(self, plugin, strict)
         self._plugins[name] = plugin
