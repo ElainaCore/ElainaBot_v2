@@ -142,17 +142,18 @@ class StatisticsService(DailyScanService):
         log.info(f'已启动 [每日 {self._schedule_hour:02d}:{self._schedule_minute:02d}]')
 
     async def _startup_catchup(self):
-        """启动时补算尚保留的历史库。昨日数据等今天的定时点后再结算。"""
+        """启动时清理旧表，启用统计时再补算尚保留的历史库。"""
         await asyncio.sleep(8)  # 等待其他服务就绪
-        if self._enabled():
-            await self._aggregate_pending(datetime.now())
+        await self._aggregate_pending(datetime.now(), cleanup_only=not self._enabled())
 
-    async def _aggregate_pending(self, now):
+    async def _aggregate_pending(self, now, *, cleanup_only=False):
         for appid in self.list_appids():
             try:
-                await asyncio.get_running_loop().run_in_executor(DAILY_SCAN_EXECUTOR, self._upgrade, appid)
+                await asyncio.get_running_loop().run_in_executor(DAILY_SCAN_EXECUTOR, self._upgrade, appid, cleanup_only)
             except sqlite3.Error as exc:
-                log.warning(f'[{appid}] 年度统计迁移失败，将在下次日结重试: {exc}')
+                log.warning(f'[{appid}] 年度统计迁移失败，将在下次启动或日结时重试: {exc}')
+        if cleanup_only:
+            return
         days_back = 1 if now >= self._scheduled_time(now) else 2
         latest = (now.date() - timedelta(days=days_back)).isoformat()
         pending = await asyncio.get_running_loop().run_in_executor(SQLITE_EXECUTOR, self._pending_dates, latest)
@@ -206,11 +207,14 @@ class StatisticsService(DailyScanService):
     def _stats_db_path(self, appid):
         return os.path.join(self._log_dir, appid, 'statistics.db')
 
-    def _upgrade(self, appid):
+    def _upgrade(self, appid, cleanup_only=False):
         path = self._stats_db_path(appid)
         if os.path.isfile(path):
             with contextlib.closing(sqlite3.connect(path, timeout=30)) as db:
-                self._prepare(db)
+                if cleanup_only:
+                    annual_stats.drop_legacy_bot_commands(db)
+                else:
+                    self._prepare(db)
 
     def _prepare(self, db):
         # 大机器人日结可能溢出 SQLite 页缓存，WAL 让报告继续读取上一次已提交的快照。
@@ -284,7 +288,7 @@ class StatisticsService(DailyScanService):
                         "amount INTEGER, PRIMARY KEY(kind,owner,metric,item)) WITHOUT ROWID")
             counts = Counter()
             hours = Counter()
-            anonymous = Counter()
+            day_commands = 0
             row_count = 0
             # 新日志按分发命中的处理器名统计，包括无斜杠指令和没有发出回复的指令。
             legacy = 'command_tracked=0' if 'command_tracked' in columns else '1'
@@ -294,8 +298,8 @@ class StatisticsService(DailyScanService):
             for uid, gid, ts, content in cur:
                 row_count += 1
                 cmd = _legacy_command(content)
-                if cmd and not uid:
-                    anonymous[cmd] += 1
+                if cmd:
+                    day_commands += 1
                 if ts and len(ts) == 8 and ts[:2].isdigit() and int(ts[:2]) < 24:
                     hours[ts[:2]] += 1
                     if uid:
@@ -334,10 +338,9 @@ class StatisticsService(DailyScanService):
                         _flush_deltas(dst, counts)
             if src.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='received_commands'").fetchone():
                 for uid, gid, cmd, uses in src.execute('SELECT user_id, group_id, command, uses FROM received_commands'):
+                    day_commands += uses
                     if uid:
                         counts['user', uid, 'commands', cmd] += uses
-                    else:
-                        anonymous[cmd] += uses
                     if gid and gid not in _PRIVATE_GIDS:
                         counts['group', gid, 'commands', cmd] += uses
                     if len(counts) >= _FLUSH_KEYS:
@@ -348,7 +351,7 @@ class StatisticsService(DailyScanService):
                 if expected and expected[0] > row_count:
                     log.warning(f'[{appid}] {date_str} 日志不完整，跳过年度明细回放')
                     return False
-            annual_stats.apply(dst, date_str, row_count, hours, replay, anonymous)
+            annual_stats.apply(dst, date_str, row_count, hours, replay, day_commands)
             if not replay:
                 _apply_totals(dst, 'user', date_str, now)
                 _apply_totals(dst, 'group', date_str, now)

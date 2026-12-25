@@ -26,9 +26,6 @@ _SCHEMA = (
 )
 
 _ACTIVITY_INSERT = 'INSERT OR REPLACE INTO yearly_activity VALUES (?,?,?,?,?,?,?,?,?)'
-_BOT_COMMANDS = """CREATE TABLE bot_command_counts (
-    year INTEGER, command TEXT, month INTEGER, uses INTEGER NOT NULL,
-    PRIMARY KEY(year,command,month)) WITHOUT ROWID"""
 _DAILY_INCREMENT = """INSERT INTO annual_daily(date,interactions,new_users) VALUES (?,?,?)
     ON CONFLICT(date) DO UPDATE SET interactions=interactions+excluded.interactions, new_users=new_users+excluded.new_users"""
 
@@ -63,12 +60,6 @@ def _distribution(db, changes):
 
 def _commands(db, kind, owner, year, month, counts):
     if not counts:
-        return
-    if kind == 'bot':
-        db.executemany(
-            'INSERT INTO bot_command_counts VALUES (?,?,?,?) ON CONFLICT(year,command,month) DO UPDATE SET uses=uses+excluded.uses',
-            ((year, name, month, n) for name, n in counts.items()),
-        )
         return
     key = (kind, owner, year, month)
     previous = db.execute('SELECT counts FROM monthly_commands WHERE kind=? AND owner=? AND year=? AND month=?', key).fetchone()
@@ -126,25 +117,16 @@ def _seed(db, kind, rows):
     _months(db, months)
 
 
-def _index_bot_commands(db, *, migrating):
-    # 旧库中可能有数百万个不同指令词。分批迁移只写用户记录，最后用 SQLite 外部排序一次汇总。
-    # 已完成升级的旧版本直接取其机器人计数，包含无用户 ID 的指令。迁移途中则从已保存的用户行重建。
-    db.execute(_BOT_COMMANDS)
-    db.execute(
-        'INSERT INTO bot_command_counts(year,command,month,uses) '
-        'SELECT m.year,j.key,m.month,SUM(j.value) FROM monthly_commands AS m, json_each(m.counts) AS j '
-        'WHERE m.kind=? GROUP BY m.year,j.key,m.month',
-        ('user' if migrating else 'bot',),
-    )
-    db.execute("DELETE FROM monthly_commands WHERE kind='bot'")
+def drop_legacy_bot_commands(db):
+    """旧表存在时才执行清理。删除成功后无需额外的迁移标记，失败可重试。"""
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='bot_command_counts'").fetchone():
+        db.execute('DROP TABLE IF EXISTS bot_command_counts')
 
 
 def prepare(db):
     """分批迁移，进度与每批同事务。异常退出可以从上一个已提交的主键继续。"""
-    if (
-        db.execute("SELECT 1 FROM sqlite_master WHERE name='bot_command_counts'").fetchone()
-        and not db.execute("SELECT 1 FROM sqlite_master WHERE name='yearly_upgrade'").fetchone()
-    ):
+    drop_legacy_bot_commands(db)
+    if available(db):
         return
     db.execute('PRAGMA temp_store=FILE')
     while True:
@@ -155,13 +137,10 @@ def prepare(db):
             db.execute('CREATE TABLE yearly_upgrade (kind TEXT PRIMARY KEY, cursor TEXT)')
             db.executemany("INSERT INTO yearly_upgrade VALUES (?, '')", [('user',), ('group',)])
         elif not db.execute("SELECT 1 FROM sqlite_master WHERE name='yearly_upgrade'").fetchone():
-            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='bot_command_counts'").fetchone():
-                _index_bot_commands(db, migrating=False)
             db.commit()
             return
         progress = db.execute('SELECT kind,cursor FROM yearly_upgrade LIMIT 1').fetchone()
         if not progress:
-            _index_bot_commands(db, migrating=True)
             db.execute('DROP TABLE yearly_upgrade')
             db.commit()
             return
@@ -196,7 +175,7 @@ def _merge(details, key, counts):
     details[key] = dict(merged)
 
 
-def apply(db, day, interactions, bot_hours, replay, anonymous):
+def apply(db, day, interactions, bot_hours, replay, day_commands):
     """deltas 按实体主键读取，内存只保留当前实体。回放旧日志只补未保存的维度。"""
     stamp = date.fromisoformat(day)
     year, month = stamp.year, stamp.month
@@ -204,8 +183,6 @@ def apply(db, day, interactions, bot_hours, replay, anonymous):
     monthly = defaultdict(lambda: [0, 0])
     newcomers = Counter()
     changes = Counter()
-    bot_commands = anonymous.copy()
-    day_commands = anonymous.total()
     private = replies = 0
     rows = db.execute('SELECT kind,owner,metric,item,amount FROM deltas ORDER BY kind,owner,metric,item')
     for (kind, owner), values in groupby(rows, lambda r: r[:2]):
@@ -238,10 +215,7 @@ def apply(db, day, interactions, bot_hours, replay, anonymous):
         if amount and not (replay and details.get('seeded_commands')):
             _increment(details, 'command_days', 1)
             _commands(db, kind, owner, year, month, metrics['commands'])
-            if kind == 'user':
-                bot_commands.update(metrics['commands'])
         if kind == 'user':
-            day_commands += sum(metrics['commands'].values())
             private += metrics['private'].get('', 0)
             replies += metrics['replies'].get('', 0)
             if amount and not (replay and details.get('seeded_chat')):
@@ -265,7 +239,6 @@ def apply(db, day, interactions, bot_hours, replay, anonymous):
                     details['first_command'] = candidate[8:]
             _increment(details, 'replies', metrics['replies'].get('', 0))
         db.execute(_ACTIVITY_INSERT, (*key, messages, active, first, last, mask, _dump(details)))
-    _commands(db, 'bot', '', year, month, bot_commands)
     _months(db, monthly)
     _distribution(db, changes)
     db.executemany(_DAILY_INCREMENT, ((d, 0, count) for d, count in newcomers.items()))
@@ -290,22 +263,6 @@ def available(db):
 
 
 def _read_commands(db, kind, owner, year):
-    if kind == 'bot' and db.execute("SELECT 1 FROM sqlite_master WHERE name='bot_command_counts'").fetchone():
-        # 排名有界，全部次数独立汇总，历史长尾保存在按名称索引的明细表。
-        counts = dict(
-            db.execute(
-                'SELECT command,SUM(uses) AS n FROM bot_command_counts WHERE year=? GROUP BY command ORDER BY n DESC,command LIMIT 1000',
-                (year,),
-            )
-        )
-        total = db.execute('SELECT COALESCE(SUM(uses),0) FROM bot_command_counts WHERE year=?', (year,)).fetchone()[0]
-        months = defaultdict(dict)
-        for name, month, n in db.execute(
-            'SELECT command,month,uses FROM bot_command_counts WHERE year=? AND command IN (SELECT value FROM json_each(?)) AND month>0',
-            (year, _dump(list(counts))),
-        ):
-            months[month][name] = n
-        return dict(command_stats=counts, command_total=total, top_commands=list(counts.items())[:10], monthly_commands=dict(months))
     rows = db.execute('SELECT month,counts FROM monthly_commands WHERE kind=? AND owner=? AND year=? ORDER BY month', (kind, owner, year))
     counts = Counter()
     monthly = {}
@@ -358,21 +315,25 @@ def bot(db, year):
     monthly = dict(db.execute('SELECT month,users FROM monthly_activity WHERE month BETWEEN ? AND ? ORDER BY month', (f'{year}-01', f'{year}-12')))
     for row in daily:
         monthly.setdefault(row[0][:7], 0)
-    result = _read_commands(db, 'bot', '', year)
+    daily_commands = {r[0]: r[5] for r in daily if r[5] is not None}
     active = dict(db.execute('SELECT kind,SUM(entities) FROM yearly_distribution WHERE year=? GROUP BY kind', (year,)))
-    result.update(
+    return dict(
+        command_total=sum(daily_commands.values()),
+        # 保留旧接口字段，机器人年报仅使用日结总数。
+        command_stats={},
+        top_commands=[],
+        monthly_commands={},
         active_users=active.get('user', 0),
         active_groups=active.get('group', 0),
         monthly_users=monthly,
         average_monthly_users=round(sum(monthly.values()) / len(monthly), 1),
         new_users=sum(r[2] for r in daily),
         daily_interactions={r[0]: r[1] for r in daily},
-        daily_commands={r[0]: r[5] for r in daily if r[5] is not None},
+        daily_commands=daily_commands,
         hours=dict(hours),
         detailed_days=sum(r[4] for r in daily),
         last_day=daily[-1][0],
     )
-    return result
 
 
 def read(db, kind, owner, year):
