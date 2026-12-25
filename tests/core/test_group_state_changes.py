@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from core.base.logger import now_str
 from core.bot.event import EventHandlerMixin
 from core.message.event import (
     GROUP_BOT_PERMISSION_CHANGE,
@@ -137,6 +138,86 @@ async def test_concurrent_permission_deltas_survive(bot):
     ))
     state = await bot.sender.get_group_record('g')
     assert {p['permission'] for p in state['admin_permissions']} == {'remove_member', 'at_all_members'}
+
+
+async def test_group_change_notices_match_history_across_pages(bot, monkeypatch):
+    manager = EventHandlerMixin()
+    manager._init_event_state()
+    manager._push_web_log = Mock()
+    monkeypatch.setattr(shared, '_bot_manager', SimpleNamespace(_bots={'app': bot}))
+    await bot.log_service.db_execute("INSERT INTO users (user_id, name) VALUES ('operator', '小花')")
+    cases = [
+        (GROUP_MEMBER_ROLE_CHANGE, dict(member_openid='self', member_role='admin'), '将机器人设为了管理员'),
+        (GROUP_BOT_PERMISSION_CHANGE, dict(changes=[
+            {'permission': 'remove_member', 'enabled': True},
+            {'permission': 'at_all_members', 'enabled': False},
+            {'permission': 'recall_others_message', 'enabled': 'false'},
+        ]), '调整了机器人管理权限：授予「移除成员」、收回「@全体成员」'),
+        (GROUP_MEMBER_ROLE_CHANGE, dict(member_openid='self', previous_member_role='admin', member_role='member'), '撤销了机器人的管理员身份'),
+        (GROUP_BOT_RECV_SCOPE_CHANGE, dict(previous_recv_msg_setting='all', recv_msg_setting='mention_and_context'),
+         '将消息接收范围从「全部消息」改为「@ 消息及上下文」'),
+        (GROUP_BOT_RECV_SCOPE_CHANGE, dict(recv_msg_setting='only_mention'), '将消息接收范围改为「仅 @ 消息」'),
+        (GROUP_BOT_PROACTIVE_MSG_CHANGE, dict(allow_proactive_msg=False), '禁止机器人在本群主动发送消息'),
+    ]
+    live = []
+    for i, (kind, fields, text) in enumerate(cases):
+        payload = frame(kind, **fields) | {'id': f'change-{i}'}
+        await manager._handle_group_state_change(bot, Event.from_websocket('app', payload))
+        _, entry = manager._push_web_log.call_args.args
+        assert entry['user_id'] == ('self' if kind == GROUP_MEMBER_ROLE_CHANGE else 'operator')
+        expected = dict(event_type=kind.lower(), user_id='operator', content=text, event_id=payload['id'])
+        assert entry['group_notice'] == expected
+        live.append(expected | {'timestamp': entry['timestamp']})
+    bot.log_service.add_sync('lifecycle', dict(type='group_join_request', group_id='g', user_id='not-visible'))
+    bot.log_service.add_sync('lifecycle', dict(type='group_member_add', group_id='other', user_id='not-visible'))
+    await bot.log_service._flush_all()
+
+    async def history(**params):
+        body = dict(chat_id='g', appid='app', limit=2, include_raw=False, **params)
+        response = await handlers.handle_get_chat_history(SimpleNamespace(json=AsyncMock(return_value=body)))
+        return json.loads(response.text)['data']
+
+    messages = []
+    cursor = ''
+    for _ in range(3):
+        page = await history(cursor=cursor)
+        messages[:0] = page['messages']
+        cursor = page['next_cursor']
+    assert not cursor and len(messages) == len(live)
+    for row, notice in zip(messages, live, strict=True):
+        assert {key: row[key] for key in notice} == notice
+        assert row['nickname'] == '小花' and not row['raw_message'] and not row['message_id']
+    assert (await history(chat_type='user'))['messages'] == []
+
+
+async def test_missing_operator_and_same_second_history(bot, monkeypatch):
+    monkeypatch.setattr(shared, '_bot_manager', SimpleNamespace(_bots={'app': bot}))
+    row = dict(group_id='g', user_id='self', timestamp=now_str())
+    bot.log_service.add_sync('lifecycle', dict(row, type='group_member_role_change', extra='{"d":{"member_role":"admin"}}'))
+    bot.log_service.add_sync('lifecycle', dict(row, type='group_bot_recv_scope_change', extra='invalid'))
+    bot.log_service.add_sync('lifecycle', dict(row, type='group_member_del'))
+    bot.log_service.add_sync('message', dict(row, message_id='reply', direction='receive', content='你好'))
+    await bot.log_service._flush_all()
+
+    async def page(**params):
+        body = dict(chat_id='g', appid='app', **params)
+        response = await handlers.handle_get_chat_history(SimpleNamespace(json=AsyncMock(return_value=body)))
+        return json.loads(response.text)['data']
+
+    full = await page()
+    assert full['last_msg_id'] == 'reply'
+    messages = full['messages']
+    assert len(messages) == 4
+    role, scope, member = [item for item in messages if item.get('event_type')]
+    assert role['user_id'] == '' and role['content'] == '将机器人设为了管理员'
+    assert scope['content'] == '调整了消息接收范围'
+    assert member['event_type'] == 'member_remove' and member['user_id'] == 'self'
+    cursor, ids = '', []
+    for _ in messages:
+        part = await page(limit=1, cursor=cursor)
+        ids.insert(0, part['messages'][0]['id'])
+        cursor = part['next_cursor']
+    assert not cursor and ids == [item['id'] for item in messages]
 
 
 async def test_announcement_pages_and_errors(bot, monkeypatch):

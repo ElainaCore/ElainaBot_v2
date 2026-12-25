@@ -1,0 +1,113 @@
+"""在消息记录顶部继续向上翻页，保持可见消息的位置。"""
+
+import asyncio
+import sys
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import pytest
+
+pytestmark = pytest.mark.e2e
+
+
+async def test_scroll_to_older_messages(e2e_client, auth_cookies):
+    playwright = pytest.importorskip('playwright.async_api')
+    origin = str(e2e_client.make_url('/'))
+    requests, errors = [], []
+    release = asyncio.Event()
+    short = False
+
+    async def respond(route):
+        url = urlsplit(route.request.url)
+        if url.netloc != urlsplit(origin).netloc:
+            return await route.abort()
+        if not url.path.startswith('/api/'):
+            return await route.continue_()
+        data = {
+            '/api/bots': {'bots': [{'appid': 'bot', 'name': '伊蕾娜'}]},
+            '/api/message/chats': {'chats': [{'appid': 'bot', 'chat_id': 'group', 'group_name': '测试群'}], 'total': 1},
+        }.get(url.path, {})
+        if url.path == '/api/message/history':
+            cursor = route.request.post_data_json.get('cursor', '')
+            requests.append(cursor)
+            if cursor == 'older':
+                await release.wait()
+            if cursor == 'oldest' and requests.count('oldest') == 1:
+                return await route.fulfill(status=503, json={'message': '暂时不可用'})
+            start = {'': 120, 'older': 60, 'oldest': 0}[cursor]
+            messages = [
+                dict(id=i, appid='bot', user_id='u', nickname='小花', message_id=f'm{i}', content=f'消息 {i}',
+                     timestamp=f'2026-12-25 13:{i // 60:02d}:{i % 60:02d}')
+                for i in range(start, start + (1 if short else 60))
+            ]
+            data = dict(messages=messages, has_more=start > 0, next_cursor={120: 'older', 60: 'oldest', 0: ''}[start])
+        await route.fulfill(json={'success': True, 'data': data})
+
+    async with playwright.async_playwright() as engine:
+        channel = None
+        if not Path(engine.chromium.executable_path).exists():
+            if sys.platform != 'win32':
+                pytest.skip('Playwright Chromium 未安装')
+            channel = 'msedge'
+        browser = await engine.chromium.launch(channel=channel)
+        try:
+            page = await browser.new_page(base_url=origin, has_touch=True)
+            page.set_default_timeout(6000)
+            page.on('pageerror', lambda exc: errors.append(str(exc)))
+            await page.context.add_cookies([{'name': name, 'value': value, 'url': origin} for name, value in auth_cookies.items()])
+            await page.route('**/*', respond)
+            await page.route_web_socket('**/ws/panel', lambda socket: None)
+            await page.goto('/web/messages')
+            await page.locator('.chat-select').first.click()
+            body = page.locator('.history-body')
+            await body.get_by_text('消息 179', exact=True).wait_for()
+            await body.hover()
+            await body.evaluate('el => el.scrollTop = 0')
+            first = body.locator('[data-timeline-key="bot:m120"] .message-row')
+            await first.wait_for()
+            assert await body.locator('.history-start button').count() == 0
+            assert requests == ['']
+            before = (await first.bounding_box())['y']
+            await page.mouse.wheel(0, -120)
+            await body.get_by_text('正在加载更早消息…').wait_for()
+            await page.mouse.wheel(0, -120)
+            release.set()
+            await body.get_by_text('消息 119', exact=True).wait_for()
+            await page.wait_for_function("() => document.querySelector('.history-body').scrollTop > 1000")
+            # 等待触顶回弹结束，避免只验证恢复位置后的第一帧。
+            await page.wait_for_timeout(450)
+            assert abs((await first.bounding_box())['y'] - before) < 2
+            assert requests == ['', 'older']
+
+            await body.evaluate('el => el.scrollTop = 0')
+            await body.get_by_text('消息 60', exact=True).wait_for()
+            await body.press('PageUp')
+            await body.get_by_text('继续上滑重试', exact=False).wait_for()
+            await body.press('ArrowUp')
+            await body.get_by_text('消息 59', exact=True).wait_for()
+            await body.evaluate('el => el.scrollTop = 0')
+            await body.get_by_text('没有更早的消息了').wait_for()
+            await body.press('PageUp')
+            assert requests == ['', 'older', 'oldest', 'oldest']
+
+            # 短列表没有可滚动的距离，必须能通过触摸手势继续加载。
+            short = True
+            requests.clear()
+            await page.set_viewport_size({'width': 375, 'height': 800})
+            await page.reload()
+            await page.locator('.chat-select').first.click()
+            await first.wait_for()
+            assert await body.evaluate('el => el.scrollHeight === el.clientHeight')
+            assert requests == ['']
+            await body.dispatch_event('touchstart', {'touches': [{'identifier': 1, 'clientX': 100, 'clientY': 150}]})
+            await body.dispatch_event('touchmove', {'touches': [{'identifier': 1, 'clientX': 100, 'clientY': 160}]})
+            assert requests == ['']
+            for y in (205, 230, 260):
+                await body.dispatch_event('touchmove', {'touches': [{'identifier': 1, 'clientX': 100, 'clientY': y}]})
+            await body.dispatch_event('touchend', {'touches': []})
+            await body.get_by_text('消息 60', exact=True).wait_for()
+            assert requests == ['', 'older']
+            assert not errors
+        finally:
+            release.set()
+            await browser.close()

@@ -197,6 +197,35 @@ async def test_selected_offline_bot_never_uses_online_sender(api_client, auth_co
     sender.send_to_user.assert_awaited_once()
 
 
+async def test_group_member_nicknames(api_client, auth_cookies, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+    from types import SimpleNamespace
+
+    def query_data(sql, params):
+        with closing(sqlite3.connect(':memory:')) as db:
+            db.row_factory = sqlite3.Row
+            db.executescript("""
+                CREATE TABLE users (user_id TEXT PRIMARY KEY, name TEXT);
+                CREATE TABLE group_members (group_id TEXT, user_id TEXT, extra TEXT);
+                INSERT INTO users VALUES ('a', '小花'), ('b', ' ');
+                INSERT INTO group_members VALUES
+                    ('g', 'a', '{"username":"旧昵称"}'),
+                    ('g', 'b', '{"username":"小白","union_openid":"private"}'),
+                    ('g', 'c', 'invalid'), ('other', 'd', '');
+            """)
+            return [dict(row) for row in db.execute(sql, params)]
+
+    bot = SimpleNamespace(appid='bot', log_service=SimpleNamespace(query_data=query_data))
+    monkeypatch.setattr('web.tools._message.shared._bot_manager', SimpleNamespace(_bots={'bot': bot}))
+    resp = await api_client.post('/api/message/group-members', json={'group_id': 'g', 'appid': 'bot'}, cookies=auth_cookies)
+    assert (await resp.json())['data']['members'] == [
+        {'appid': 'bot', 'user_id': 'a', 'nickname': '小花'},
+        {'appid': 'bot', 'user_id': 'b', 'nickname': '小白'},
+        {'appid': 'bot', 'user_id': 'c', 'nickname': ''},
+    ]
+
+
 def test_nickname_search_only_looks_up_ids_in_selected_chats(tmp_path, monkeypatch):
     import sqlite3
     from contextlib import closing

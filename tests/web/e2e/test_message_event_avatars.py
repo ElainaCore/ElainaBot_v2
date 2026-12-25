@@ -89,6 +89,25 @@ async def test_group_event_avatars(e2e_client, auth_cookies):
             assert await rows.nth(4).get_by_role('button').is_disabled()
             assert await page.locator('.event-notice').evaluate_all('nodes => nodes.every(n => n.scrollWidth <= n.clientWidth + 1)')
 
+            scope = '将消息接收范围从「@ 消息及上下文」改为「仅 @ 消息」'
+            history[:] = [dict(user, id='lc_3', event_type='group_bot_recv_scope_change', event_id='scope', content=scope)]
+            await page.reload()
+            await page.locator('.chat-select').first.click()
+            notices = rows.locator('.group-change')
+            await notices.get_by_text(scope, exact=True).wait_for()
+            change = dict(event_type='group_member_role_change', event_id='role', user_id=user['user_id'], content='将机器人设为了管理员')
+            state = dict(bot_member_role='admin', is_admin=True)
+            live = dict(user, type=change['event_type'], user_id='bot-self', log_type='lifecycle', group_state=state, group_notice=change)
+            for gid in ('other', 'group', 'group'):
+                sockets[-1].send(json.dumps({'type': 'new_log', 'data': dict(live, group_id=gid)}))
+            grant = notices.filter(has_text=change['content'])
+            assert await grant.locator('img').get_attribute('src') == avatar
+            assert await notices.count() == 2
+            assert await notices.evaluate_all('nodes => nodes.every(n => n.scrollWidth <= n.clientWidth + 1)')
+            await grant.get_by_role('button').click()
+            await page.get_by_text('暂无该用户的群成员记录').wait_for()
+            assert queries[-1] == {'user_id': user['user_id'], 'appid': 'bot'}
+
             await page.goto('/web/logs')
             assert await page.locator('.t-uid img').get_attribute('src') == avatar
             await page.get_by_role('button', name='事件', exact=True).click()
