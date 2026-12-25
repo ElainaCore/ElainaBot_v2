@@ -122,12 +122,14 @@ class TestDedupTTL:
 async def test_c2c_message_index_dedup_is_scoped_to_sender(monkeypatch):
     monkeypatch.setattr('core.bot.event.cfg', SimpleNamespace(get_bot_setting=lambda *_: True))
     pipeline = AsyncMock(return_value=None)
+    emit = AsyncMock()
     handler = EventHandlerMixin()
     handler.get_bot = lambda _: object()
     handler._hook_manager = SimpleNamespace(
         group_lifecycle=SimpleNamespace(prepare=lambda *_, **__: None, wait=AsyncMock()),
         has=lambda _: True,
         pipeline=pipeline,
+        emit=emit,
     )
     handler._init_event_state()
 
@@ -143,6 +145,7 @@ async def test_c2c_message_index_dedup_is_scoped_to_sender(monkeypatch):
         }))
 
     assert [call.args[1].raw_user_id for call in pipeline.await_args_list] == ['user-1', 'user-2']
+    assert [call.args for call in emit.await_args_list] == [('after_event', call.args[1]) for call in pipeline.await_args_list]
 
 
 def test_sharded_multi_id_matches_exact_ttl_reference(monkeypatch):

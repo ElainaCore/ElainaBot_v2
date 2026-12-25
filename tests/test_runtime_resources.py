@@ -21,6 +21,7 @@ from core.base import console, logger
 from core.base.config import cfg
 from core.bot import event as bot_event
 from core.message._http import _error_details
+from core.message.event import GUILD_UPDATE, Event
 from core.message.sender import MessageSender
 from core.module.manager import ModuleManager
 from core.plugin import web_pages
@@ -87,6 +88,120 @@ async def test_reload_and_shutdown_release_callbacks(tmp_path, app, filename):
     assert not app.plugin_manager.handler_count
     assert hooks._get_sorted('probe')[0][2] is framework
     assert cfg._callbacks['probe'] == [(framework, None)]
+
+
+@pytest.mark.parametrize('filename', ['main.py', 'watch.py'])
+async def test_plugin_context_hooks_follow_binding_reload_and_unload(tmp_path, app, filename):
+    directory = tmp_path / 'plugins' / 'watcher'
+    directory.mkdir(parents=True)
+    (directory / filename).write_text("""
+from core.plugin.context import ctx
+seen = []
+
+@ctx.hook('before_event', priority=10)
+def prepare(event):
+    seen.append(('before', event.appid))
+    if event.content != 'block':
+        return event
+
+@ctx.hook('after_event')
+async def done(event):
+    seen.append(('after', event.appid))
+""", encoding='utf-8')
+    manager = app.plugin_manager
+    manager.set_plugin_bots({'watcher': ['first'], 'watcher/watch': ['second']})
+    allowed = 'first' if filename == 'main.py' else 'second'
+    bot = SimpleNamespace(log_service=Mock(), name='demo')
+    app.get_bot = lambda _: bot
+    try:
+        assert await manager.reload('watcher', strict=True)
+        info = manager.plugins['watcher']
+        assert not info.handlers and not info.error
+        assert info.module.prepare is not None and info.module.done is not None
+        for appid in ('first', 'second'):
+            await app._on_event(Event.from_websocket(appid, {'t': GUILD_UPDATE}))
+        assert info.module.seen == [('before', allowed), ('after', allowed)]
+
+        manager.set_plugin_bots({'watcher': ['third']})
+        blocked = Event.from_websocket('third', {'t': GUILD_UPDATE})
+        blocked.content = 'block'
+        await app._on_event(blocked)
+        assert bot.log_service.add_sync.call_count == 2
+        assert info.module.seen[-2:] == [('before', 'third'), ('after', 'third')]
+        manager.disable_plugin('watcher')
+        await app._on_event(blocked)
+        assert len(info.module.seen) == 4
+        manager.enable_plugin('watcher')
+        await app._on_event(blocked)
+        assert len(info.module.seen) == 6
+        assert await manager.reload('watcher', strict=True)
+        await app._on_event(blocked)
+        assert len(info.module.seen) == 6
+        assert manager.plugins['watcher'].module.seen == [('before', 'third'), ('after', 'third')]
+    finally:
+        await manager.unload('watcher')
+    assert not app.hook_manager.has('before_event') and not app.hook_manager.has('after_event')
+
+
+async def test_plugin_module_shared_hooks_and_independent_cleanup(tmp_path, app):
+    for root in ('plugins', 'modules'):
+        (tmp_path / root / 'same').mkdir(parents=True)
+    (tmp_path / 'modules/same/main.py').write_text("""
+def setup(ctx):
+    ctx.register_hook('probe', lambda value: value + 'M')
+""", encoding='utf-8')
+    (tmp_path / 'plugins/same/main.py').write_text("""
+from core.plugin.context import ctx
+@ctx.hook('probe', priority=20)
+async def change(value):
+    return value + 'P'
+seen = []
+ctx.register_hook('record', seen.append)
+""", encoding='utf-8')
+    modules = ModuleManager(tmp_path / 'modules', app.hook_manager)
+    modules.discover()
+    assert await modules.enable('same')
+    try:
+        assert await app.plugin_manager.reload('same', strict=True)
+        plugin = app.plugin_manager.plugins['same']
+        assert await plugin.ctx.pipeline('probe', '') == 'PM'
+        await plugin.ctx.emit('record', 'ok')
+        assert plugin.module.seen == ['ok']
+        assert await modules.disable('same')
+        assert await plugin.ctx.pipeline('probe', '') == 'P'
+    finally:
+        await modules.shutdown()
+        await app.plugin_manager.unload('same')
+    assert not app.hook_manager.has('probe') and not app.hook_manager.has('record')
+
+
+async def test_plugin_hook_respects_disabled_submodule_and_import_failure(tmp_path, app):
+    directory = tmp_path / 'plugins' / 'hook_package'
+    directory.mkdir(parents=True)
+    entry = directory / 'main.py'
+    entry.write_text('from . import observer\n', encoding='utf-8')
+    (directory / 'observer.py').write_text("""
+from core.plugin.context import ctx
+@ctx.hook('probe')
+def observe(items):
+    items.append(1)
+""", encoding='utf-8')
+    manager = app.plugin_manager
+    manager.disable_plugin('hook_package/observer')
+    try:
+        assert await manager.reload(directory.name, strict=True)
+        items = []
+        await app.hook_manager.emit('probe', items)
+        assert items == []
+        manager.enable_plugin('hook_package/observer')
+        await app.hook_manager.emit('probe', items)
+        assert items == [1]
+        entry.write_text("from . import observer\nraise ValueError('broken')\n", encoding='utf-8')
+        with pytest.raises(ValueError, match='broken'):
+            await manager.reload(directory.name, strict=True)
+        assert not app.hook_manager.has('probe')
+    finally:
+        await manager.unload(directory.name)
 
 
 async def test_failed_file_does_not_leak_or_remove_siblings(tmp_path, app):
