@@ -109,6 +109,17 @@ const announcementsVisible = ref(false)
 const roleNames = { owner: '群主', admin: '管理员', member: '群成员' }
 const receiveScopes = { all: '全部消息', only_mention: '仅 @ 机器人', mention_and_context: '@ 机器人及上下文' }
 const permissionNames = { remove_member: '移除成员', recall_others_message: '撤回他人消息', at_all_members: '@全体成员' }
+const groupIdFields = [
+  { key: 'chat_id', label: '群ID' },
+  { key: 'union_group_openid', label: '群互联统一ID' },
+  { key: 'owner_openid', label: '群主ID' },
+  { key: 'owner_union_openid', label: '群主互联统一ID' }
+]
+const detailsBot = computed(() => {
+  const appid = currentAppid()
+  const name = current.value?.bot_name || app.bots.find(bot => String(bot.appid) === appid)?.name
+  return appid && name && name !== appid ? `${appid}：${name}` : name || appid || '全部机器人'
+})
 const currentGroupMembers = computed(() => {
   const count = Number(current.value?.group_member_num)
   return Number.isFinite(count) && count > 0 ? `${count.toLocaleString()} 人` : '人数未知'
@@ -198,7 +209,7 @@ let groupMembersRequest = 0
 
 function maskedOpenid(openid) {
   const value = String(openid || '')
-  return `${value.slice(0, 3)}**${value.slice(-3)}`
+  return value.length < 8 ? '***' : `${value.slice(0, 4)}***${value.slice(-4)}`
 }
 
 async function openGroupMembers(group = current.value) {
@@ -229,7 +240,7 @@ async function openMemberChat(member) {
   chatType.value = 'user'
   await nextTick()
   sendMode.value = 'active'
-  await selectChat({ chat_id: member.user_id, appid: member.appid })
+  await selectChat({ chat_id: member.user_id, appid: member.appid, nickname: member.nickname })
 }
 
 const sendOptionsOpen = ref(false)
@@ -354,9 +365,6 @@ const placeholder = computed(() => {
   return '写下你想发送的消息…'
 })
 const quotedPreview = computed(() => (quotedMsg.value ? buildQuotePreview(quotedMsg.value) : ''))
-const olderBtnLabel = computed(() =>
-  historyCursor.value ? '加载更早消息' : !oldestDate.value || oldestDate.value >= localDate() ? '加载昨日消息' : '加载更早消息'
-)
 
 function localDate() {
   const date = new Date()
@@ -369,6 +377,7 @@ function dateLabel(timestamp) {
   return `${date.slice(0, 4)} 年 ${Number(date.slice(5, 7))} 月 ${Number(date.slice(8, 10))} 日`
 }
 function messageKey(message) {
+  if (message.event_type && message.event_id) return `${message.appid}:${message.event_type}:${message.event_id}`
   return `${message.appid || ''}:${message.message_id || `${message.id}:${message.timestamp}`}`
 }
 function handleResize() {
@@ -582,7 +591,7 @@ function prepareMessage(m) {
     m.nudgeTarget = to_name || (is_you ? '当前机器人' : '群成员')
     m.nudgeVerb = action === '戳一戳' ? '戳了戳' : action
     if (!m.content) m.content = [m.nudgeSender, m.nudgeVerb, m.nudgeTarget].join(' ')
-  } else {
+  } else if (!m.event_type) {
     m._media = parseMessageMedia(m.content, m.source === 'web_panel')
     m._quote = m.reference || parseMessageReference(m)
   }
@@ -924,6 +933,8 @@ function resetConversation() {
   lastMsgId.value = ''
   oldestDate.value = ''
   historyCursor.value = ''
+  historyTouch = null
+  lastTopWheel = -Infinity
   hasMore.value = true
   loadingOlder.value = false
   groupRoles.value = {}
@@ -1103,6 +1114,43 @@ async function selectChat(chat) {
   }
 }
 
+// 到顶后 scroll 可能不再触发。只响应继续向上翻的输入，避免首次渲染、筛选和恢复位置时自动翻页。
+let lastTopWheel = -Infinity
+let historyTouch = null
+
+function onHistoryWheel(event) {
+  if (event.ctrlKey || event.deltaY >= 0 || Math.abs(event.deltaX) > -event.deltaY || event.currentTarget.scrollTop > 1) return
+  // 触控板惯性滚动会连续派发 wheel，短列表和请求失败时也只加载一次。
+  const elapsed = event.timeStamp - lastTopWheel
+  lastTopWheel = event.timeStamp
+  if (elapsed > 180) loadOlder()
+}
+
+function onHistoryTouchStart(event) {
+  historyTouch = event.touches.length === 1 ? event.touches[0] : null
+}
+
+function onHistoryTouchEnd() {
+  historyTouch = null
+}
+
+function onHistoryTouchMove(event) {
+  if (!historyTouch || event.touches.length !== 1) return
+  const touch = event.touches[0]
+  // 向上翻记录时手指向下移动。从到顶处重新计算距离，忽略横划和轻微抖动。
+  const dy = touch.clientY - historyTouch.clientY
+  if (event.currentTarget.scrollTop > 1 || dy < 0) {
+    historyTouch = touch
+  } else if (dy >= 24 && dy > Math.abs(touch.clientX - historyTouch.clientX)) {
+    historyTouch = null
+    loadOlder()
+  }
+}
+
+function onHistoryKey(event) {
+  if (!event.repeat && event.currentTarget.scrollTop <= 1 && ['ArrowUp', 'PageUp'].includes(event.key)) loadOlder()
+}
+
 async function loadOlder() {
   if (loadingOlder.value || historyLoading.value || !hasMore.value || !current.value || !oldestDate.value)
     return
@@ -1132,7 +1180,7 @@ async function loadOlder() {
       page = res.data?.data || {}
       const msgs = page.messages || []
       if (boundary && !pageParams.cursor && String(msgs[msgs.length - 1]?.timestamp || '') < boundary) {
-        olderError.value = '最近的实时消息尚未写入历史，请稍后重试'
+        olderError.value = '最近的实时消息尚未写入历史'
         return
       }
       const seen = shownKeys.value
@@ -1142,7 +1190,7 @@ async function loadOlder() {
     } while (true)
     for (const message of fresh) prepareMessage(message)
     collectMentions(fresh)
-    const anchor = timeline.anchor()
+    const anchor = timeline.anchor(true)
     stickToBottom.value = false
     history.value = [...fresh, ...history.value].sort((a, b) => String(a.timestamp).localeCompare(String(b.timestamp)))
     resolveMessageReferences(history.value)
@@ -1156,6 +1204,7 @@ async function loadOlder() {
     if (apiChatType.value === 'group') fetchGroupRoles(current.value.chat_id, currentAppid())
     await nextTick()
     timeline.restore(anchor, true)
+    if (historyRef.value && historyRef.value.scrollHeight <= historyRef.value.clientHeight) stickToBottom.value = true
   } catch (error) {
     if (selection === _selectId && revision === _historyRevision) olderError.value = error.normalizedMessage || '历史消息加载失败'
   } finally {
@@ -1539,22 +1588,24 @@ function onLifecycleLog(data) {
       }
     }
     if (state.recv_msg_setting && chatType.value === 'full_access') fetchChatsDebounced()
-    return
   }
   if (document.visibilityState !== 'visible') return
   if (apiChatType.value !== 'group' || !matchesCurrentLog(data)) return
-  if (!['group_member_add', 'group_member_del'].includes(data.type)) return
-  const uid = String(data.user_id || '')
+  const notice = data.group_notice
+  if (!notice && !['group_member_add', 'group_member_del'].includes(data.type)) return
+  // 角色变更时 data.user_id 仍用于更新机器人的群身份，通知展示操作人。
+  const uid = String(notice?.user_id ?? data.user_id ?? '')
   queueLiveMessage({
     id: `lc_rt_${Date.now()}_${++liveSerial}`,
     message_id: '',
     user_id: uid,
     appid: data.appid || '',
     nickname: nickCache[uid] || data.nickname || data.username || (uid ? `用户${uid.slice(-6)}` : '未知用户'),
-    content: '',
+    content: notice?.content || '',
     timestamp: data.timestamp || '',
     is_self: false,
-    event_type: data.type === 'group_member_add' ? 'member_add' : 'member_remove'
+    event_id: notice?.event_id || '',
+    event_type: notice?.event_type || (data.type === 'group_member_add' ? 'member_add' : 'member_remove')
   })
 }
 
@@ -2197,8 +2248,17 @@ onUnmounted(() => {
                 <div
                   ref="historyRef"
                   class="history-body"
-                  :aria-busy="historyLoading"
+                  tabindex="0"
+                  role="region"
+                  aria-label="聊天记录"
+                  :aria-busy="historyLoading || loadingOlder"
                   @scroll="onHistoryScroll"
+                  @wheel.passive="onHistoryWheel"
+                  @touchstart.passive="onHistoryTouchStart"
+                  @touchmove.passive="onHistoryTouchMove"
+                  @touchend.passive="onHistoryTouchEnd"
+                  @touchcancel.passive="onHistoryTouchEnd"
+                  @keydown.self="onHistoryKey"
                 >
                   <div class="history-inner">
                     <div v-if="historyLoading" class="history-loading" role="status">
@@ -2211,18 +2271,13 @@ onUnmounted(() => {
                       <button class="secondary-button" @click="selectChat(current)">重新加载</button>
                     </div>
                     <template v-else>
-                      <div v-if="hasMore" class="history-start">
-                        <button :disabled="loadingOlder" class="load-older-button" @click="loadOlder">
-                          <span v-if="loadingOlder" class="load-spinner" />
-                          <SvgIcon v-else name="time" :size="13" />
-                          {{ loadingOlder ? '正在加载…' : olderBtnLabel }}
-                        </button>
-                        <span v-if="olderError" class="older-error" role="alert">
-                          {{ olderError }}，点击重试
-                        </span>
-                      </div>
-                      <div v-else-if="history.length" class="history-start">
-                        <span class="history-start-label">没有更早的消息了</span>
+                      <div v-if="hasMore || history.length" class="history-start" role="status">
+                        <template v-if="loadingOlder">
+                          <span class="load-spinner" aria-hidden="true" />
+                          正在加载更早消息…
+                        </template>
+                        <span v-else-if="olderError" class="older-error">{{ olderError }}，继续上滑重试</span>
+                        <span v-else>{{ hasMore ? '继续上滑加载更早消息' : '没有更早的消息了' }}</span>
                       </div>
                       <div aria-hidden="true" data-timeline-start :style="{ height: timelineWindow.before + 'px' }"></div>
                       <div
@@ -2812,7 +2867,10 @@ onUnmounted(() => {
                   :group="apiChatType === 'group'"
                   :size="60"
                 />
-                <strong>{{ chatDisplayName(current) }}</strong>
+                <strong>
+                  <span>{{ chatDisplayName(current) }}</span>
+                  <span v-if="apiChatType === 'group'" class="details-member-count">（{{ currentGroupMembers }}）</span>
+                </strong>
                 <span>{{ apiChatType === 'group' ? '群聊会话' : '私聊会话' }}</span>
               </div>
               <div v-if="apiChatType === 'group'" class="details-actions">
@@ -2824,10 +2882,24 @@ onUnmounted(() => {
                 查看该用户所在群聊
               </button>
               <dl>
-                <div>
+                <div v-if="apiChatType === 'group'">
+                  <dt>ID</dt>
+                  <dd v-for="field in groupIdFields" :key="field.key" class="details-id">
+                    <div class="details-id-label">
+                      {{ field.label }}
+                      <button v-if="current[field.key]" class="icon-button" :aria-label="'复制' + field.label"
+                        @click="copyValue(current[field.key])">
+                        <SvgIcon name="copy" :size="13" />
+                      </button>
+                      <span v-else class="details-id-missing">未获取</span>
+                    </div>
+                    <code v-if="current[field.key]">{{ current[field.key] }}</code>
+                  </dd>
+                </div>
+                <div v-else>
                   <dt>
-                    会话 ID
-                    <button class="icon-button" aria-label="复制会话 ID" @click="copyValue(current.chat_id)">
+                    用户ID
+                    <button class="icon-button" aria-label="复制用户ID" @click="copyValue(current.chat_id)">
                       <SvgIcon name="copy" :size="13" />
                     </button>
                   </dt>
@@ -2835,42 +2907,7 @@ onUnmounted(() => {
                 </div>
                 <div>
                   <dt>所属机器人</dt>
-                  <dd>{{ current.bot_name || app.currentBot?.name || current.appid || '全部机器人' }}</dd>
-                </div>
-                <div v-if="current.appid">
-                  <dt>AppID</dt>
-                  <dd>{{ current.appid }}</dd>
-                </div>
-                <div v-if="apiChatType === 'group'">
-                  <dt>群成员人数</dt>
-                  <dd>{{ currentGroupMembers }}</dd>
-                </div>
-                <div v-if="apiChatType === 'group' && current.union_group_openid">
-                  <dt>
-                    跨应用群 OpenID
-                    <button class="icon-button" aria-label="复制跨应用群 OpenID" @click="copyValue(current.union_group_openid)">
-                      <SvgIcon name="copy" :size="13" />
-                    </button>
-                  </dt>
-                  <dd>{{ current.union_group_openid }}</dd>
-                </div>
-                <div v-if="apiChatType === 'group' && current.owner_openid">
-                  <dt>
-                    群主 OpenID
-                    <button class="icon-button" aria-label="复制群主 OpenID" @click="copyValue(current.owner_openid)">
-                      <SvgIcon name="copy" :size="13" />
-                    </button>
-                  </dt>
-                  <dd>{{ current.owner_openid }}</dd>
-                </div>
-                <div v-if="apiChatType === 'group' && current.owner_union_openid">
-                  <dt>
-                    群主统一标识
-                    <button class="icon-button" aria-label="复制群主统一标识" @click="copyValue(current.owner_union_openid)">
-                      <SvgIcon name="copy" :size="13" />
-                    </button>
-                  </dt>
-                  <dd>{{ current.owner_union_openid }}</dd>
+                  <dd>{{ detailsBot }}</dd>
                 </div>
                 <div v-if="apiChatType === 'group' && current.group_finger_memo">
                   <dt>群简介</dt>
@@ -2885,19 +2922,19 @@ onUnmounted(() => {
                   <dd>{{ current.group_tags.join('、') }}</dd>
                 </div>
                 <div v-if="apiChatType === 'group'">
-                  <dt>主动消息</dt>
-                  <dd>{{ current.allow_proactive_msg ? '已开启' : '未开启' }}</dd>
-                </div>
-                <div v-if="apiChatType === 'group'">
-                  <dt>机器人身份</dt>
-                  <dd>{{ roleNames[current.bot_member_role] || (botIsGroupAdmin ? '管理员' : '群成员') }}</dd>
-                </div>
-                <div v-if="apiChatType === 'group' && current.recv_msg_setting">
-                  <dt>接收消息范围</dt>
-                  <dd>{{ receiveScopes[current.recv_msg_setting] || current.recv_msg_setting }}</dd>
-                </div>
-                <div v-if="apiChatType === 'group' && current.admin_permissions?.length">
                   <dt>群主授权</dt>
+                  <dd class="permission-row">
+                    <span>机器人身份</span>
+                    <span>{{ roleNames[current.bot_member_role] || (botIsGroupAdmin ? '管理员' : '群成员') }}</span>
+                  </dd>
+                  <dd class="permission-row">
+                    <span>主动消息</span>
+                    <span>{{ current.allow_proactive_msg ? '已开启' : '未开启' }}</span>
+                  </dd>
+                  <dd class="permission-row">
+                    <span>接收消息范围</span>
+                    <span>{{ receiveScopes[current.recv_msg_setting] || current.recv_msg_setting || '未获取' }}</span>
+                  </dd>
                   <dd v-for="item in current.admin_permissions" :key="item.permission" class="permission-row">
                     <span>{{ permissionNames[item.permission] || item.permission }}</span>
                     <span>{{ item.group_authorized ? '已授权' : '未授权' }}</span>
@@ -2905,7 +2942,7 @@ onUnmounted(() => {
                 </div>
                 <div v-if="apiChatType === 'group'">
                   <dt>接入状态</dt>
-                  <dd>
+                  <dd class="access-status">
                     <span class="details-status" :class="{ inactive: current.in_group === false }">
                       <i />
                       {{
@@ -2915,6 +2952,10 @@ onUnmounted(() => {
                             ? '全量接入'
                             : '标准接入'
                       }}
+                    </span>
+                    <span v-if="current.allow_proactive_msg" class="details-status proactive">
+                      <i />
+                      主动接入
                     </span>
                   </dd>
                 </div>
@@ -3093,10 +3134,11 @@ onUnmounted(() => {
           <span v-else>共 {{ groupMembers.length }} 位用户</span>
           <div class="group-members-grid">
             <button v-for="member in groupMembers" :key="`${member.appid}:${member.user_id}`"
-              class="group-member-card" :aria-label="`与 ${maskedOpenid(member.user_id)} 私聊`"
+              class="group-member-card" :aria-label="`与 ${member.nickname || '未知用户'}（${maskedOpenid(member.user_id)}）私聊`"
               @click="openMemberChat(member)">
-              <MessageAvatar :src="messageAvatar(member)" :name="member.user_id" :size="48" />
-              <span>{{ maskedOpenid(member.user_id) }}</span>
+              <MessageAvatar :src="messageAvatar(member)" :name="member.nickname || member.user_id" :size="48" />
+              <span class="group-member-name" :title="member.nickname">{{ member.nickname || '未知用户' }}</span>
+              <span class="group-member-id">{{ maskedOpenid(member.user_id) }}</span>
             </button>
           </div>
         </template>

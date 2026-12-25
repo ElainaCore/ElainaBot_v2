@@ -701,7 +701,8 @@
   min-width: 0;
   overflow-y: auto;
   background: color-mix(in srgb, var(--bg) 66%, var(--bg2));
-  overscroll-behavior: contain;
+  /* 触顶回弹会在插入旧消息后再次改变滚动位置。 */
+  overscroll-behavior: contain none;
   overflow-anchor: none;
   scrollbar-width: thin;
 }
@@ -713,36 +714,17 @@
 }
 .history-start {
   display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 7px;
-  margin: 1px 0 10px;
-}
-.load-older-button {
-  display: flex;
   align-items: center;
   justify-content: center;
   gap: 6px;
-  padding: 5px 10px;
-  border: 1px solid var(--message-line);
-  border-radius: 7px;
-  background: var(--bg2);
-  color: var(--text2);
-  font-size: 10px;
-  line-height: 1.5;
-}
-.load-older-button:hover:not(:disabled) {
-  color: var(--accent);
-  border-color: color-mix(in srgb, var(--accent) 30%, var(--message-line));
-}
-.history-start-label {
+  min-height: 20px;
+  margin: 1px 0 10px;
   color: var(--message-muted);
-  font-size: 10px;
+  font-size: 11px;
+  text-align: center;
 }
 .older-error {
   color: var(--danger);
-  font-size: 11px;
 }
 .date-divider {
   display: flex;
@@ -999,6 +981,9 @@
   display: flex;
   justify-content: center;
   margin: 8px 0 16px;
+}
+.event-row:has(.group-change) {
+  margin: 4px 0 11px;
 }
 .nudge-row {
   justify-content: center;
@@ -1608,10 +1593,19 @@
   text-align: center;
 }
 .details-profile strong {
+  display: flex;
+  align-items: baseline;
   max-width: 100%;
   font-size: 13px;
   font-weight: 550;
   overflow-wrap: anywhere;
+}
+.details-member-count {
+  flex: none;
+  white-space: nowrap;
+  color: var(--text2);
+  font-size: 12px;
+  font-weight: 400;
 }
 .details-profile > span:last-child {
   margin-top: -5px;
@@ -1632,7 +1626,7 @@
   color: var(--text2);
   font-size: 10px;
 }
-.conversation-details dt .icon-button {
+.conversation-details dl .icon-button {
   width: 22px;
   height: 22px;
 }
@@ -1643,25 +1637,42 @@
   line-height: 1.7;
   overflow-wrap: anywhere;
 }
+.details-id-label,
 .permission-row {
   display: flex;
   justify-content: space-between;
   gap: 8px;
+}
+.details-id-label {
+  align-items: center;
+  min-height: 22px;
+}
+.details-id-missing {
+  color: var(--message-muted);
+}
+.details-id code {
+  font: 11px/1.6 Consolas, 'SFMono-Regular', monospace;
+  user-select: all;
+}
+.access-status {
+  display: flex;
+  gap: 16px;
 }
 .details-status {
   display: flex;
   align-items: center;
   gap: 6px;
   color: var(--success);
+  white-space: nowrap;
 }
 .details-status i {
-  background: var(--success);
+  background: currentColor;
 }
 .details-status.inactive {
   color: var(--danger);
 }
-.details-status.inactive i {
-  background: var(--danger);
+.details-status.proactive {
+  color: #eab308;
 }
 .details-actions {
   display: grid;
@@ -2448,7 +2459,8 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 8px;
+  min-width: 0;
+  gap: 3px;
   padding: 12px 4px;
   border: 1px solid var(--border);
   border-radius: 10px;
@@ -2456,6 +2468,19 @@
   color: var(--text);
   cursor: pointer;
   font-size: 12px;
+}
+.group-member-name {
+  max-width: 100%;
+  margin-top: 5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+.group-member-id {
+  color: color-mix(in srgb, var(--text2) 75%, var(--text3));
+  font: 11px/1.4 Consolas, 'SFMono-Regular', monospace;
+  white-space: nowrap;
 }
 .group-member-card:hover,
 .group-member-card:focus-visible {

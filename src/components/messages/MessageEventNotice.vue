@@ -8,20 +8,25 @@ const props = defineProps({ message: { type: Object, required: true }, time: Str
 defineEmits(['open-user'])
 const name = computed(() => props.message.nudgeSender || props.message.nickname || props.message.user_id || '未知用户')
 const joined = computed(() => props.message.event_type === 'member_add')
+const groupChange = computed(() => props.message.event_type?.startsWith('group_'))
+// 优先在完整的「权限」或「接收范围」之后换行，顿号跟随上一项。
+const changeParts = computed(() => props.message.content?.match(/[^」]*」、?|[^」]+$/g))
 </script>
 
 <template>
-  <div class="event-notice">
+  <div class="event-notice" :class="{ 'group-change': groupChange }" :title="groupChange ? message.timestamp : undefined">
     <button
+      v-if="!groupChange || message.user_id"
       type="button"
       class="event-user"
       :disabled="!message.user_id"
-      :title="message.user_id ? '查看该用户所在群聊' : undefined"
+      :aria-label="groupChange ? `查看${name}所在群聊` : undefined"
+      :title="groupChange ? name : message.user_id ? '查看该用户所在群聊' : undefined"
       @click="$emit('open-user', message)"
     >
       <span class="event-face" aria-hidden="true">
-        <MessageAvatar :src="userAvatarUrl(message.appid, message.user_id)" :name="name" :size="24" />
-        <span class="event-badge" :class="{ joined, left: message.event_type === 'member_remove' }">
+        <MessageAvatar :src="userAvatarUrl(message.appid, message.user_id)" :name="name" :size="groupChange ? 20 : 24" />
+        <span v-if="!groupChange" class="event-badge" :class="{ joined, left: message.event_type === 'member_remove' }">
           <svg v-if="message.nudge" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor"
             stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
             <path d="M10 2v2M3 9h2m.2-4.8 1.4 1.4m7 0L15 4.2M8.5 14V8a1.6 1.6 0 0 1 3.2 0v4l5.7 1.3a3 3 0 0 1 2.2 3.5L18.5 22h-9L5 16.5a1.7 1.7 0 0 1 2.3-2.4L8.5 15Z"/>
@@ -29,14 +34,17 @@ const joined = computed(() => props.message.event_type === 'member_add')
           <SvgIcon v-else :name="joined ? 'person-add' : 'person-remove'" :size="12" />
         </span>
       </span>
-      <bdi :title="name">{{ name }}</bdi>
+      <bdi v-if="!groupChange" :title="name">{{ name }}</bdi>
     </button>
-    <template v-if="message.nudge">
+    <span v-if="groupChange" class="change-text">
+      <span v-for="(part, index) in changeParts" :key="index">{{ part }}</span>
+    </span>
+    <template v-else-if="message.nudge">
       <span class="event-verb" :title="message.nudge.action">{{ message.nudgeVerb }}</span>
       <strong :title="message.nudgeTarget">{{ message.nudgeTarget }}<template v-if="message.nudge.is_you && message.nudge.to_name">（我）</template></strong>
     </template>
     <span v-else>{{ joined ? '加入了群聊' : '退出了群聊' }}</span>
-    <time :title="message.timestamp">{{ time }}</time>
+    <time v-if="!groupChange" :title="message.timestamp">{{ time }}</time>
   </div>
 </template>
 
@@ -109,6 +117,29 @@ const joined = computed(() => props.message.event_type === 'member_add')
 .event-notice > span {
   flex: none;
   white-space: nowrap;
+}
+.group-change {
+  gap: 6px;
+  padding: 4px 11px;
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--text2) 7%, transparent);
+  font-size: 13px;
+  line-height: 20px;
+}
+.group-change .event-user {
+  flex: none;
+  min-width: 0;
+  border-radius: 50%;
+}
+.group-change .change-text {
+  flex: 0 1 auto;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.change-text > span {
+  display: inline-block;
+  max-width: 100%;
 }
 .event-verb {
   max-width: 45%;

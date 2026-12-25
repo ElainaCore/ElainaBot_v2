@@ -89,12 +89,22 @@ export function useTimelineWindow(items, container, keyOf, isFollowing) {
     if (spacer) origin.value = spacer.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop - el.clientTop;
   }
 
-  function anchor() {
+  function renderedRow(el, key) {
+    return [...el.querySelectorAll("[data-timeline-key]")].find(node => node.dataset.timelineKey === key);
+  }
+
+  function anchor(keepMessage = false) {
     const el = container.value;
     if (!el || !items.value.length) return null;
     const top = el.scrollTop - origin.value;
     const i = Math.min(rowAt(top), items.value.length - 1);
-    return { key: keyOf(items.value[i]), within: top - layout.value.offsets[i] };
+    const mark = { key: keyOf(items.value[i]), within: top - layout.value.offsets[i] };
+    if (keepMessage) {
+      // 同一天的旧消息插入后，原首行的日期分隔条会移走。记住消息本身的位置。
+      const message = renderedRow(el, mark.key)?.lastElementChild;
+      if (message) mark.messageTop = message.getBoundingClientRect().top - el.getBoundingClientRect().top;
+    }
+    return mark;
   }
 
   function restore(mark, pin = false) {
@@ -102,8 +112,10 @@ export function useTimelineWindow(items, container, keyOf, isFollowing) {
     const i = mark && layout.value.positions.get(mark.key);
     if (!el || i == null) return;
     readViewport();
-    const row = [...el.querySelectorAll("[data-timeline-key]")].find(node => node.dataset.timelineKey === mark.key);
-    if (row) {
+    const row = renderedRow(el, mark.key);
+    if (row?.lastElementChild && mark.messageTop != null) {
+      el.scrollTop += row.lastElementChild.getBoundingClientRect().top - el.getBoundingClientRect().top - mark.messageTop;
+    } else if (row) {
       el.scrollTop += row.getBoundingClientRect().top - el.getBoundingClientRect().top - el.clientTop + mark.within;
     } else {
       el.scrollTop = origin.value + layout.value.offsets[i] + mark.within;
