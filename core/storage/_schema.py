@@ -21,6 +21,7 @@ class CommandUse(NamedTuple):
     user_id: str
     group_id: str
     command: str
+    timestamp: str = ''
 
 
 _COMMAND_USES_SQL = '''CREATE TABLE IF NOT EXISTS received_commands (

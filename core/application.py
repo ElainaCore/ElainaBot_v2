@@ -304,7 +304,7 @@ class Application(EventHandlerMixin):
         # 7b) 累加统计 (用户/群, 每日定时聚合到 statistics.db)
         stats_hour = cfg.get('settings', 'statistics.schedule_hour', 4)
         stats_minute = cfg.get('settings', 'statistics.schedule_minute', 0)
-        self._statistics_service = StatisticsService(log_base, stats_hour, stats_minute)
+        self._statistics_service = StatisticsService(log_base, stats_hour, stats_minute, wal_mode=log_cfg.get('wal_mode', True))
         await self._statistics_service.start()
 
         # 8) 挂载 Web 面板 (bot_registry 就绪后, 才能正确绑定 sender 回调)

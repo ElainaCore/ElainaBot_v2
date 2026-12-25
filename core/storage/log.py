@@ -232,7 +232,7 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
 
     def record_command(self, timestamp, user_id, group_id, name):
         """已入队时立即返回；队列满时由处理该消息的协程等待准入。"""
-        entry = {'timestamp': timestamp, '_command_use': CommandUse(user_id, group_id, name)}
+        entry = {'timestamp': timestamp, '_command_use': CommandUse(user_id, group_id, name, timestamp)}
         if self.add_sync('message', entry):
             return True
         return self._admit_command(entry)

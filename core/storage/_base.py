@@ -250,7 +250,16 @@ class _BaseLogService:
                         conn.execute(_COMMAND_USES_SQL)
                         conn.executemany(
                             'INSERT INTO received_commands VALUES (?,?,?,1) '
-                            'ON CONFLICT(user_id,group_id,command) DO UPDATE SET uses=uses+1', commands,
+                            'ON CONFLICT(user_id,group_id,command) DO UPDATE SET uses=uses+1',
+                            (row[:3] for row in commands),
+                        )
+                        # 计数表没有时间维度。首条命令与次数一起提交，迟到的记录按消息时间比较。
+                        conn.execute('CREATE TABLE IF NOT EXISTS first_received_command ('
+                                     'user_id TEXT PRIMARY KEY, timestamp TEXT NOT NULL, command TEXT NOT NULL) WITHOUT ROWID')
+                        conn.executemany(
+                            'INSERT INTO first_received_command VALUES (?,?,?) ON CONFLICT(user_id) DO UPDATE SET '
+                            'timestamp=excluded.timestamp, command=excluded.command WHERE excluded.timestamp<timestamp',
+                            ((row.user_id, row.timestamp, row.command) for row in commands if row.user_id and row.timestamp),
                         )
                         rows = [row for row in rows if not isinstance(row, CommandUse)]
                     conn.executemany(sql, rows)
