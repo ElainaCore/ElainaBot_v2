@@ -4,6 +4,8 @@ import { useAppStore } from '../stores/app'
 import { on, off } from '../utils/ws'
 import axios from '../utils/axios'
 import { responsePayload } from '../utils/api'
+import { userAvatarUrl } from '../utils/avatars'
+import MessageAvatar from '../components/messages/MessageAvatar.vue'
 
 const app = useAppStore()
 const MAX = 500
@@ -213,9 +215,16 @@ onUnmounted(() => { off('new_log', onNewLog); if (flushTimer) { clearTimeout(flu
           <span class="t-bot">[{{ e.bot_name || '?' }}({{ e.appid || '?' }})]</span>
           <span v-if="e.direction === 'send'" class="t-dir t-dir-send">发送</span>
           <span v-else-if="e.direction === 'receive'" class="t-dir t-dir-recv">接收</span>
-          <span v-if="e.user_id" class="t-uid">U:{{ e.user_id }}</span>
+          <span v-if="e.user_id" class="t-uid">
+            <MessageAvatar v-if="e.nudge" class="t-event-avatar" :size="18"
+              :src="userAvatarUrl(e.appid, e.user_id)" :name="e.nudge.from_name || String(e.user_id)" />U:{{ e.user_id }}
+          </span>
           <span v-if="e.group_id" class="t-gid">G:{{ e.group_id }}</span>
-          <span class="t-content" v-html="fmtMsgContent(e.content)" />
+          <template v-if="e.nudge">
+            <span class="t-dir t-dir-recv">{{ e.nudge.action }}</span>
+            <span class="t-content">{{ e.nudge.from_name || e.user_id }} → {{ e.nudge.to_name || (e.nudge.is_you ? '当前机器人' : '群成员') }}{{ e.nudge.is_you && e.nudge.to_name ? '（我）' : '' }}</span>
+          </template>
+          <span v-else class="t-content" v-html="fmtMsgContent(e.content)" />
           <span v-if="e.raw_message" :class="['t-expand-btn', { active: expandedMsg[e._id] }]" @click="toggleMsg(e._id)">原始事件</span>
           <div v-if="expandedMsg[e._id] && e.raw_message" class="t-detail"><pre class="t-traceback">{{ fmtJson(e.raw_message) }}</pre></div>
         </template>
@@ -231,7 +240,10 @@ onUnmounted(() => { off('new_log', onNewLog); if (flushTimer) { clearTimeout(flu
           <span class="t-time">{{ e.timestamp }}</span>
           <span v-if="e.bot_name" class="t-bot">[{{ e.bot_name }}({{ e.appid || '?' }})]</span>
           <span :class="['t-lc-type', lcTag(e).cls]">{{ lcTag(e).label }}</span>
-          <span v-if="e.user_id" class="t-uid">U:{{ e.user_id }}</span>
+          <span v-if="e.user_id" class="t-uid">
+            <MessageAvatar class="t-event-avatar" :size="18"
+              :src="userAvatarUrl(e.appid, e.user_id)" :name="e.username || String(e.user_id)" />U:{{ e.user_id }}
+          </span>
           <span v-if="e.group_id" class="t-gid">G:{{ e.group_id }}</span>
           <span v-if="e.raw_message || e.content" :class="['t-expand-btn', { active: expandedRaw[e._id] }]" @click="expandedRaw[e._id] = !expandedRaw[e._id]">原始响应</span>
           <div v-if="expandedRaw[e._id] && (e.raw_message || e.content)" class="t-detail"><pre class="t-traceback">{{ fmtJson(e.raw_message || e.content) }}</pre></div>
@@ -358,6 +370,11 @@ onUnmounted(() => { off('new_log', onNewLog); if (flushTimer) { clearTimeout(flu
 .t-uid {
   color:var(--success);
   margin-right:6px
+}
+.t-event-avatar {
+  vertical-align:middle;
+  margin-right:4px;
+  font-size:10px
 }
 .t-gid {
   color:var(--warning);

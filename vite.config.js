@@ -83,6 +83,8 @@ export default defineConfig({
         entryFileNames: 'assets/[name].js',
         assetFileNames: 'assets/[name].[ext]',
         manualChunks(id) {
+          // 消息和日志共用头像后，保持 Vue 导出辅助模块独立，避免其他页面的图标导入随之变化。
+          if (id === '\0plugin-vue:export-helper') return '_plugin-vue_export-helper'
           if (!id.includes('node_modules')) return
           if (id.includes('/@mathjax/') || id.includes('/mhchemparser/')) return
           // 数据库组件的主题仍由全局 darkTheme 管理，仅实现随数据库路由加载。

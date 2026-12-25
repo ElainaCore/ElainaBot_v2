@@ -113,7 +113,11 @@ const filteredDirs = computed(() => {
   if (mode.value === 'module') return []
   const q = search.value.trim().toLowerCase()
   if (!q) return dirs.value
-  return dirs.value.filter(d => [d.directory, d.meta?.name, d.meta?.author, d.meta?.description, d.description].some(value => (value || '').toLowerCase().includes(q)) || d.files.some(f => f.name.toLowerCase().includes(q)) || (d.commands || []).some(c => (c.name || '').toLowerCase().includes(q)))
+  return dirs.value.filter(d =>
+    [d.directory, d.meta?.name, d.meta?.author, d.meta?.description, d.description].some(value => (value || '').toLowerCase().includes(q))
+    || d.files.some(f => f.name.toLowerCase().includes(q))
+    || d.commands?.some(c => (c.name || '').toLowerCase().includes(q))
+    || d.nudge_handlers?.some(h => '戳一戳'.includes(q) || h.name.toLowerCase().includes(q)))
 })
 const allItems = computed(() => [...filteredModules.value, ...filteredDirs.value])
 const totalCount = computed(() => dirs.value.length + modules.value.length)
@@ -376,7 +380,7 @@ onMounted(() => { appStore.fetchBots(); fetchAll() })
             </div>
             <div class="plugin-search">
               <SvgIcon name="search" :size="14" />
-              <input v-model="search" type="search" placeholder="搜索名称、文件或命令" aria-label="搜索插件或模块" />
+              <input v-model="search" type="search" placeholder="搜索名称、文件、命令或事件" aria-label="搜索插件或模块" />
               <button v-if="search" type="button" aria-label="清除搜索" @click="search = ''"><SvgIcon name="x" :size="13" /></button>
             </div>
           </div>
@@ -417,6 +421,17 @@ onMounted(() => { appStore.fetchBots(); fetchAll() })
               <label v-for="bot in botBindingOptions(d)" :key="bot.appid" :class="['plugin-bot-item', { deleted: bot.deleted, locked: bot.deleted && !isBotBound(d, bot.appid) }]" :title="bot.deleted ? (isBotBound(d, bot.appid) ? '该机器人已删除，只能取消绑定' : '已解除绑定，无法重新选择') : ''"><input type="checkbox" :checked="isBotBound(d, bot.appid)" :disabled="bot.deleted && !isBotBound(d, bot.appid)" @change="e => bindBot(d, bot, e.target.checked)" /><span v-if="bot.deleted" class="plugin-bot-avatar deleted-avatar"><SvgIcon name="person" :size="12" /></span><img v-else-if="bot.avatar" :src="bot.avatar" class="plugin-bot-avatar" /><span>{{ bot.name || bot.appid }}</span><span v-if="bot.deleted" class="plugin-bot-deleted">已删除</span><span class="plugin-bot-id">{{ bot.appid }}</span></label>
             </div>
             <div v-if="expanded[d.directory]" class="plugin-entry-detail">
+              <div v-if="d.nudge_handlers?.length" class="plugin-detail-block">
+                <div class="plugin-detail-heading"><span>戳一戳</span><small>{{ d.nudge_handlers.length }}</small></div>
+                <div class="plugin-command-list">
+                  <span v-for="(item, index) in d.nudge_handlers" :key="index"
+                    :class="['plugin-command', { owner: item.owner_only, group: item.group_only && !item.owner_only }]"
+                    :title="item.desc">
+                    <SvgIcon :name="item.owner_only ? 'shield' : item.group_only ? 'group' : item.direct_only ? 'person' : 'globe'" :size="11" />
+                    {{ item.name }} · {{ item.self_only ? '仅戳我' : '全部目标' }}
+                  </span>
+                </div>
+              </div>
               <div v-if="d.commands?.length" class="plugin-detail-block"><div class="plugin-detail-heading"><span>命令</span><small>{{ d.commands.length }}</small></div><div class="plugin-command-list"><span v-for="cmd in d.commands" :key="cmd.pattern" :class="['plugin-command', { owner: cmd.owner_only, group: cmd.group_only && !cmd.owner_only }]" :title="(cmd.owner_only ? '[主人专用] ' : cmd.group_only ? '[群聊专用] ' : '[所有人] ') + (cmd.name ? cmd.name + ' | ' : '') + (cmd.desc ? cmd.pattern + ' — ' + cmd.desc : cmd.pattern)"><SvgIcon :name="cmd.owner_only ? 'shield' : cmd.group_only ? 'group' : 'globe'" :size="11" />{{ cmd.name || cleanPattern(cmd.pattern) }}</span></div></div>
               <div v-if="expanded['cfg_' + d.directory] && d._config_files?.length" class="plugin-detail-block"><div class="plugin-detail-heading"><span>配置文件</span><small>{{ d._config_files.length }}</small></div><div v-for="cf in d._config_files" :key="cf.path" class="plugin-file-row"><div class="plugin-file-info"><SvgIcon name="settings" :size="14" /><strong>{{ cf.name }}</strong><span :class="['format-tag', 'fmt-' + cf.format]">{{ cf.format.toUpperCase() }}</span><small>{{ formatFileSize(cf.size) }}</small></div><button class="plugin-action-button" type="button" title="编辑配置" @click="readConfig(cf)"><SvgIcon name="settings" :size="14" /></button></div></div>
               <div class="plugin-detail-block"><div class="plugin-detail-heading"><span>文件</span><small>{{ visibleFiles(d).length }}{{ fileView === 'main' && d.is_large ? ' / ' + d.files.length : '' }}</small></div><template v-for="f in visibleFiles(d)" :key="f.path"><div :class="['plugin-file-row', { 'plugin-file-disabled': entryDisabled(d) && isSubFile(f) }]" ><div class="plugin-file-info"><SvgIcon name="file" :size="14" /><strong>{{ f.name }}</strong><span v-if="!d.is_large && f.meta?.name" class="plugin-file-meta">{{ f.meta.name }}<template v-if="f.meta?.version"> · v{{ f.meta.version }}</template></span><small>{{ formatFileSize(f.size) }}<template v-if="f.last_modified"> · {{ f.last_modified }}</template></small></div><div class="plugin-file-actions"><button v-if="!d.is_large" :class="['plugin-mini-tag', { active: f.allowed_bots?.length }]" type="button" @click.stop="toggleBotBind(d.directory + '/' + fileBase(f))"><SvgIcon name="people" :size="11" />{{ f.allowed_bots?.length || '全部' }}</button><label v-if="!d.is_large" class="plugin-switch small" :title="f.enabled ? '禁用' : '启用'"><input type="checkbox" :checked="f.enabled" :disabled="f._toggling" @change="toggleFile(f, d)" /><span /></label><button class="plugin-action-button" type="button" title="查看代码" @click="readFile(f)"><SvgIcon name="code" :size="14" /></button><button v-if="!d.is_large && !d.is_system" class="plugin-action-button danger" type="button" title="卸载" @click.stop="showUninstall(d.directory === 'alone' ? fileBase(f) : d.directory, 'plugin')"><SvgIcon name="trash" :size="14" /></button></div></div><div v-if="!d.is_large && botBindOpen[d.directory + '/' + fileBase(f)]" class="plugin-bot-panel file-level" @click.stop><div class="plugin-detail-label">{{ f.name }} · 选择允许触发的机器人</div><label v-for="bot in botBindingOptions(f)" :key="bot.appid" :class="['plugin-bot-item', { deleted: bot.deleted, locked: bot.deleted && !isBotBound(f, bot.appid) }]" :title="bot.deleted ? (isBotBound(f, bot.appid) ? '该机器人已删除，只能取消绑定' : '已解除绑定，无法重新选择') : ''"><input type="checkbox" :checked="isBotBound(f, bot.appid)" :disabled="bot.deleted && !isBotBound(f, bot.appid)" @change="e => bindBot(f, bot, e.target.checked)" /><span v-if="bot.deleted" class="plugin-bot-avatar deleted-avatar"><SvgIcon name="person" :size="12" /></span><img v-else-if="bot.avatar" :src="bot.avatar" class="plugin-bot-avatar" /><span>{{ bot.name || bot.appid }}</span><span v-if="bot.deleted" class="plugin-bot-deleted">已删除</span><span class="plugin-bot-id">{{ bot.appid }}</span></label></div></template></div>

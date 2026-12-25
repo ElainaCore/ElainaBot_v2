@@ -37,7 +37,7 @@ const tone = computed(
       @error="failed = true"
     />
     <SvgIcon v-else-if="bot || group" :name="bot ? 'chip' : 'people'" :size="Math.round(size * 0.48)" />
-    <span v-else>{{ (name || '?').slice(0, 1).toUpperCase() }}</span>
+    <span v-else>{{ [...(name || '?')][0].toUpperCase() }}</span>
   </span>
 </template>
 

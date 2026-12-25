@@ -997,16 +997,17 @@
 }
 .event-row {
   display: flex;
-  align-items: center;
   justify-content: center;
-  gap: 6px;
-  margin: 7px 0 24px;
-  color: var(--message-muted);
-  font-size: 10px;
+  margin: 8px 0 16px;
 }
-.event-row time {
-  opacity: 0.8;
-  font-size: 9px;
+.nudge-row {
+  justify-content: center;
+  margin: 6px 0;
+}
+.nudge-row .message-main {
+  align-items: center;
+  width: min(100%, 620px);
+  max-width: 100%;
 }
 .raw-data-box {
   width: 100%;
@@ -2220,9 +2221,6 @@
   .message-actions button {
     height: 24px;
     width: 26px;
-  }
-  .event-row {
-    font-size: 9px;
   }
   .jump-to-latest {
     right: 15px;

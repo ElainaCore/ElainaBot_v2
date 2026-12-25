@@ -4,12 +4,14 @@ import { useAppStore } from '../stores/app'
 import { on, off, isConnected } from '../utils/ws'
 import axios from '../utils/axios'
 import { responsePayload } from '../utils/api'
+import { userAvatarUrl, qqAvatar, groupQqAvatar } from '../utils/avatars'
 import { parseMessageReference } from '../utils/messageReference'
 import { safeResourceUrl, parseMessageMedia } from '../utils/messageMarkdown'
 import { copyText } from '../utils/clipboard'
 import { createMessageBuffer, useTimelineWindow } from '../utils/messageTimeline'
 import SvgIcon from '../components/SvgIcon.vue'
 import MessageAvatar from '../components/messages/MessageAvatar.vue'
+import MessageEventNotice from '../components/messages/MessageEventNotice.vue'
 import MessageContent from '../components/messages/MessageContent.vue'
 import MessageVideo from '../components/messages/MessageVideo.vue'
 import MessageVoice from '../components/messages/MessageVoice.vue'
@@ -308,7 +310,8 @@ const visibleMessages = computed(() => {
     if (messageDirection.value === 'received' && (message.is_self || message.event_type)) return false
     return (
       !query ||
-      [message.content, message.nickname, message.user_id, message.message_id].some((value) =>
+      [message.content, message.nickname, message.user_id, message.message_id,
+        message.nudge?.from_name, message.nudge?.to_name, message.nudge?.action].some((value) =>
         String(value || '')
           .toLocaleLowerCase()
           .includes(query)
@@ -401,28 +404,19 @@ function selectMsgType(value) {
   showPreview.value = false
   sendErr.value = ''
 }
-function avatarUrl(appid, uid) {
-  return `https://q.qlogo.cn/qqapp/${encodeURIComponent(appid)}/${encodeURIComponent(uid)}/0`
-}
 function getBotAvatar(appid) {
   return app.bots.find((bot) => bot.appid === appid)?.avatar || ''
 }
-function qqAvatar(qq) {
-  return `https://q1.qlogo.cn/g?b=qq&nk=${encodeURIComponent(qq)}&s=100`
-}
-function groupQqAvatar(qq) {
-  return `https://p.qlogo.cn/gh/${encodeURIComponent(qq)}/${encodeURIComponent(qq)}/100/`
-}
 function chatAvatar(chat) {
-  return chatType.value === 'user' && chat.appid
-    ? avatarUrl(chat.appid, chat.chat_id)
+  return chatType.value === 'user'
+    ? userAvatarUrl(chat.appid, chat.chat_id)
     : chat.group_qq
       ? groupQqAvatar(chat.group_qq)
       : ''
 }
 function messageAvatar(message) {
   if (message.is_self) return message.bot_qq ? qqAvatar(message.bot_qq) : getBotAvatar(message.appid)
-  return message.appid && message.user_id ? avatarUrl(message.appid, message.user_id) : ''
+  return userAvatarUrl(message.appid, message.user_id)
 }
 function chatPreview(chat) {
   return (
@@ -580,9 +574,18 @@ function quoteTargetText(q) {
   return q?.text || (q?.id ? `ID: ${q.id}` : '引用消息')
 }
 function prepareMessage(m) {
-  m._media = parseMessageMedia(m.content, m.source === 'web_panel')
   m._recalled = !!m.recalled
-  m._quote = m.reference || parseMessageReference(m)
+  if (m.is_self || m._recalled) m.nudge = null
+  if (m.nudge) {
+    const { from_name, to_name, is_you, action } = m.nudge
+    m.nudgeSender = from_name || m.nickname || '未知用户'
+    m.nudgeTarget = to_name || (is_you ? '当前机器人' : '群成员')
+    m.nudgeVerb = action === '戳一戳' ? '戳了戳' : action
+    if (!m.content) m.content = [m.nudgeSender, m.nudgeVerb, m.nudgeTarget].join(' ')
+  } else {
+    m._media = parseMessageMedia(m.content, m.source === 'web_panel')
+    m._quote = m.reference || parseMessageReference(m)
+  }
   if (!m.is_self && m.user_id && m.nickname && !/^(?:rt_|lc_rt_)/.test(String(m.id))) nickCache[m.user_id] = m.nickname
   return m
 }
@@ -626,6 +629,7 @@ async function recallMsg(m) {
     })
     if (res.data?.success) {
       m._recalled = true
+      m.nudge = null
     } else if (selection === _selectId) {
       sendErr.value = res.data?.message || '撤回失败'
     }
@@ -1509,6 +1513,7 @@ function onNewLog(data) {
     bot_qq: data.bot_qq || '',
     nickname: nick,
     content: data.content || '',
+    nudge: data.nudge,
     timestamp: data.timestamp || '',
     is_self: !!data.is_bot,
     source:
@@ -1539,13 +1544,13 @@ function onLifecycleLog(data) {
   if (document.visibilityState !== 'visible') return
   if (apiChatType.value !== 'group' || !matchesCurrentLog(data)) return
   if (!['group_member_add', 'group_member_del'].includes(data.type)) return
-  const uid = data.user_id || ''
+  const uid = String(data.user_id || '')
   queueLiveMessage({
     id: `lc_rt_${Date.now()}_${++liveSerial}`,
     message_id: '',
-    user_id: data.user_id || '',
+    user_id: uid,
     appid: data.appid || '',
-    nickname: nickCache[uid] || `用户${uid.slice(-6)}`,
+    nickname: nickCache[uid] || data.nickname || data.username || (uid ? `用户${uid.slice(-6)}` : '未知用户'),
     content: '',
     timestamp: data.timestamp || '',
     is_self: false,
@@ -2237,26 +2242,24 @@ onUnmounted(() => {
                           <span>{{ dateLabel(message.timestamp) }}</span>
                         </div>
                         <div v-if="message.event_type" class="event-row">
-                          <SvgIcon
-                            :name="message.event_type === 'member_add' ? 'person-add' : 'person-remove'"
-                            :size="13"
+                          <MessageEventNotice
+                            :message="message"
+                            :time="shortTime(message.timestamp)"
+                            @open-user="openUserGroups"
                           />
-                          <span>
-                            {{ message.nickname || message.user_id }}
-                            {{ message.event_type === 'member_add' ? '加入了群聊' : '退出了群聊' }}
-                          </span>
-                          <time>{{ shortTime(message.timestamp) }}</time>
                         </div>
                         <article
                           v-else
                           class="message-row"
                           :class="{
                             self: message.is_self,
+                            'nudge-row': message.nudge,
                             'message-recalled': message._recalled,
-                            'rich-message': /```|\|.*\|/.test(message.content || '')
+                            'rich-message': !message.nudge && /```|\|.*\|/.test(message.content || '')
                           }"
                         >
                           <button
+                            v-if="!message.nudge"
                             class="icon-button timeline-avatar"
                             :disabled="message.is_self || !message.user_id"
                             title="查看该用户所在群聊"
@@ -2271,7 +2274,14 @@ onUnmounted(() => {
                             />
                           </button>
                           <div class="message-main">
-                            <div class="message-meta">
+                            <MessageEventNotice
+                              v-if="message.nudge"
+                              class="nudge-notice"
+                              :message="message"
+                              :time="shortTime(message.timestamp)"
+                              @open-user="openUserGroups"
+                            />
+                            <div v-else class="message-meta">
                               <span class="message-author" :title="message.user_id">
                                 {{ message.nickname || '未知用户' }}
                               </span>
@@ -2300,7 +2310,7 @@ onUnmounted(() => {
                               </span>
                               <time :title="message.timestamp">{{ shortTime(message.timestamp) }}</time>
                             </div>
-                            <div class="message-bubble">
+                            <div v-if="!message.nudge" class="message-bubble">
                               <div v-if="message._quote" class="bubble-quote-ref">
                                 <span>引用 {{ message._quote.author || '消息' }}</span>
                                 <p>{{ quoteTargetText(message._quote) }}</p>
