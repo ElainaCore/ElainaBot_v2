@@ -316,8 +316,8 @@ async def test_lingering_module_cleanup_releases_lock_before_next_module(app, tm
         await asyncio.wait_for(app.shutdown(), 1)
         assert cancelled.is_set() and not finished.is_set()
         next_hook.assert_awaited_once()
-        assert not manager._lock.locked()
         for name in ('a_slow', 'b_normal'):
+            assert not manager._modules[name].lock.locked()
             assert not manager.is_enabled(name) and manager.is_module_enabled_persist(name)
             assert manager.get_context(name) is manager.get_module(name) is None
         app._shared_log.shutdown.assert_awaited_once()
