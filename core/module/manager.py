@@ -120,6 +120,8 @@ class ModuleInfo:
         'instance',
         'ctx',
         'error',
+        'lock',
+        'task',
     )
 
     def __init__(self, name, module_dir):
@@ -135,6 +137,8 @@ class ModuleInfo:
         self.instance = None
         self.ctx = None
         self.error = None
+        self.lock = asyncio.Lock()
+        self.task = None
 
 
 class ModuleManager:
@@ -147,7 +151,6 @@ class ModuleManager:
             self._dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'modules')
         self._hook_manager = hook_manager or get_hook_manager()
         self._modules = {}  # {name: ModuleInfo}
-        self._lock = asyncio.Lock()
         self._closing = False
         self._enabled_file = os.path.join(self._dir, 'modules_enabled.json')
         self._enabled_map = self._load_enabled_map()  # {name: bool}
@@ -172,7 +175,7 @@ class ModuleManager:
             return None
 
         current = self._modules.get(name)
-        if current and current.instance is not None:
+        if current and (current.instance is not None or current.lock.locked()):
             return current
 
         info = ModuleInfo(name, mod_dir)
@@ -193,7 +196,8 @@ class ModuleManager:
 
     def forget_stopped(self, name):
         """安装回滚后丢弃已停用版本的发现信息。"""
-        if not self.is_enabled(name):
+        info = self._modules.get(name)
+        if info and info.instance is None and not info.lock.locked():
             self._modules.pop(name, None)
 
     @staticmethod
@@ -222,6 +226,8 @@ class ModuleManager:
 
     def set_module_enabled_persist(self, name, enabled):
         """设置模块持久化开关状态"""
+        if self._closing:
+            return False
         enabled = bool(enabled)
         if self._enabled_map.get(name) is enabled:
             return True
@@ -259,65 +265,92 @@ class ModuleManager:
 
     # ==================== 启用/禁用 ====================
 
+    async def _prepare(self, info, skip_deps):
+        if self._closing:
+            return None
+        if not skip_deps and not await _install_deps(info.name, info.module_dir, skip_if_met=True, no_cache=True):
+            info.error = '模块依赖未就绪，请查看依赖安装日志'
+            return None
+        if self._closing:
+            return None
+        info.ctx = ModuleContext(info.display_name or info.name, info.module_dir, self._hook_manager)
+        info.module = self._import_module(info.name, info.module_dir)
+        setup = getattr(info.module, 'setup', None)
+        result = await _await_if_coro(setup(info.ctx)) if setup else None
+        return result if result is not None else True
+
     async def enable(self, name, _skip_deps=False, _persist=True):
-        """启用模块"""
-        async with self._lock:
-            if self._closing:
-                return False
-            info = self._modules.get(name)
-            if not info:
-                log.warning(f'模块不存在: {name}')
+        """同一模块的操作串行，耗时的依赖和初始化不阻塞其他模块。"""
+        info = self._modules.get(name)
+        if not info:
+            log.warning(f'模块不存在: {name}')
+            return False
+        if self._closing:
+            return False
+        async with info.lock:
+            if self._closing or self._modules.get(name) is not info:
                 return False
             if info.instance is not None:
                 return True
+            # 只取消管理器自己的准备任务，市场安装的调用方仍可回滚文件。
+            caller = asyncio.current_task()
+            cancelling = caller.cancelling()
+            info.task = asyncio.create_task(self._prepare(info, _skip_deps))
             try:
-                if not _skip_deps and not await _install_deps(name, info.module_dir, skip_if_met=True, no_cache=True):
-                    info.error = '模块依赖未就绪，请查看依赖安装日志'
+                result = await info.task
+                # setup 可能捕获取消并返回。发布实例和保存开关之间不能再挂起。
+                if caller.cancelling() > cancelling:
+                    raise asyncio.CancelledError
+                if result is None or self._closing:
                     return False
-                ctx = ModuleContext(info.display_name or name, info.module_dir, self._hook_manager)
-                info.ctx = ctx
-                module = self._import_module(name, info.module_dir)
-                info.module = module
-                setup_fn = getattr(module, 'setup', None)
-                result = await _await_if_coro(setup_fn(ctx)) if setup_fn else None
-                info.instance = result if result is not None else True
+                info.instance = result
                 info.error = None
                 if _persist:
                     self.set_module_enabled_persist(name, True)
                 return True
-            except BaseException as e:
-                if info.ctx:
-                    info.ctx._close_subscriptions()
-                    self._hook_manager.unregister_module(info.display_name or name)
-                self._forget_imports(name)
-                info.module = info.ctx = None
-                if not isinstance(e, Exception):
+            except asyncio.CancelledError:
+                if not self._closing or caller.cancelling() > cancelling:
                     raise
+                return False
+            except Exception as e:
                 info.error = str(e)
                 report_error(EXTENSION, name, e)
                 return False
+            finally:
+                info.task = None
+                if info.instance is None and info.ctx is not None:
+                    await self._close_module(info)
 
     async def disable(self, name, _persist=True):
         """禁用模块"""
-        async with self._lock:
-            info = self._modules.get(name)
-            is_running = info and info.instance is not None
-            if not is_running:
+        if self._closing:
+            return False
+        info = self._modules.get(name)
+        if not info:
+            if _persist:
+                self.set_module_enabled_persist(name, False)
+            return False
+        async with info.lock:
+            if self._closing or self._modules.get(name) is not info:
+                return False
+            if info.instance is None:
                 if _persist:
                     self.set_module_enabled_persist(name, False)
                 return False
             info.ctx._close_subscriptions()
             try:
                 teardown_fn = getattr(info.module, 'teardown', None)
-                if teardown_fn:
-                    await _await_if_coro(teardown_fn())
+                if teardown_fn and asyncio.iscoroutine(result := teardown_fn()):
+                    info.task = asyncio.create_task(result)
+                    await info.task
             except Exception as e:
                 report_error(EXTENSION, name, e)
             finally:
+                info.task = None
                 self._hook_manager.unregister_module(info.display_name or name)
                 info.module = info.instance = info.ctx = None
                 self._forget_imports(name)
-            if _persist:
+            if _persist and not self._closing:
                 self.set_module_enabled_persist(name, False)
                 log.info(f'模块 [{info.display_name or name}] 已禁用')
             return True
@@ -336,7 +369,7 @@ class ModuleManager:
         """刷新已安装模块并启用，统一市场安装和更新的生命周期。"""
         if self.is_enabled(name):
             await self.disable(name, _persist=False)
-        if self.discover_module(name) is None:
+        if self._closing or self.discover_module(name) is None:
             return False
 
         # 启动失败时仍保留启用意图，环境修复后可在下次启动重试。
@@ -427,32 +460,70 @@ class ModuleManager:
         else:
             await _await_if_coro(await shutdown_thread(teardown))
 
-    async def shutdown(self):
-        """在锁内摘除模块，逐个在锁外执行清理。保留持久化的启用状态。"""
+    @property
+    def closing(self):
+        return self._closing
+
+    def begin_shutdown(self):
+        """先停止接收启停请求，已运行的模块仍可供排空中的插件使用。"""
+        if self._closing:
+            return
         self._closing = True
+        for info in self._modules.values():
+            if info.task is not None and info.instance is None:
+                info.task.cancel()
+
+    async def _close_module(self, info):
+        """卸载已运行的模块，或回收 setup 被中断时已创建的资源。"""
+        display_name = info.display_name or info.name
+        info.ctx._close_subscriptions()
+        self._hook_manager.unregister_module(display_name)
+        module = info.module
+        info.module = info.instance = info.ctx = None
+        try:
+            teardown = getattr(module, 'teardown_on_shutdown', None) if self._closing else None
+            teardown = teardown or getattr(module, 'teardown', None)
+            if teardown:
+                await wait_for_cleanup(self._shutdown_hook(teardown), _SHUTDOWN_TIMEOUT)
+            return True
+        except TimeoutError:
+            log.warning('模块 [%s] 清理超时，继续关闭其他模块', display_name)
+        except Exception as exc:
+            report_error(EXTENSION, info.name, exc)
+        finally:
+            self._forget_imports(info.name)
+        return False
+
+    @staticmethod
+    async def _finish_operation(info):
+        # 手动停用由原调用方的 finally 收尾，不能再调用一次 teardown。
+        task = info.task
+        if task is not None and not task.done():
+            _, pending = await asyncio.wait((task,), timeout=_SHUTDOWN_TIMEOUT)
+            if pending:
+                log.warning('模块 [%s] 启停超时，取消未完成的操作', info.name)
+                task.cancel()
+                _, pending = await asyncio.wait((task,), timeout=_SHUTDOWN_TIMEOUT)
+                if pending:
+                    raise RuntimeError(f'模块 [{info.name}] 启停任务未退出')
+        # 此时仅可能剩下调用方的 finally，清理回调已有独立的超时预算。
+        async with info.lock:
+            pass
+
+    async def shutdown(self):
+        """停机时先清理未被占用的模块，再等待正在收尾的启停操作。"""
+        self.begin_shutdown()
         display_names = []
-        for name in tuple(self._modules):
-            # 等待已经开始的手动启停。锁超时应上报，不能把仍启用的模块当作已停止。
-            async with asyncio.timeout(_SHUTDOWN_TIMEOUT), self._lock:
-                info = self._modules.get(name)
-                if not info or info.instance is None:
-                    continue
-                display_name = info.display_name or name
-                info.ctx._close_subscriptions()
-                self._hook_manager.unregister_module(display_name)
-                module = info.module
-                info.module = info.instance = info.ctx = None
-            try:
-                # 支持进程退出时立即释放连接池。热重载、手动停用仍调用原 teardown。
-                teardown = getattr(module, 'teardown_on_shutdown', None) or getattr(module, 'teardown', None)
-                if teardown:
-                    await wait_for_cleanup(self._shutdown_hook(teardown), _SHUTDOWN_TIMEOUT)
-                display_names.append(display_name)
-            except TimeoutError:
-                log.warning('模块 [%s] 停机超时，继续关闭其他模块', display_name)
-            except Exception as exc:
-                report_error(EXTENSION, name, exc)
-            finally:
-                self._forget_imports(name)
+        busy = []
+        for info in tuple(self._modules.values()):
+            if info.lock.locked():
+                busy.append(info)
+            elif info.instance is not None and await self._close_module(info):
+                display_names.append(info.display_name or info.name)
         if display_names:
             log.info(f'已停止 {len(display_names)} 个模块: {", ".join(display_names)}')
+        if busy:
+            results = await asyncio.gather(*(self._finish_operation(info) for info in busy), return_exceptions=True)
+            failures = [result for result in results if isinstance(result, Exception)]
+            if failures:
+                raise ExceptionGroup('模块启停未完成', failures)

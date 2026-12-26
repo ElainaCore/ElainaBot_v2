@@ -22,7 +22,7 @@ from web.tools._plugin_mgr.shared import (
     plugins_dir,
     validate_config_path,
 )
-from web.tools._zipsafe import is_within
+from web.tools._zipsafe import extension_install_lock, is_within
 
 
 def _scalar(value):
@@ -224,6 +224,22 @@ async def handle_save_config(request: web.Request):
     if not is_config_file(abs_path):
         return web.json_response({'success': False, 'message': '不支持的配置文件类型'}, status=400)
 
+    mdir = os.path.abspath(modules_dir())
+    if not is_within(mdir, abs_path):
+        return await _save_config(abs_path, content, fmt)
+
+    mod_name = os.path.relpath(abs_path, mdir).split(os.sep)[0]
+    mm = get_mm()
+    # 读取旧配置、写入及自动重载必须针对同一版本，避免与市场更新交错。
+    async with extension_install_lock(os.path.join(mdir, mod_name)):
+        if mm is not get_mm() or getattr(mm, 'closing', False):
+            return web.json_response({'success': False, 'message': '框架正在关闭或已重启'}, status=503)
+        if not is_within(mdir, abs_path):
+            return web.json_response({'success': False, 'message': '无效路径'}, status=403)
+        return await _save_config(abs_path, content, fmt, mm, mod_name)
+
+
+async def _save_config(abs_path, content, fmt, mm=None, mod_name=''):
     if fmt == 'yaml':
         try:
             parsed = yaml.safe_load(content)
@@ -254,18 +270,12 @@ async def handle_save_config(request: web.Request):
 
     # 自动重载所属模块
     reloaded = ''
-    mdir = os.path.abspath(modules_dir())
-    if abs_path.startswith(mdir):
-        mm = get_mm()
-        if mm:
-            rel = os.path.relpath(abs_path, mdir)
-            mod_name = rel.split(os.sep)[0]
-            if mm.is_enabled(mod_name):
-                try:
-                    await mm.reload(mod_name)
-                    reloaded = mod_name
-                except Exception as e:
-                    log.warning(f'模块 {mod_name} 重载失败: {e}')
+    if mm and mm.is_enabled(mod_name):
+        try:
+            if await mm.reload(mod_name):
+                reloaded = mod_name
+        except Exception as e:
+            log.warning(f'模块 {mod_name} 重载失败: {e}')
 
     msg = f'配置已保存, 模块 {reloaded} 已重载' if reloaded else '配置已保存'
     return web.json_response(

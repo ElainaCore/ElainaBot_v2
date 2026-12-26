@@ -10,11 +10,14 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
+import time
 from pathlib import Path
 from urllib.parse import parse_qsl, urldefrag
 
 from core.base.logger import FRAMEWORK, get_logger
+from core.base.tasks import finish_before_cancel
 
 log = get_logger(FRAMEWORK, '依赖安装')
 
@@ -150,16 +153,47 @@ def _looks_like_permission_error(stderr):
                                 'read-only file system', 'access is denied', 'externally-managed-environment'))
 
 
-def _pip_install_sync(cmd, name, deps_summary=''):
+def _pip_install_sync(cmd, name, deps_summary='', *, cancel=None):
     """同步执行 pip install (独立线程池中运行), 返回 (returncode, stderr)。"""
+    if cancel is not None and cancel.is_set():
+        raise asyncio.CancelledError
     log.info(f'[{name}] 正在安装依赖: {deps_summary}' if deps_summary else f'[{name}] 正在安装依赖...')
-    try:
-        result = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', errors='replace',
-                                timeout=300, env=_subprocess_env())
-    except subprocess.TimeoutExpired:
-        return 124, 'pip 安装超时 (>300s)'
-    stderr = (result.stderr or '').strip()
-    return result.returncode, stderr
+    if cancel is None:
+        # 框架引导阶段可能还没有安装 psutil。
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', errors='replace',
+                                    timeout=300, env=_subprocess_env())
+        except subprocess.TimeoutExpired:
+            return 124, 'pip 安装超时 (>300s)'
+        return result.returncode, (result.stderr or '').strip()
+
+    from core.base.restart import stop_child_processes
+
+    # 构建工具可能继承 stderr 并比 pip 存活更久。临时文件不需要等所有写端关闭。
+    with tempfile.TemporaryFile(mode='w+', encoding='utf-8', errors='replace') as stderr:
+        process = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=stderr, env=_subprocess_env())
+        deadline = time.monotonic() + 300
+        try:
+            while not cancel.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return 124, 'pip 安装超时 (>300s)'
+                try:
+                    code = process.wait(timeout=min(remaining, 0.2))
+                except subprocess.TimeoutExpired:
+                    continue
+                stderr.seek(0)
+                return code, stderr.read().strip()
+            # 跳过镜像重试和备用安装目录，确保回滚前子进程已退出。
+            raise asyncio.CancelledError
+        finally:
+            if process.poll() is None:
+                # Windows 虚拟环境的 python.exe 可能只是启动器。仅停止本次安装的进程树。
+                try:
+                    stop_child_processes(timeout=0.5, parent_pid=process.pid)
+                finally:
+                    process.kill()
+                    process.wait(timeout=1)
 
 
 _REQ_RE = re.compile(r'^([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*([<>=!~;@].*)?$')
@@ -369,11 +403,11 @@ def _build_cmd(requirement_args, mirror, no_cache, target=None):
     return cmd + requirement_args
 
 
-def _install_requirements_sync(name, target_dir, no_cache):
+def _install_requirements_sync(name, target_dir, no_cache, cancel=None):
     req_files = _discover_req_files(target_dir)
     if not req_files:
         return True
-    return _ensure_specs(name, (), no_cache, req_files)
+    return _ensure_specs(name, (), no_cache, req_files, cancel=cancel)
 
 
 def _pip_file_args(files):
@@ -397,7 +431,7 @@ def _pip_file_args(files):
     return args
 
 
-def _ensure_specs(name, specs, no_cache=False, req_files=()):
+def _ensure_specs(name, specs, no_cache=False, req_files=(), *, cancel=None):
     framework = os.path.join(_ROOT_DIR, 'requirements.txt')
     is_framework = framework in req_files
     missing, unknown = _check_files(req_files, allow_older=is_framework) if req_files else _check_specs(specs)
@@ -408,7 +442,9 @@ def _ensure_specs(name, specs, no_cache=False, req_files=()):
     if req_files and not is_framework and os.path.isfile(framework):
         req_files = [framework, *req_files]
     requirement_args = _pip_file_args(req_files) if req_files else specs
-    return _install_packages(name, requirement_args, missing or unknown, no_cache)
+    if cancel is None:
+        return _install_packages(name, requirement_args, missing or unknown, no_cache)
+    return _install_packages(name, requirement_args, missing or unknown, no_cache, cancel=cancel)
 
 
 def _report_manual_deps(name, missing, unknown, *, require_known=False):
@@ -419,9 +455,9 @@ def _report_manual_deps(name, missing, unknown, *, require_known=False):
     return not missing and (not require_known or not unknown)
 
 
-def _install_packages(name, requirement_args, specs, no_cache):
+def _install_packages(name, requirement_args, specs, no_cache, *, cancel=None):
     if importlib.util.find_spec('pip') is None:
-        code, stderr = _pip_install_sync([sys.executable, '-m', 'ensurepip', '--upgrade'], name, 'pip')
+        code, stderr = _pip_install_sync([sys.executable, '-m', 'ensurepip', '--upgrade'], name, 'pip', cancel=cancel)
         if code:
             log.warning(f'[{name}] 当前 Python 缺少 pip，自动初始化失败: {stderr[-1000:]}')
             return False
@@ -438,7 +474,7 @@ def _install_packages(name, requirement_args, specs, no_cache):
             source = '默认源' if mirror is None else mirror or '官方源'
             tag = f'{source}{" →.pydeps" if target else ""}'
             try:
-                rc, stderr = _pip_install_sync(cmd, name, f'{deps_summary} (源: {tag})')
+                rc, stderr = _pip_install_sync(cmd, name, f'{deps_summary} (源: {tag})', cancel=cancel)
             except Exception as e:
                 last = str(e)
                 log.warning(f'[{name}] 依赖安装异常 (源: {tag}): {e}')
@@ -467,7 +503,22 @@ def _install_packages(name, requirement_args, specs, no_cache):
 
 async def install_requirements(name, target_dir, *, skip_if_met=True, no_cache=False):
     """只补装缺失的依赖，保留 skip_if_met 参数以兼容现有模块。"""
-    return await asyncio.get_running_loop().run_in_executor(_executor(), _install_requirements_sync, name, target_dir, no_cache)
+    cancel = threading.Event()
+    worker = _executor().submit(_install_requirements_sync, name, target_dir, no_cache, cancel)
+    result = asyncio.wrap_future(worker)
+    try:
+        return await asyncio.shield(result)
+    except asyncio.CancelledError as cancellation:
+        # 排队中的任务直接移除，运行中的任务需先停止访问模块目录。
+        cancel.set()
+        if not worker.cancel():
+            try:
+                await finish_before_cancel(result)
+            except asyncio.CancelledError:
+                pass  # 保留调用方的取消原因。
+            except Exception as exc:
+                raise cancellation from exc
+        raise
 
 
 def ensure_framework_dependencies():

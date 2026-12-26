@@ -23,6 +23,16 @@ from web.tools._zipsafe import extension_install_lock, is_within, replace_staged
 
 _SAFE_MODULE_NAME = re.compile(r'^[\w .-]+$')
 
+
+def _manager_unavailable(mm):
+    """等待上传或目录锁期间可能已经进入停机，旧请求不能操作新实例。"""
+    return mm is not get_mm() or getattr(mm, 'closing', False)
+
+
+def _module_unavailable_response():
+    return web.json_response({'success': False, 'message': '模块管理器不可用，框架可能正在关闭或重启'}, status=503)
+
+
 # ==================== 元数据读取 ====================
 
 
@@ -100,16 +110,18 @@ async def handle_module_toggle(request: web.Request):
     if not bot_manager():
         return web.json_response({'success': False, 'message': '框架未启动'}, status=503)
     mm = get_mm()
-    if not mm:
-        return web.json_response({'success': False, 'message': '模块管理器未初始化'}, status=503)
+    if not mm or getattr(mm, 'closing', False):
+        return _module_unavailable_response()
     try:
-        if action == 'enable':
-            ok = await mm.enable(name)
-        else:
-            ok = await mm.disable(name)
-            if not ok:
-                mm.set_module_enabled_persist(name, False)
-                return web.json_response({'success': True, 'message': f'模块 {name} 已关闭'})
+        # 切换期间目录可能处于暂存版本，等安装完成或回滚后再操作。
+        async with extension_install_lock(os.path.join(modules_dir(), name)):
+            if _manager_unavailable(mm):
+                return _module_unavailable_response()
+            ok = await mm.enable(name) if action == 'enable' else await mm.disable(name)
+        if _manager_unavailable(mm):
+            return _module_unavailable_response()
+        if action == 'disable' and not ok:
+            return web.json_response({'success': True, 'message': f'模块 {name} 已关闭'})
         if ok:
             verb = '开启' if action == 'enable' else '关闭'
             return web.json_response({'success': True, 'message': f'模块 {name} 已{verb}'})
@@ -123,6 +135,7 @@ async def handle_module_toggle(request: web.Request):
 
 async def handle_module_upload(request: web.Request):
     """在暂存目录中按运行加载器的规则验证模块 ZIP。"""
+    mm = get_mm()
     reader = await request.multipart()
     field = cast(BodyPartReader, await reader.next())
     if not field or field.name != 'file':
@@ -174,9 +187,12 @@ async def handle_module_upload(request: web.Request):
             target_dir = os.path.join(mdir, mod_name)
             if not is_within(mdir, target_dir):
                 return web.json_response({'success': False, 'message': '无效模块路径'}, status=400)
-            mm = get_mm()
             async with extension_install_lock(target_dir):
+                if _manager_unavailable(mm):
+                    return _module_unavailable_response()
                 was_running = mm is not None and await mm.disable(mod_name, _persist=False)
+                if _manager_unavailable(mm):
+                    return _module_unavailable_response()
                 try:
                     replace_staged_dir(source, target_dir)
                 except OSError:

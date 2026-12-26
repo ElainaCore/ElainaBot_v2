@@ -7,10 +7,11 @@ import psutil
 RESTART_RECOVERY_ENV = 'ELAINABOT_RESTART_RECOVERY'
 
 
-def stop_child_processes(timeout: float = 3) -> list[int]:
-    """停止当前进程创建的全部后代进程。"""
+def stop_child_processes(timeout: float = 3, *, parent_pid: int | None = None) -> list[int]:
+    """停止指定进程的全部后代，默认以当前进程为根。"""
     try:
-        children = psutil.Process().children(recursive=True)
+        parent = psutil.Process() if parent_pid is None else psutil.Process(parent_pid)
+        children = parent.children(recursive=True)
     except psutil.Error:
         return []
 

@@ -403,6 +403,9 @@ class Application(EventHandlerMixin):
         log.info('正在关闭...')
         self._wait_for_plugin_threads = retry_storage
         self._track_closing.set()
+        if isinstance(self._module_manager, ModuleManager):
+            # 先中止启用，让正在退出的 HTTP 安装请求有机会恢复旧文件。
+            self._module_manager.begin_shutdown()
 
         if self._bot_config_callback is not None:
             cfg.off_change('bot', self._bot_config_callback)

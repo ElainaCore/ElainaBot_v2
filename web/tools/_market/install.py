@@ -34,6 +34,7 @@ from web.tools._zipsafe import InstallationRecoveryError, extension_install_lock
 # 共享单文件插件目录 (位于 plugins/ 下), 仅当 single 插件显式声明 alone=True 时使用
 _ALONE_DIR = 'alone'
 _PERSISTENT_DIRS = frozenset({'config', 'data'})
+_MODULE_UNAVAILABLE = '框架正在关闭或模块管理器已变更，请稍后重试'
 
 # 插件类型 (来源于市场清单的 type 字段, 不再依据是否有 path 推断)
 TYPE_COMPLETE = 'complete'  # 完整插件: 整仓库 / 仓库内某子目录, 装到 plugins/<name>/
@@ -342,6 +343,12 @@ async def _retire_install_backups():
             await finish_in_thread(cleanup)
 
 
+def _active_module_manager():
+    app = get_app()
+    mm = app.module_manager if app else None
+    return mm if mm and not getattr(mm, 'closing', False) else None
+
+
 async def _activate_stage(source, target, *, module=False, overlay=False):
     """切换、启动和回滚使用同一份旧代码，并串行化短暂的切换阶段。"""
     app = get_app()
@@ -349,6 +356,8 @@ async def _activate_stage(source, target, *, module=False, overlay=False):
     pm = app.plugin_manager if app and not module else None
     name = target.name
     async with _retire_install_backups() as retired, extension_install_lock(target):
+        if module and (mm is None or mm is not _active_module_manager()):
+            raise RuntimeError(_MODULE_UNAVAILABLE)
         previous_plugin = pm.plugins.get(name) if pm else None
         was_running = mm.is_enabled(name) if mm else bool(previous_plugin and previous_plugin.enabled)
         existing_module = module and (target / 'main.py').is_file()
@@ -367,12 +376,19 @@ async def _activate_stage(source, target, *, module=False, overlay=False):
                         remove_path(path)
                 else:
                     await finish_in_thread(_preserve_local, source, target)
+                    if mm and mm is not _active_module_manager():
+                        raise RuntimeError(_MODULE_UNAVAILABLE)
                     installation.enter_context(installed_path(str(source), str(target), retired=retired))
                 if mm:
                     if mm.discover_module(name) is None:
                         raise RuntimeError(f'未能发现已安装模块 {name}')
                     if was_running or not existing_module:
-                        if not await mm.enable(name, _persist=False):
+                        enabled = await mm.enable(name, _persist=False)
+                        if mm is not _active_module_manager():
+                            if enabled:
+                                await mm.disable(name, _persist=False)
+                            raise RuntimeError(_MODULE_UNAVAILABLE)
+                        if not enabled:
                             raise RuntimeError(f'新版模块 {name} 启动失败')
                         if not existing_module and not mm.set_module_enabled_persist(name, True):
                             await mm.disable(name, _persist=False)
@@ -390,9 +406,9 @@ async def _activate_stage(source, target, *, module=False, overlay=False):
             if mm:
                 mm.forget_stopped(name)
                 mm.discover_module(name)
-                if was_running:
+                if was_running and mm is _active_module_manager():
                     restore = mm.enable(name, _persist=False, _skip_deps=True)
-                    if not await finish_before_cancel(asyncio.create_task(restore)):
+                    if not await finish_before_cancel(asyncio.create_task(restore)) and mm is _active_module_manager():
                         raise RuntimeError(f'旧代码已恢复，模块 {name} 重新启用失败') from None
             elif was_running and pm:
                 await finish_before_cancel(asyncio.create_task(pm.reload(name)))
@@ -449,6 +465,10 @@ async def _install_repository_item(
     dest_label='plugins',
 ):
     """下载仓库 ZIP，并将指定目录安装到目标根目录。"""
+    module = dest_label == 'modules'
+    mm = _active_module_manager() if module else None
+    if module and mm is None:
+        return {'success': False, 'message': _MODULE_UNAVAILABLE}
     content = await _download_repo_zip(github_url, branch, mirror)
     if content is None:
         return {'success': False, 'message': '下载失败, 请检查网络或镜像'}
@@ -457,9 +477,11 @@ async def _install_repository_item(
     dest_root = dest_root or _plugins_dir()
     name = _safe_name(item_name) or 'unknown'
     stack = ExitStack()
-    module = dest_label == 'modules'
     try:
         source, total = await finish_in_thread(_prepare_repository, stack, content, subdir_path, dest_root, name, module)
+        # 下载和解压可能跨越一次重启，旧请求不能操作新实例。
+        if module and mm is not _active_module_manager():
+            raise RuntimeError(_MODULE_UNAVAILABLE)
         await _activate_stage(source, Path(dest_root) / name, module=module)
         return _install_result(f'{dest_label}/{name}', total)
     except Exception as exc:
@@ -603,17 +625,6 @@ async def _unload_plugin_runtime(plugin_name):
         log.debug(f'卸载插件 {plugin_name} 失败: {e}')
 
 
-async def _disable_module_runtime(module_name):
-    """卸载模块文件前停止运行，并清除持久启用状态。"""
-    try:
-        app = get_app()
-        mm = app.module_manager if app else None
-        if mm:
-            await mm.disable(module_name, _persist=False)
-    except Exception as e:
-        log.warning(f'模块停止失败 [{module_name}]: {e}')
-
-
 async def handle_market_uninstall(request: web.Request):
     """卸载已安装的插件/模块"""
     body = await request.json()
@@ -627,7 +638,10 @@ async def handle_market_uninstall(request: web.Request):
     if not safe:
         return web.json_response({'success': False, 'message': '无效名称'}, status=400)
 
+    mm = _active_module_manager() if item_type == TYPE_MODULE else None
     if item_type == TYPE_MODULE:
+        if mm is None:
+            return web.json_response({'success': False, 'message': _MODULE_UNAVAILABLE}, status=503)
         dest_dir = os.path.join(_modules_dir(), safe)
         label = f'modules/{safe}'
     else:
@@ -643,7 +657,7 @@ async def handle_market_uninstall(request: web.Request):
                     return await _uninstall_alone(safe, alone_py)
 
     async with extension_install_lock(dest_dir):
-        return await _uninstall_directory(item_type, safe, dest_dir, label, keep_data)
+        return await _uninstall_directory(safe, dest_dir, label, keep_data, mm)
 
 
 async def _uninstall_alone(safe, alone_py):
@@ -660,13 +674,18 @@ async def _uninstall_alone(safe, alone_py):
         return web.json_response({'success': False, 'message': f'删除失败: {e}'})
 
 
-async def _uninstall_directory(item_type, safe, dest_dir, label, keep_data):
+async def _uninstall_directory(safe, dest_dir, label, keep_data, mm=None):
     if not os.path.isdir(dest_dir):
         return web.json_response({'success': False, 'message': f'{label} 不存在'})
 
     try:
-        if item_type == TYPE_MODULE:
-            await _disable_module_runtime(safe)
+        if mm is not None:
+            # 等锁或停用期间可能已开始停机，不能继续删除目录。
+            if mm is not _active_module_manager():
+                raise RuntimeError(_MODULE_UNAVAILABLE)
+            await mm.disable(safe, _persist=False)
+            if mm is not _active_module_manager():
+                raise RuntimeError(_MODULE_UNAVAILABLE)
         else:
             await _unload_plugin_runtime(safe)
         if keep_data and any(
