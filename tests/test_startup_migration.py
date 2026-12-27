@@ -3,16 +3,30 @@ import hashlib
 import json
 import runpy
 import ssl
+import sys
 from pathlib import Path
 
 import pytest
 
+ENTRY = Path(__file__).resolve().parents[1] / 'main.py'
+
 
 @pytest.fixture
-def migrate(monkeypatch):
-    # main.py 配置进程级 SSL；测试完成后恢复测试进程环境。
-    monkeypatch.setattr(ssl, 'create_default_context', ssl.create_default_context)
-    return runpy.run_path(str(Path(__file__).resolve().parents[1] / 'main.py'))['_migrate_deprecated_files']
+def migrate():
+    return runpy.run_path(str(ENTRY))['_migrate_deprecated_files']
+
+
+def test_reading_entry_helpers_preserves_host_settings(monkeypatch):
+    factory = ssl.create_default_context
+    paths = [p for p in sys.path if p != str(ENTRY.parent)]
+    monkeypatch.setattr(sys, 'path', paths.copy())
+    monkeypatch.setattr(sys, 'dont_write_bytecode', False)
+
+    runpy.run_path(str(ENTRY))
+
+    assert sys.path == paths
+    assert sys.dont_write_bytecode is False
+    assert ssl.create_default_context is factory
 
 
 def test_startup_removes_only_known_files_once(tmp_path, migrate):
