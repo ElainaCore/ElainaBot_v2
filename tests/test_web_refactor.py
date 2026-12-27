@@ -14,10 +14,10 @@ from web.tools._stats import system
 def legacy_plugin(tmp_path, monkeypatch):
     monkeypatch.setattr(shared, '_base_dir', str(tmp_path))
     monkeypatch.setattr(install, 'get_app', lambda: None)
-    plugin = tmp_path / 'plugins' / 'GroupGuard'
+    plugin = tmp_path / 'plugins' / 'sample'
     plugin.mkdir(parents=True)
     (plugin / 'main.py').write_text('# old')
-    (plugin / 'reply_templates.json').write_bytes(b'{"custom":true}')
+    (plugin / 'prefs.json').write_bytes(b'{"custom":true}')
     return plugin
 
 
@@ -28,11 +28,10 @@ async def test_preserve_unloaded_plugin(legacy_plugin, update, conflict):
     data = plugin / 'data'
     if conflict:
         data.mkdir()
-        (data / 'reply_templates.json').write_bytes(b'{"current":true}')
+        (data / 'prefs.json').write_bytes(b'{"current":true}')
     if update:
         stage = plugin.parent / '__update-test'
-        (stage / 'data').mkdir(parents=True)
-        (stage / 'data' / 'reply_templates.json').write_bytes(b'{}')
+        stage.mkdir()
         (stage / 'main.py').write_text('# new')
         await install._activate_stage(stage, plugin)
         assert (plugin / 'main.py').read_text() == '# new'
@@ -44,15 +43,43 @@ async def test_preserve_unloaded_plugin(legacy_plugin, update, conflict):
         assert not (plugin / 'main.py').exists()
         assert plugin.name not in install._get_installed_names()
 
-    assert not (plugin / 'reply_templates.json').exists()
-    current = (data / 'reply_templates.json').read_bytes()
-    backups = [file.read_bytes() for file in data.glob('*.legacy-*.bak')]
+    # 在插件尚未初始化时，保留原路径及同名的现有数据，插件自行决定何时迁移。
+    assert (plugin / 'prefs.json').read_bytes() == b'{"custom":true}'
     if conflict:
-        assert current == b'{"current":true}'
-        assert backups == [b'{"custom":true}']
+        assert (data / 'prefs.json').read_bytes() == b'{"current":true}'
     else:
-        assert current == b'{"custom":true}'
-        assert backups == []
+        assert not data.exists()
+
+
+async def test_reinstall_after_keep_data_preserves_unmigrated_settings(legacy_plugin):
+    plugin = legacy_plugin
+    request = SimpleNamespace(json=AsyncMock(return_value={'name': plugin.name, 'keep_data': True}))
+    response = await install.handle_market_uninstall(request)
+    assert json.loads(response.body)['success']
+
+    stage = plugin.parent / '__update-test'
+    stage.mkdir()
+    (stage / 'main.py').write_text('# new')
+    await install._activate_stage(stage, plugin)
+
+    assert (plugin / 'prefs.json').read_bytes() == b'{"custom":true}'
+    assert plugin.name in install._get_installed_names()
+
+
+async def test_update_uses_packaged_resources_and_removes_old_code(legacy_plugin):
+    plugin = legacy_plugin
+    (plugin / 'catalog.json').write_bytes(b'{"version":1}')
+    (plugin / 'obsolete.py').touch()
+    stage = plugin.parent / '__update-test'
+    stage.mkdir()
+    (stage / 'main.py').write_text('# new')
+    (stage / 'catalog.json').write_bytes(b'{"version":2}')
+
+    await install._activate_stage(stage, plugin)
+
+    assert (plugin / 'catalog.json').read_bytes() == b'{"version":2}'
+    assert (plugin / 'prefs.json').read_bytes() == b'{"custom":true}'
+    assert not (plugin / 'obsolete.py').exists()
 
 
 async def test_update_rollback_keeps_original_layout(legacy_plugin, monkeypatch):
@@ -64,7 +91,7 @@ async def test_update_rollback_keeps_original_layout(legacy_plugin, monkeypatch)
     with pytest.raises(RuntimeError, match='load failed'):
         await install._activate_stage(stage, legacy_plugin)
     assert (legacy_plugin / 'main.py').read_text() == '# old'
-    assert (legacy_plugin / 'reply_templates.json').read_bytes() == b'{"custom":true}'
+    assert (legacy_plugin / 'prefs.json').read_bytes() == b'{"custom":true}'
     assert not (legacy_plugin / 'data').exists()
 
 
@@ -75,11 +102,12 @@ async def test_uninstall_without_retention(legacy_plugin):
     assert not legacy_plugin.exists()
 
 
-def test_same_name_module_is_not_migrated(legacy_plugin):
+def test_update_does_not_copy_module_root_json(legacy_plugin):
     stage = legacy_plugin.parent / '__update-test'
     stage.mkdir()
     install._preserve_local(stage, legacy_plugin, module=True)
     assert not (stage / 'data').exists()
+    assert not (stage / 'prefs.json').exists()
 
 
 def test_module_data_alone_is_not_an_installation(tmp_path, monkeypatch):

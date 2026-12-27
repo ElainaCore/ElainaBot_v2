@@ -2,10 +2,7 @@ from types import SimpleNamespace
 
 from core.base.python_source import read_dict_assignment
 from web.tools._bots import iter_bots
-from web.tools._market.install import (
-    _clear_dir_except_persistent,
-    _migrate_legacy_plugin_data,
-)
+from web.tools._market.install import _clear_dir_except_persistent
 
 
 def test_iter_bots_filters_explicit_manager():
@@ -55,24 +52,21 @@ def test_clear_dir_except_persistent(tmp_path):
     _clear_dir_except_persistent(str(tmp_path / 'missing'))
 
 
-def test_migrate_legacy_groupguard_templates(tmp_path):
-    plugin_dir = tmp_path / '群管'
-    plugin_dir.mkdir()
-    legacy = plugin_dir / 'reply_templates.json'
-    legacy.write_text('{"custom": true}', encoding='utf-8')
+def test_clear_directory_keeps_local_json_in_place(tmp_path):
+    (tmp_path / 'prefs.JSON').write_bytes(b'{"custom": true}')
+    (tmp_path / 'asset.json').mkdir()
+    (tmp_path / 'old.py').touch()
 
-    _migrate_legacy_plugin_data(str(plugin_dir))
+    assert _clear_dir_except_persistent(tmp_path)
 
-    assert (plugin_dir / 'data' / 'reply_templates.json').read_text(
-        encoding='utf-8'
-    ) == '{"custom": true}'
+    assert [p.name for p in tmp_path.iterdir()] == ['prefs.JSON']
+    assert (tmp_path / 'prefs.JSON').read_bytes() == b'{"custom": true}'
 
 
-def test_legacy_groupguard_migration_ignores_other_plugins(tmp_path):
-    plugin_dir = tmp_path / 'other-plugin'
-    plugin_dir.mkdir()
-    (plugin_dir / 'reply_templates.json').write_text('{}', encoding='utf-8')
+def test_module_retention_excludes_root_json(tmp_path):
+    (tmp_path / 'config').mkdir()
+    (tmp_path / 'prefs.json').touch()
 
-    _migrate_legacy_plugin_data(str(plugin_dir))
+    assert _clear_dir_except_persistent(tmp_path, module=True)
 
-    assert not (plugin_dir / 'data').exists()
+    assert [p.name for p in tmp_path.iterdir()] == ['config']
