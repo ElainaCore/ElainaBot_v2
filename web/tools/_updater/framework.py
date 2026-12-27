@@ -22,8 +22,9 @@ import yaml
 from aiohttp.helpers import get_env_proxy_for_url
 from yarl import URL
 
-from core.application import get_app
+from core.application import request_restart
 from core.base.tasks import finish_in_thread as _finish_in_thread
+from web.tools._updater.dependencies import DependencyUpdate
 from web.tools._updater.mirror import detect_environment, is_docker
 from web.tools._updater.shared import (
     DEFAULT_SKIP,
@@ -42,7 +43,7 @@ _SHA_RE = re.compile(r'[0-9a-f]{8,40}', re.IGNORECASE)
 _SQLITE_EXTENSIONS = ('.db', '.db3', '.s3db', '.sl3', '.sqlite', '.sqlite3')
 _BACKUP_RETENTION_COUNT = 3
 _UPDATE_SLOT = threading.Lock()
-UPDATE_BUSY = '已有框架更新正在进行'
+UPDATE_BUSY = '已有框架或依赖更新正在进行'
 
 
 def _normalize_version(version):
@@ -63,6 +64,7 @@ async def _proxy_settings(url):
 class FrameworkUpdater:
     def __init__(self, base_dir: str):
         self.base_dir = Path(base_dir)
+        self.dependencies = DependencyUpdate(self.base_dir)
         # 默认 Docker 部署只持久化 data 等目录，版本必须和框架代码一起替换。
         self.version_file = self.base_dir / ('.elaina-version.json' if is_docker() else 'data/version.json')
         self.settings_file = self.base_dir / 'data' / 'update_settings.json'
@@ -426,7 +428,7 @@ class FrameworkUpdater:
     def _backup_files(self, log_dir_name):
         log_prefix = os.path.join('data', log_dir_name)
         skip_prefixes = (
-            'plugins', 'modules', os.path.join('data', 'backup'), os.path.join('data', 'temp_update'),
+            'plugins', 'modules', '.pydeps', os.path.join('data', 'backup'), os.path.join('data', 'temp_update'),
             os.path.join('data', 'media'), log_prefix,
         )
         skip_contains = ('.git', '__pycache__', 'node_modules')
@@ -501,6 +503,8 @@ class FrameworkUpdater:
 
     def _should_skip(self, path):
         path = path.replace('\\', '/')
+        if path.partition('/')[0].casefold() == '.pydeps':
+            return True
         # 白名单优先: plugins/system/ 等路径不跳过
         for w in self.whitelist:
             w = w.replace('\\', '/')
@@ -722,18 +726,10 @@ class FrameworkUpdater:
 
     @staticmethod
     def _trigger_restart():
-        """更新后重启: Windows 用外部脚本, Linux/Docker 走内部重启 + os.execv"""
-        try:
-            app = get_app()
-            if app:
-                log.info('更新完成, 触发重启...')
-                app._restart_requested = True
-                if app._stop_event:
-                    app._stop_event.set()
-                return
-        except ImportError:
-            pass
-        log.warning('无法自动重启, 请手动重启')
+        if request_restart():
+            log.info('更新完成，已请求重启')
+        else:
+            log.warning('更新完成，当前应用无法自动重启，请手动重启')
 
     def update_from_upload(self, zip_file_path, version_name=None, skip_backup=False, auto_restart=False):
         """从上传的压缩包更新"""

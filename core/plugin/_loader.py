@@ -1,6 +1,5 @@
 """插件加载/卸载/导入 — PluginManager 的 Mixin"""
 
-import asyncio
 import importlib
 import importlib.machinery
 import importlib.util
@@ -11,6 +10,7 @@ import time
 import core.plugin.context as _ctx_mod
 from core.base.logger import FRAMEWORK, PLUGIN, get_logger, report_error
 from core.base.pip_helper import install_requirements as _install_deps
+from core.base.python_source import find_plugin_entry
 from core.base.tasks import finish_in_thread, shutdown_thread, wait_for_cleanup
 from core.plugin.bot_scope import plugin_bot_scope
 from core.plugin.context import PluginContext, PluginInfo
@@ -23,8 +23,6 @@ from core.plugin.decorators import (
 
 log = get_logger(FRAMEWORK, '插件管理')
 
-_ENTRY_NAMES = frozenset({'index.py', 'app.py', 'main.py'})
-_SOURCE_SETTLE_DELAY = 0.25
 _SHUTDOWN_HOOK_TIMEOUT = 3
 
 
@@ -35,15 +33,21 @@ def _clear_pending():
     _pending_interceptors.clear()
 
 
-def _collect_pending(file_name=''):
-    for callback in (*_pending_handlers, *_pending_interceptors):
-        callback['_file'] = file_name
-    return (
-        list(_pending_handlers),
-        [(func, is_coro, file_name) for func, is_coro in _pending_on_load],
-        [(func, is_coro, file_name) for func, is_coro in _pending_on_unload],
-        list(_pending_interceptors),
-    )
+def _collect_pending(manager, name, file_name=''):
+    """禁用包内子文件只过滤处理器和拦截器，已导入子文件的生命周期随整包执行。"""
+    def handlers(pending):
+        return [dict(item, _file=file_name) for item in pending if not manager.is_callback_disabled(name, item['func'], file_name)]
+
+    def hooks(pending):
+        return [(func, is_coro, file_name) for func, is_coro in pending]
+
+    return handlers(_pending_handlers), hooks(_pending_on_load), hooks(_pending_on_unload), handlers(_pending_interceptors)
+
+
+def _check_syntax(paths):
+    for path in paths:
+        with open(path, 'rb') as source:
+            compile(source.read(), path, 'exec', dont_inherit=True)
 
 
 async def _run_hooks(manager, funcs, name, *, strict=False, strict_hooks=None, shutdown=False):
@@ -94,6 +98,8 @@ def _read_plugin_meta(module):
 class _LoaderMixin:
     """插件加载/卸载/导入逻辑"""
 
+    _find_large_entry = staticmethod(find_plugin_entry)
+
     def is_load_disabled(self, name):
         entry = self._find_large_entry(os.path.join(self._dir, name))
         return name in self._disabled_plugins or bool(entry and f'{name}/{os.path.basename(entry)[:-3]}' in self._disabled_plugins)
@@ -133,38 +139,39 @@ class _LoaderMixin:
             except Exception as e:
                 report_error(PLUGIN, name, e)
         self._rebuild_handler_list()
-        self._snapshot_all_mtimes()
         log.info(f'插件加载完成: {loaded}/{len(dirs)} 个 (大型 {large}, 跳过 {skipped}), 共 {self.handler_count} 个处理器')
 
-    async def load(self, name, *, strict=False, strict_files=None):
+    async def load(self, name, *, strict=False, strict_files=None, _observed=None):
         plugin_dir = os.path.join(self._dir, name)
         async with self._lock:
-            entry, py_files = self._find_sources(plugin_dir)
-            if not entry and not py_files and name in self._plugins:
-                # 编辑器或安装器替换文件/目录时可能短暂缺失，复核后才卸载。
-                await asyncio.sleep(_SOURCE_SETTLE_DELAY)
-                entry, py_files = self._find_sources(plugin_dir)
+            if _observed is not None and self._watched_sources.get(name) is not _observed:
+                return False  # 扫描后发生了手动重载或卸载。
+            sources = await finish_in_thread(self._source_snapshot, plugin_dir)
+            entry, py_files = self._find_sources(plugin_dir, sources)
+            # 每个版本只尝试一次。市场严格安装的新插件需成功后才纳入监视。
+            if name in self._watched_sources or (not strict and (entry or py_files)):
+                self._watched_sources[name] = sources
             if not entry and not py_files:
-                if name in self._plugins:
-                    self._missing_sources.add(name)
                 await self._unload_plugin(name)
-                self._rebuild_handler_list()
                 if strict:
                     raise FileNotFoundError(f'插件 [{name}] 缺少源文件: {plugin_dir}')
                 return False
             py_files = [p for p in py_files if f'{name}/{os.path.basename(p)[:-3]}' not in self._disabled_plugins]
             if self.is_load_disabled(name) or not (entry or py_files):
-                self._missing_sources.discard(name)
-                await self._unload_plugin(name)
-                self._rebuild_handler_list()
+                await self._unload_plugin(name, unwatch=True)
                 return False
+            if name in self._plugins:
+                # 预检入口和已导入的文件，普通插件中独立的失败文件仍可单独修复。
+                paths = self._active_sources(name, sources if entry else py_files)
+                if entry:
+                    paths.add(entry)
+                await finish_in_thread(_check_syntax, paths)
             if not await _install_deps(name, plugin_dir, skip_if_met=True):
                 raise RuntimeError(f'插件 [{name}] 依赖未就绪，请查看依赖安装日志')
-            if name in self._plugins:
-                await self._unload_plugin(name)
+            await self._unload_plugin(name)
             if self.is_load_disabled(name):
                 # 依赖安装和旧插件的卸载钩子均可挂起，停用后不再导入新代码。
-                self._rebuild_handler_list()
+                self._watched_sources.pop(name, None)
                 return False
             try:
                 if entry:
@@ -173,17 +180,15 @@ class _LoaderMixin:
                     await self._load_files(name, plugin_dir, py_files, strict=strict, strict_files=strict_files)
             except BaseException:
                 self._clear_imports(name)
-                self._rebuild_handler_list()
                 raise
             finally:
                 _ctx_mod.ctx = None
                 _clear_pending()
             # 启动钩子运行期间收到的停用也要在发布处理器前生效。
             if self.is_load_disabled(name):
-                await self._unload_plugin(name)
-                self._rebuild_handler_list()
+                await self._unload_plugin(name, unwatch=True)
                 return False
-            self._missing_sources.discard(name)
+            self._watched_sources[name] = sources
             return True
 
     async def _load_files(self, name, plugin_dir, py_files, *, strict, strict_files):
@@ -205,7 +210,7 @@ class _LoaderMixin:
                     spec.loader.exec_module(module)
                 if first_module is None:
                     first_module = module
-                h, lo, ul, ic = _collect_pending(fname)
+                h, lo, ul, ic = _collect_pending(self, name, fname)
                 if strict_hooks is not None and fname in strict_files:
                     strict_hooks.update(func for func, _, _ in lo)
                 all_h.extend(h)
@@ -244,53 +249,49 @@ class _LoaderMixin:
         start = time.time()
         with plugin_bot_scope(self, name):
             module = self._import_plugin(name, plugin_dir, entry)
-        h, lo, ul, ic = _collect_pending()
-        # 过滤禁用子模块
-        h = [x for x in h if not self.is_callback_disabled(name, x['func'])]
-        ic = [x for x in ic if not self.is_callback_disabled(name, x['func'])]
+        h, lo, ul, ic = _collect_pending(self, name)
         plugin = _finalize_plugin(name, plugin_dir, module, plugin_ctx, h, lo, ul, ic, start, is_large=True)
         await _run_load_hooks(self, plugin, strict)
         self._plugins[name] = plugin
         get_logger(PLUGIN, name).info(f'大型插件加载完成 ({len(h)} 个处理器, {plugin.load_time:.2f}s)')
 
-    async def reload(self, name, *, strict=False, strict_files=None):
-        loaded = await self.load(name, strict=strict, strict_files=strict_files)
+    async def reload(self, name, *, strict=False, strict_files=None, _observed=None):
+        loaded = await self.load(name, strict=strict, strict_files=strict_files, _observed=_observed)
         if not loaded:
             return False
         self._rebuild_handler_list()
-        pdir = os.path.join(self._dir, name)
-        if os.path.isdir(pdir):
-            self._scan_plugin_mtimes(pdir)
         info = self._plugins.get(name)
         log.info(f'🔄 插件热重载: {name} ({len(info.handlers) if info else 0} 个处理器, {info.load_time:.2f}s)' if info else f'🔄 插件热重载: {name}')
         return True
 
     async def unload(self, name):
         async with self._lock:
-            self._missing_sources.discard(name)
-            if name not in self._plugins:
-                return False
-            await self._unload_plugin(name)
-            self._rebuild_handler_list()
-            return True
+            return await self._unload_plugin(name, unwatch=True)
 
     async def unload_all(self):
         """所有机器人排空后按加载的逆序卸载，最后统一清理分发索引。"""
         async with self._lock:
+            self._watched_sources.clear()
             try:
                 for name in reversed(tuple(self._plugins)):
                     await self._unload_plugin(name, shutdown=True)
             finally:
                 self._rebuild_handler_list()
 
-    async def _unload_plugin(self, name, *, shutdown=False):
+    async def _unload_plugin(self, name, *, shutdown=False, unwatch=False):
+        if unwatch:
+            self._watched_sources.pop(name, None)
         plugin = self._plugins.pop(name, None)
         if not plugin:
-            return
+            return False
+        if not shutdown:
+            # 卸载钩子可能挂起，在释放资源前撤下旧实例的分发入口。
+            self._rebuild_handler_list()
         try:
             await _run_hooks(self, plugin.on_unload_funcs, name, shutdown=shutdown)
         finally:
             self._clear_imports(name)
+        return True
 
     def _clear_registrations(self, name, file_name=None):
         from core.base.config import cfg
@@ -316,26 +317,28 @@ class _LoaderMixin:
 
     # ==================== 发现与导入 ====================
 
-    def _find_sources(self, plugin_dir):
-        entry = self._find_large_entry(plugin_dir)
+    @staticmethod
+    def _active_sources(name, sources):
+        prefix = f'plugins.{name}.'
+        return {
+            path for key, module in tuple(sys.modules.items())
+            if key.startswith(prefix) and (path := getattr(module, '__file__', None)) in sources
+        }
+
+    @staticmethod
+    def _find_sources(plugin_dir, sources=None):
+        """支持按目录独立发现，也可以复用热重载快照。"""
+        directory = os.path.normpath(plugin_dir)
+        entry = find_plugin_entry(directory, sources)
         if entry:
             return entry, []
+        if sources is not None:
+            return None, sorted(path for path in sources if os.path.dirname(path) == directory)
         try:
-            return None, self._list_py_files(plugin_dir)
+            with os.scandir(directory) as files:
+                return None, sorted(f.path for f in files if f.name.endswith('.py') and not f.name.startswith('_') and f.is_file())
         except (FileNotFoundError, NotADirectoryError):
             return None, []
-
-    @staticmethod
-    def _list_py_files(plugin_dir):
-        return sorted(os.path.join(plugin_dir, f) for f in os.listdir(plugin_dir) if f.endswith('.py') and not f.startswith('_') and f not in _ENTRY_NAMES)
-
-    @staticmethod
-    def _find_large_entry(plugin_dir):
-        for c in ('index.py', 'app.py', 'main.py'):
-            p = os.path.join(plugin_dir, c)
-            if os.path.isfile(p):
-                return p
-        return None
 
     @staticmethod
     def _register_pkg(mod_name, path):

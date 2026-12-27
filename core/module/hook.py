@@ -2,6 +2,8 @@
 
 import asyncio
 from collections import defaultdict
+from collections.abc import Callable
+from typing import NamedTuple
 
 from core.base.logger import FRAMEWORK, get_logger
 from core.module.connection_status import ConnectionStatusManager
@@ -9,6 +11,15 @@ from core.module.group_lifecycle import GroupLifecycleManager
 from core.plugin.bot_scope import current_allowed_bots, current_plugin_scope, use_plugin_scope
 
 log = get_logger(FRAMEWORK, 'Hook')
+
+
+class _Hook(NamedTuple):
+    priority: int
+    owner: str
+    callback: Callable
+    is_coro: bool
+    plugin_scope: tuple | None
+    module_scope: object | None
 
 
 def _hook_bot_ids(data, appid=None):
@@ -25,12 +36,13 @@ class HookManager:
     def __init__(self):
         self.group_lifecycle = GroupLifecycleManager()
         self.connection_status = ConnectionStatusManager()
-        self._hooks = defaultdict(list)  # {name: [(pri, owner, cb, is_coro, plugin_scope)]}
+        self._hooks: dict[str, list[_Hook]] = defaultdict(list)
         self._sorted = {}
 
-    def register(self, hook_name, callback, *, owner='unknown', priority=100):
+    def register(self, hook_name, callback, *, owner='unknown', priority=100, module_scope=None):
         """注册 hook 回调 (priority 越小越先执行)"""
-        self._hooks[hook_name].append((priority, owner, callback, asyncio.iscoroutinefunction(callback), current_plugin_scope()))
+        plugin_scope = current_plugin_scope() if module_scope is None else None
+        self._hooks[hook_name].append(_Hook(priority, owner, callback, asyncio.iscoroutinefunction(callback), plugin_scope, module_scope))
         self._sorted.pop(hook_name, None)
 
     def unregister(self, hook_name, callback):
@@ -38,20 +50,23 @@ class HookManager:
         entries = self._hooks.get(hook_name)
         if not entries:
             return
-        self._hooks[hook_name] = [e for e in entries if e[2] is not callback]
+        self._hooks[hook_name] = [e for e in entries if e.callback is not callback]
         self._sorted.pop(hook_name, None)
 
     def unregister_owner(self, owner):
         """注销某个 owner 的所有 hook"""
-        self._remove_hooks(lambda entry: entry[1] == owner)
+        self._remove_hooks(lambda entry: entry.owner == owner)
 
-    def unregister_module(self, owner):
-        """停用模块时保留同名插件注册的回调。"""
-        self._remove_hooks(lambda entry: entry[1] == owner and entry[4] is None)
+    def unregister_module(self, owner, *, module_scope=None):
+        """管理器按本次加载的身份清理，旧调用方仍可显式按名称注销。"""
+        if module_scope is not None:
+            self._remove_hooks(lambda entry: entry.module_scope is module_scope)
+        else:
+            self._remove_hooks(lambda entry: entry.owner == owner and entry.plugin_scope is None)
 
     def unregister_plugin(self, owns):
         """按插件注册时的身份注销，避免误删同名模块的回调。"""
-        self._remove_hooks(lambda entry: owns(entry[4]))
+        self._remove_hooks(lambda entry: owns(entry.plugin_scope))
         for manager in (self.group_lifecycle, self.connection_status):
             for subscription in tuple(manager._subscriptions.values()):
                 if owns(subscription._plugin_scope):
@@ -73,17 +88,18 @@ class HookManager:
         cached = self._sorted.get(hook_name)
         if cached is not None:
             return cached
-        result = sorted(self._hooks.get(hook_name, []), key=lambda x: x[0])
+        result = sorted(self._hooks.get(hook_name, []), key=lambda entry: entry.priority)
         self._sorted[hook_name] = result
         return result
 
     def _active_hooks(self, hook_name):
-        for _, owner, cb, is_coro, scope in self._get_sorted(hook_name):
+        for entry in self._get_sorted(hook_name):
+            scope = entry.plugin_scope
             if scope is not None:
                 manager, name, file_name = scope
-                if manager.is_callback_disabled(name, cb, file_name):
+                if manager.is_callback_disabled(name, entry.callback, file_name):
                     continue
-            yield owner, cb, is_coro, scope
+            yield entry.owner, entry.callback, entry.is_coro, scope
 
     async def emit(self, hook_name, *args, **kwargs):
         """广播执行 — 依次调用所有回调, 异常不中断"""
@@ -126,7 +142,7 @@ class HookManager:
 
     def list_hooks(self):
         """列出所有已注册 hook"""
-        return {name: [{'owner': e[1], 'priority': e[0]} for e in self._get_sorted(name)] for name, entries in self._hooks.items() if entries}
+        return {name: [{'owner': e.owner, 'priority': e.priority} for e in self._get_sorted(name)] for name, entries in self._hooks.items() if entries}
 
     def clear(self):
         self._hooks.clear()

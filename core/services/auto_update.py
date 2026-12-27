@@ -117,7 +117,8 @@ class AutoUpdateService:
             temp.write_text(json.dumps({'version': latest, 'updated': result.get('updated', 0)}, ensure_ascii=False), encoding='utf-8')
             os.replace(temp, pending)
             await self._notify(f'框架更新完成：{latest}，更新 {result.get("updated", 0)} 个文件，即将重启。')
-            updater._trigger_restart()
+            if not self._app.request_restart():
+                log.warning('更新完成，当前应用无法自动重启，请手动重启')
         finally:
             self._running = False
 

@@ -7,6 +7,7 @@ import contextlib
 import hashlib
 import os
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 from core.base.logger import FRAMEWORK, get_logger
@@ -26,10 +27,21 @@ def _log_upload_issue(file_type, message):
         log.warning(message)
 
 
-def _record_upload_error(event, resp):
-    """只记录首个上传失败原因 (如 URL 直传的时长超限), 回退上传失败不覆盖"""
-    if event and not event.error:
-        event.error = resp
+@dataclass(slots=True)
+class MediaUpload:
+    """一次发送的上传状态，直传、下载回退和语音分段共用。"""
+
+    media_upload_endpoint: str
+    error: object = None
+
+
+def _record_upload_result(event, error):
+    """独立上传更新事件结果，组合上传只保留本次的首个失败原因。"""
+    if event is None:
+        return
+    if isinstance(event, MediaUpload) and event.error is not None:
+        return
+    event.error = error
 
 
 # ==================== 上传 ====================
@@ -37,9 +49,8 @@ def _record_upload_error(event, resp):
 
 async def upload_media_bytes(sender, file_bytes, file_type, endpoint, *, file_name=None, event=None):
     """上传媒体 bytes, 返回 file_info (>5MB 自动分片)"""
-    if not file_bytes:
-        return None
-    if not isinstance(file_bytes, bytes | str):
+    if not file_bytes or not isinstance(file_bytes, bytes | str):
+        _record_upload_result(event, None)
         return None
     # 大文件走分片，OpenAPI 重试统一由请求层负责。
     if isinstance(file_bytes, bytes) and len(file_bytes) > CHUNK_THRESHOLD:
@@ -60,9 +71,10 @@ async def upload_media_bytes(sender, file_bytes, file_type, endpoint, *, file_na
         req_data['file_name'] = file_name
     success, resp = await sender.post_json(endpoint, req_data)
     if success and isinstance(resp, dict) and resp.get('file_info'):
+        _record_upload_result(event, None)
         return resp['file_info']
     if event:
-        _record_upload_error(event, resp)
+        _record_upload_result(event, resp)
     else:
         _log_upload_issue(file_type, f'[{sender._appid}] 上传失败: 无 file_info (endpoint={endpoint}, resp={resp})')
     return None
@@ -91,14 +103,14 @@ async def upload_media_via_url(
     """通过 URL 上传媒体, 返回 file_info；可选同时返回 API 响应。"""
     endpoint = _resolve_upload_ep(target_group_id, target_user_id, event)
     if not endpoint:
+        _record_upload_result(event, None)
         return (None, None) if return_response else None
     req_data = {'srv_send_msg': False, 'file_type': file_type, 'url': url}
     if file_name:
         req_data['file_name'] = file_name
     success, resp = await sender.post_json(endpoint, req_data)
     result = resp.get('file_info') if success and isinstance(resp, dict) else None
-    if not result:
-        _record_upload_error(event, resp)
+    _record_upload_result(event, None if result else resp)
     return (result, resp) if return_response else result
 
 
@@ -124,11 +136,14 @@ def _chunk_upload_host():
 
 async def _run_chunked_upload(sender, file_type, upload, event):
     try:
-        return await upload
+        info = await upload
+        _record_upload_result(event, None)
+        return info
     except _ChunkUploadError as exc:
-        _record_upload_error(event, exc.args[0])
+        _record_upload_result(event, exc.args[0])
         return None
     except Exception as exc:
+        _record_upload_result(event, None)
         _log_upload_issue(file_type, f'[{sender._appid}] 分片上传失败: {exc}')
         return None
 
@@ -201,7 +216,7 @@ async def upload_local_file(sender, file_path, size, endpoint, *, file_name, fil
             return await _run_chunked_upload(sender, file_type, upload, event), label
     except OSError as error:
         response = {'code': -1, 'message': f'无法准备本地上传文件: {error}'}
-        _record_upload_error(event, response)
+        _record_upload_result(event, response)
         _log_upload_issue(file_type, f'[{sender._appid}] {response["message"]}')
         return None, label
 

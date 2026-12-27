@@ -1,98 +1,70 @@
-"""机器人重启"""
+"""面板重启优先走框架生命周期，没有应用实例时由外部脚本接管。"""
 
 import os
 import subprocess
 import sys
 import threading
+from pathlib import Path
 
 from aiohttp import web
 
-from core.application import close_console_window, get_app
-from core.base.restart import RESTART_RECOVERY_ENV, stop_child_processes
+from core.application import close_console_window, get_app, request_restart
+from core.base.restart import stop_child_processes
 
+_base_dir: Path | None = None
 _IS_WINDOWS = sys.platform == 'win32'
-_base_dir = ''
 
 
 def set_context(base_dir: str):
     global _base_dir
-    _base_dir = base_dir
+    _base_dir = Path(base_dir).resolve()
 
 
-_WIN_TEMPLATE = """import os, sys, time, subprocess
-def main():
+# 使用命令行参数传入入口路径，避免将路径拼接进 Python 源码。
+_RESTARTER = """import os, subprocess, sys, time
+
+command = [sys.executable, sys.argv[1]]
+if sys.platform == 'win32':
     time.sleep(3)
-    main_path = r"{main_py}"
-    os.chdir(os.path.dirname(main_path))
-    env = os.environ.copy()
-    env["{restart_env}"] = "1"
-    subprocess.Popen([sys.executable, main_path], creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
-                     cwd=os.path.dirname(main_path), env=env)
+    subprocess.Popen(command, creationflags=subprocess.CREATE_NEW_CONSOLE)
     time.sleep(1)
-    try: os.remove(__file__)
-    except OSError: pass
-    sys.exit(0)
-if __name__ == "__main__":
-    main()
+else:
+    time.sleep(1)
+try:
+    os.remove(__file__)
+except OSError:
+    pass
+if sys.platform != 'win32':
+    os.execv(sys.executable, command)
 """
 
-_UNIX_TEMPLATE = """import os, sys, time
-def main():
-    main_path = r"{main_py}"
-    time.sleep(1)
-    os.chdir(os.path.dirname(main_path))
-    try: os.remove(__file__)
-    except OSError: pass
-    os.environ["{restart_env}"] = "1"
-    os.execv(sys.executable, [sys.executable, main_path])
-if __name__ == "__main__":
-    main()
-"""
+
+def _exit_windows():
+    close_console_window()
+    os._exit(0)
+
+
+def _restart_without_app(base_dir: Path):
+    script = base_dir / 'data' / 'bot_restarter.py'
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text(_RESTARTER, encoding='utf-8')
+    stop_child_processes()
+    command = [sys.executable, str(script), str(base_dir / 'main.py')]
+    if _IS_WINDOWS:
+        subprocess.Popen(command, cwd=base_dir, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        threading.Timer(1, _exit_windows).start()
+    else:
+        subprocess.Popen(command, cwd=base_dir, start_new_session=True)
 
 
 async def handle_restart(request: web.Request):
-    # 优雅重启
-    try:
-        app = get_app()
-        if app:
-            app._restart_requested = True
-            if app._stop_event:
-                app._stop_event.set()
-            return web.json_response({'success': True, 'message': '正在重启...'})
-    except ImportError:
-        pass
-
-    # 兜底: 用外部脚本重启
-    main_py = os.path.join(_base_dir, 'main.py')
-    if not os.path.exists(main_py):
-        return web.json_response({'success': False, 'error': 'main.py 不存在'})
-
-    data_dir = os.path.join(_base_dir, 'data')
-    os.makedirs(data_dir, exist_ok=True)
-    restarter = os.path.join(data_dir, 'bot_restarter.py')
-
-    try:
-        stop_child_processes()
-        script = (
-            _WIN_TEMPLATE.format(main_py=main_py, restart_env=RESTART_RECOVERY_ENV)
-            if _IS_WINDOWS
-            else _UNIX_TEMPLATE.format(main_py=main_py, restart_env=RESTART_RECOVERY_ENV)
-        )
-
-        with open(restarter, 'w', encoding='utf-8') as f:
-            f.write(script)
-
-        if _IS_WINDOWS:
-            creationflags = subprocess.__dict__.get('CREATE_NO_WINDOW', 0)
-            subprocess.Popen([sys.executable, restarter], cwd=_base_dir, creationflags=creationflags)
-
-            def _delayed_exit():
-                close_console_window()
-                os._exit(0)
-
-            threading.Timer(1, _delayed_exit).start()
-        else:
-            subprocess.Popen([sys.executable, restarter], cwd=_base_dir, start_new_session=True)
-        return web.json_response({'success': True, 'message': '正在重启...'})
-    except Exception as e:
-        return web.json_response({'success': False, 'error': str(e)})
+    if not request_restart():
+        if get_app() is not None:
+            return web.json_response({'success': False, 'message': '框架正在关闭，无法重启'}, status=503)
+        if _base_dir is None or not (_base_dir / 'main.py').is_file():
+            return web.json_response({'success': False, 'error': 'main.py 不存在'})
+        try:
+            _restart_without_app(_base_dir)
+        except Exception as exc:
+            return web.json_response({'success': False, 'error': str(exc)})
+    return web.json_response({'success': True, 'message': '正在重启...'})

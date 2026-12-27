@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import gc
 import logging
+import math
 import os
 import platform
 import time
@@ -36,7 +37,7 @@ def set_context(bot_manager, start_time=None):
 _cpu_model_cache = None
 
 
-def _cpu_model():
+def _cpu_model(cores):
     global _cpu_model_cache
     if _cpu_model_cache:
         return _cpu_model_cache
@@ -63,10 +64,19 @@ def _cpu_model():
         with contextlib.suppress(Exception):
             model = platform.processor() or ''
     if not model:
-        cores = psutil.cpu_count(logical=True)
-        model = f'{cores} 核处理器'
+        return f'{cores} 核处理器' if cores else ''
     _cpu_model_cache = model
     return model
+
+
+def _sample_cpu(reader, **kwargs):
+    """分别采样，缺失的指标交由面板显示为不可用。"""
+    try:
+        value = reader(**kwargs)
+        return value if value is not None and math.isfinite(value) and value >= 0 else None
+    except Exception as exc:
+        log.debug('读取 CPU 指标失败: %s', exc)
+        return None
 
 
 def get_system_info() -> dict:
@@ -82,12 +92,9 @@ def get_system_info() -> dict:
     rss_mb = mem.rss / (1024**2)
     mem_total_mb = sys_mem.total / (1024**2)
 
-    try:
-        cpu_cores = psutil.cpu_count(logical=True)
-        cpu_pct = max(proc.cpu_percent(interval=0.05), 1.0)
-        sys_cpu = max(psutil.cpu_percent(interval=0.05), 5.0)
-    except Exception:
-        cpu_cores, cpu_pct, sys_cpu = 1, 1.0, 5.0
+    cpu_cores = _sample_cpu(psutil.cpu_count, logical=True)
+    cpu_pct = _sample_cpu(proc.cpu_percent, interval=0.05)
+    sys_cpu = _sample_cpu(psutil.cpu_percent, interval=0.05)
 
     uptime = int((datetime.now() - _start_time).total_seconds())
     try:
@@ -128,10 +135,10 @@ def get_system_info() -> dict:
                 log.debug(f'统计群数失败: {e}')
 
     return {
-        'cpu_percent': round(sys_cpu, 1),
-        'framework_cpu_percent': round(cpu_pct, 1),
+        'cpu_percent': round(sys_cpu, 1) if sys_cpu is not None else None,
+        'framework_cpu_percent': round(cpu_pct, 1) if cpu_pct is not None else None,
         'cpu_cores': cpu_cores,
-        'cpu_model': _cpu_model(),
+        'cpu_model': _cpu_model(cpu_cores),
         'memory_percent': round(sys_mem.percent, 1),
         'memory_used': round(sys_mem.used / (1024**2), 1),
         'memory_total': round(mem_total_mb, 1),

@@ -4,8 +4,6 @@ import contextlib
 
 import psutil
 
-RESTART_RECOVERY_ENV = 'ELAINABOT_RESTART_RECOVERY'
-
 
 def stop_child_processes(timeout: float = 3, *, parent_pid: int | None = None) -> list[int]:
     """停止指定进程的全部后代，默认以当前进程为根。"""

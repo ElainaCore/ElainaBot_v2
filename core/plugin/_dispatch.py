@@ -15,10 +15,10 @@ from weakref import WeakSet
 from core.base.config import cfg
 from core.base.logger import FRAMEWORK, PLUGIN, get_logger, report_error
 from core.base.tasks import spawn
+from core.message._sender_log import ReplyLogCallback
 from core.message.event import GROUP_MESSAGE_CREATE, INTERACTION_CREATE, MESSAGE_TYPES, NUDGE_SOURCE_TYPES, is_non_at_group_message
 from core.message.sender import MessageSender
 from core.plugin.bot_scope import bot_is_visible, plugin_bot_scope
-from core.plugin.context import _make_reply_log_cb
 
 if TYPE_CHECKING:
     from core.message.event import Event
@@ -617,7 +617,7 @@ class _DispatchMixin:
             log_service = self._get_log_service(event)
             for h, match in matched:
                 plugin_name: str = h['name'] or h.get('_plugin', '')
-                event._reply_log_cb = _make_reply_log_cb(plugin_name, log_service)
+                event._reply_log_cb = ReplyLogCallback(plugin_name, log_service)
                 event._reply_plugin_name = plugin_name or ''
                 await self._exec_handler(h, event, match, plugin_name, user_id, et, content)
                 if id(event) in self._detached_sync:

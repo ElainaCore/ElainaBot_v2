@@ -5,10 +5,8 @@ from datetime import datetime
 
 from aiohttp import web
 
-from core.base.python_source import read_dict_assignment
+from core.base.python_source import find_plugin_entry, read_dict_assignment
 from web.tools._plugin_mgr.shared import (
-    ENTRY_CANDIDATES,
-    find_entry,
     get_pm,
     log,
     plugins_dir,
@@ -99,7 +97,8 @@ def _scan_plugins():
         is_system = dir_name == 'system'
 
         # 持久化禁用状态: 目录级 或 入口文件级
-        entry_path = find_entry(plugin_dir)
+        entry_path = find_plugin_entry(plugin_dir)
+        is_large = entry_path is not None
         if entry_path:
             entry_stem = os.path.basename(entry_path)[:-3]
             persist_disabled = dir_name in disabled_set or f'{dir_name}/{entry_stem}' in disabled_set
@@ -112,7 +111,6 @@ def _scan_plugins():
 
         pinfo = plugin_info_map.get(dir_name, {})
         mtime = datetime.fromtimestamp(os.path.getmtime(entry_path)).strftime('%Y-%m-%d %H:%M:%S')
-        is_large = find_entry(plugin_dir) is not None
         loaded = dir_name in (pm.plugins if pm else {})
         enabled = loaded and not persist_disabled
 
@@ -153,11 +151,12 @@ def _scan_plugin_dirs():
             continue
         is_system = dir_name == 'system'
         pinfo = plugin_info_map.get(dir_name, {})
-        has_entry = any(e in os.listdir(dir_path) for e in ENTRY_CANDIDATES)
+        entry_path = find_plugin_entry(dir_path)
+        has_entry = entry_path is not None
         files = _scan_py_files(dir_path, read_meta=not has_entry)
 
         # 入口文件禁用 = 整体禁用
-        entry_file = next((f['name'] for f in files if f['name'] in ENTRY_CANDIDATES), None)
+        entry_file = os.path.basename(entry_path) if entry_path else None
         entry_key = f'{dir_name}/{entry_file[:-3]}' if entry_file else ''
         persist_disabled = dir_name in disabled_set or entry_key in disabled_set
 

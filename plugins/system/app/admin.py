@@ -9,7 +9,7 @@ from pathlib import Path
 
 from core.base.config import cfg
 from core.base.logger import PLUGIN, get_logger
-from core.base.restart import RESTART_RECOVERY_ENV, stop_child_processes
+from core.base.restart import stop_child_processes
 from core.plugin._blacklist import get_blacklist_map, set_blacklist_map
 from core.plugin.decorators import handler, on_load
 
@@ -96,33 +96,24 @@ async def _save_restart_status(event):
     await asyncio.to_thread(save_json, _RESTART_STATUS_FILE, data)
 
 
-def _do_restart():
-    """通过应用生命周期执行重启，并在退出前写回数据库缓冲。"""
-    try:
-        from core.application import get_app
+async def _request_restart(event, message):
+    """发出通知后请求优雅重启，缺少应用实例时直接替换当前进程。"""
+    from core.application import get_app
 
-        app = get_app()
-        if app:
-            app._restart_requested = True
-            if app._stop_event:
-                app._stop_event.set()
-            return
-    except ImportError:
-        pass
-    # 应用实例不可用时直接替换当前进程
-    python = sys.executable
-    stop_child_processes()
-    env = os.environ.copy()
-    env[RESTART_RECOVERY_ENV] = '1'
-    os.execve(python, [python] + sys.argv, env)
+    app = get_app()
+    await _save_restart_status(event)
+    await reply(event, message)
+    if app is None:
+        stop_child_processes()
+        os.execv(sys.executable, [sys.executable, *sys.argv])
+    elif not app.request_restart():
+        _RESTART_STATUS_FILE.unlink(missing_ok=True)
+        await reply(event, '框架未运行或正在关闭，无法自动重启。')
 
 
 @handler(r'^重启$', name='重启', desc='重启机器人进程', owner_only=True)
 async def restart_bot(event, match):
-    await _save_restart_status(event)
-    await reply(event, f'<@{event.user_id}>\n🔄 正在重启...')
-    await asyncio.sleep(0.5)
-    _do_restart()
+    await _request_restart(event, f'<@{event.user_id}>\n🔄 正在重启...')
 
 
 # ==================== 框架更新 ====================
@@ -206,10 +197,7 @@ async def update_framework(event, match):
     if not result.get('success'):
         return await reply(event, f'<@{event.user_id}>\n❌ 更新失败: {result.get("message", "未知错误")}')
 
-    await _save_restart_status(event)
-    await reply(event, f'<@{event.user_id}>\n✅ {result.get("message", "更新成功")}\n🔄 正在重启...')
-    await asyncio.sleep(0.5)
-    _do_restart()
+    await _request_restart(event, f'<@{event.user_id}>\n✅ {result.get("message", "更新成功")}\n🔄 正在重启...')
 
 
 # ==================== 重启完成检测 ====================

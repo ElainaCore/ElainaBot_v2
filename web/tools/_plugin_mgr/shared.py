@@ -69,20 +69,6 @@ def validate_config_path(raw_path):
     return abs_path, None
 
 
-# ==================== 插件入口探测 ====================
-
-ENTRY_CANDIDATES = ('index.py', 'app.py', 'main.py')
-
-
-def find_entry(plugin_dir):
-    """查找插件入口文件 (与 PluginManager._find_large_entry 一致)"""
-    for name in ENTRY_CANDIDATES:
-        path = os.path.join(plugin_dir, name)
-        if os.path.isfile(path):
-            return path
-    return None
-
-
 # ==================== 配置文件格式检测 ====================
 
 # 只把明确的配置格式暴露给配置编辑器。普通文本、日志和备份文件不属于配置，

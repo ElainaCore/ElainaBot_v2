@@ -41,17 +41,27 @@ _DEFAULT_MANIFEST = {
 class ModuleContext(BaseContext):
     """模块上下文，额外提供群生命周期和连接状态订阅。"""
 
-    __slots__ = ('_group_subscriptions', '_subscriptions_closed', '_connection_subscriptions')
+    __slots__ = ('_group_subscriptions', '_subscriptions_closed', '_connection_subscriptions', '_hook_scope')
 
     def __init__(self, name, module_dir, hook_manager):
         super().__init__(name, module_dir, EXTENSION, hook_manager)
         self._group_subscriptions = WeakSet()
         self._connection_subscriptions = WeakSet()
         self._subscriptions_closed = False
+        self._hook_scope = object()
 
     @property
     def module_dir(self):
         return self._root_dir
+
+    def register_hook(self, hook_name, callback, *, priority=100):
+        """每次 setup 独立拥有其回调，展示名只用于日志和面板。"""
+        if self._subscriptions_closed:
+            raise RuntimeError('module context is unloaded')
+        self._hooks.register(hook_name, callback, owner=self.name, priority=priority, module_scope=self._hook_scope)
+
+    def _unregister_hooks(self):
+        self._hooks.unregister_module(self.name, module_scope=self._hook_scope)
 
     @property
     def group_lifecycle_api_version(self):
@@ -347,7 +357,7 @@ class ModuleManager:
                 report_error(EXTENSION, name, e)
             finally:
                 info.task = None
-                self._hook_manager.unregister_module(info.display_name or name)
+                info.ctx._unregister_hooks()
                 info.module = info.instance = info.ctx = None
                 self._forget_imports(name)
             if _persist and not self._closing:
@@ -477,7 +487,7 @@ class ModuleManager:
         """卸载已运行的模块，或回收 setup 被中断时已创建的资源。"""
         display_name = info.display_name or info.name
         info.ctx._close_subscriptions()
-        self._hook_manager.unregister_module(display_name)
+        info.ctx._unregister_hooks()
         module = info.module
         info.module = info.instance = info.ctx = None
         try:

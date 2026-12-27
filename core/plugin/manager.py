@@ -33,8 +33,8 @@ class PluginManager(_LoaderMixin, _WatcherMixin, _DispatchMixin, _BlacklistMixin
         self._disabled_plugins = set()
         self._lock = asyncio.Lock()
         self._base_dir = os.path.dirname(self._dir)
-        self._file_mtimes = {}
-        self._missing_sources: set[str] = set()
+        # 监视目标和运行实例分开。每次尝试加载都整份替换快照。
+        self._watched_sources: dict[str, dict[str, tuple[int, int]]] = {}
         self._watcher_task = None
         self._watcher_running = False
         self._load_plugin_bots()

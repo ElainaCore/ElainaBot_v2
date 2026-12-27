@@ -13,7 +13,7 @@ from pathlib import Path
 from aiohttp import web
 
 from core.application import get_app
-from core.base.python_source import read_dict_assignment
+from core.base.python_source import PLUGIN_ENTRIES, read_dict_assignment
 from core.base.tasks import finish_before_cancel, finish_in_thread
 from core.module.manager import ModuleManager
 from web.tools._market.fetch import (
@@ -80,24 +80,25 @@ def _get_installed_alone_names():
     return {f[:-3] for f in os.listdir(alone_dir) if f.endswith('.py') and not f.startswith(('.', '_'))}
 
 
+def _has_plugin_entry(directory):
+    return any(not file.name.startswith('_') and file.is_file() for file in directory.glob('*.py'))
+
+
 def _get_installed_names():
-    """获取已安装的插件名列表 (独立目录 + plugins/alone/ 下的单文件插件)"""
-    plugins_dir = _plugins_dir()
-    if not os.path.isdir(plugins_dir):
+    """保留数据卸载后只剩 data/ 或 config/ 的目录不算已安装。"""
+    root = Path(_plugins_dir())
+    if not root.is_dir():
         return set()
-    names = {d for d in os.listdir(plugins_dir) if os.path.isdir(os.path.join(plugins_dir, d)) and not d.startswith(('.', '__'))}
+    names = {d.name for d in root.iterdir() if not d.name.startswith(('.', '__')) and d.is_dir() and _has_plugin_entry(d)}
     return names | _get_installed_alone_names()
 
 
 def _get_installed_module_names():
     """获取已安装的模块目录名列表"""
-    modules_dir = _modules_dir()
-    if not os.path.isdir(modules_dir):
+    root = Path(_modules_dir())
+    if not root.is_dir():
         return set()
-    return {d for d in os.listdir(modules_dir) if os.path.isdir(os.path.join(modules_dir, d)) and not d.startswith(('.', '__'))}
-
-
-_PLUGIN_ENTRY_NAMES = ('index.py', 'app.py', 'main.py')
+    return {d.name for d in root.iterdir() if not d.name.startswith(('.', '__')) and (d / 'main.py').is_file()}
 
 
 def _read_meta_version(py_path, meta_var):
@@ -117,13 +118,13 @@ def _get_local_plugin_version(name):
     if not os.path.isdir(pdir):
         # 单文件插件: plugins/alone/<name>.py
         return _read_meta_version(os.path.join(_alone_dir(), f'{name}.py'), '__plugin_meta__')
-    for entry in _PLUGIN_ENTRY_NAMES:
+    for entry in PLUGIN_ENTRIES:
         ver = _read_meta_version(os.path.join(pdir, entry), '__plugin_meta__')
         if ver:
             return ver
     try:
         for f in sorted(os.listdir(pdir)):
-            if f.endswith('.py') and not f.startswith('_') and f not in _PLUGIN_ENTRY_NAMES:
+            if f.endswith('.py') and not f.startswith('_') and f not in PLUGIN_ENTRIES:
                 ver = _read_meta_version(os.path.join(pdir, f), '__plugin_meta__')
                 if ver:
                     return ver
@@ -299,16 +300,27 @@ def _staged_subset(content, subdir_path, dest_root):
         yield source, len(paths)
 
 
-def _preserve_local(source, target):
-    for name in _PERSISTENT_DIRS:
-        previous = target / name
+def _persistent_entries(root: Path, *, include_root_json: bool) -> set[Path]:
+    """更新只保留数据目录。保留数据卸载和重装还要处理插件根目录的 JSON。"""
+    if not root.is_dir():
+        return set()
+    return {
+        entry
+        for entry in root.iterdir()
+        if (entry.name in _PERSISTENT_DIRS and entry.is_dir())
+        or (include_root_json and entry.suffix.lower() == '.json' and not entry.is_symlink() and entry.is_file())
+    }
+
+
+def _preserve_local(source, target, module=False):
+    restore_data = not module and not _has_plugin_entry(target)
+    for previous in _persistent_entries(target, include_root_json=restore_data):
+        destination = source / previous.name
         if previous.is_dir():
-            shutil.copytree(previous, source / name, dirs_exist_ok=True, symlinks=True)
-    if target.name.casefold() in ('groupguard', '群管'):
-        legacy = target / 'reply_templates.json'
-        if legacy.is_file() and not (target / 'data' / 'reply_templates.json').is_file():
-            (source / 'data').mkdir(exist_ok=True)
-            shutil.copy2(legacy, source / 'data' / 'reply_templates.json')
+            shutil.copytree(previous, destination, dirs_exist_ok=True, symlinks=True)
+        elif not os.path.lexists(destination):
+            # 保留数据卸载后重新安装，包内同名资源仍以新包为准。
+            shutil.copy2(previous, destination)
 
 
 def _install_result(target, total):
@@ -322,7 +334,7 @@ def _extract_zip_subset(content, item_name, subdir_path='', *, dest_root=None, d
     try:
         with _staged_subset(content, subdir_path, dest_root) as (source, total):
             if preserve_data:
-                _preserve_local(source, target)
+                _preserve_local(source, target, module=dest_label == 'modules')
             with installed_path(str(source), str(target)):
                 pass
         return _install_result(f'{dest_label}/{name}', total)
@@ -375,7 +387,7 @@ async def _activate_stage(source, target, *, module=False, overlay=False):
                     for path in bytecode:
                         remove_path(path)
                 else:
-                    await finish_in_thread(_preserve_local, source, target)
+                    await finish_in_thread(_preserve_local, source, target, module)
                     if mm and mm is not _active_module_manager():
                         raise RuntimeError(_MODULE_UNAVAILABLE)
                     installation.enter_context(installed_path(str(source), str(target), retired=retired))
@@ -415,33 +427,20 @@ async def _activate_stage(source, target, *, module=False, overlay=False):
             raise
 
 
-def _clear_dir_except_persistent(dest_dir):
-    """清理插件代码，保留 data/ 与 config/ 中的用户持久化内容。"""
-    if not os.path.isdir(dest_dir):
-        return
-
-    for item in os.listdir(dest_dir):
-        if item in _PERSISTENT_DIRS:
+def _clear_dir_except_persistent(dest_dir, *, module=False):
+    """按保留数据卸载规则清理代码。"""
+    root = Path(dest_dir)
+    keep = _persistent_entries(root, include_root_json=not module)
+    if not keep:
+        return False
+    for item in root.iterdir():
+        if item in keep:
             continue
-        p = os.path.join(dest_dir, item)
+        p = str(item)
         # Python 字节码缓存可能被当前解释器占用；缓存删除失败不应阻止更新。
         # 源码和其它资源仍严格删除，避免旧版本文件静默残留。
         remove_path(p, ignore_errors=is_runtime_cache(p))
-
-
-def _migrate_legacy_groupguard_templates(dest_dir):
-    """将群管旧版根目录模板移入会被保留的 data/。"""
-    if os.path.basename(os.path.normpath(dest_dir)).casefold() not in {
-        'groupguard',
-        '群管',
-    }:
-        return
-    legacy_path = os.path.join(dest_dir, 'reply_templates.json')
-    data_path = os.path.join(dest_dir, 'data', 'reply_templates.json')
-    if not os.path.isfile(legacy_path) or os.path.exists(data_path):
-        return
-    os.makedirs(os.path.dirname(data_path), exist_ok=True)
-    shutil.copy2(legacy_path, data_path)
+    return True
 
 
 def _prepare_repository(stack, content, subdir_path, dest_root, name, module):
@@ -449,7 +448,7 @@ def _prepare_repository(stack, content, subdir_path, dest_root, name, module):
     if module:
         if name.startswith('_') or ModuleManager.inspect_directory(str(source)) is None:
             raise ValueError('模块缺少有效的 main.py 入口')
-    elif not any(p.is_file() and not p.name.startswith('_') for p in source.glob('*.py')):
+    elif not _has_plugin_entry(source):
         raise ValueError('插件缺少 Python 入口')
     return source, total
 
@@ -688,18 +687,12 @@ async def _uninstall_directory(safe, dest_dir, label, keep_data, mm=None):
                 raise RuntimeError(_MODULE_UNAVAILABLE)
         else:
             await _unload_plugin_runtime(safe)
-        if keep_data and any(
-            os.path.isdir(os.path.join(dest_dir, name)) for name in _PERSISTENT_DIRS
-        ):
-            _migrate_legacy_groupguard_templates(dest_dir)
-            _clear_dir_except_persistent(dest_dir)
-            log.info(f'{label} 已卸载 (保留 data/ 与 config/)')
-            return web.json_response(
-                {'success': True, 'message': f'已卸载 {label} (保留 data/ 与 config/)'}
-            )
+        if keep_data and _clear_dir_except_persistent(dest_dir, module=mm is not None):
+            message = f'已卸载 {label} (已保留本地数据)'
         else:
             shutil.rmtree(dest_dir)
-            log.info(f'{label} 已卸载')
-            return web.json_response({'success': True, 'message': f'已卸载 {label}'})
+            message = f'已卸载 {label}'
+        log.info(message)
+        return web.json_response({'success': True, 'message': message})
     except Exception as e:
         return web.json_response({'success': False, 'message': f'删除失败: {e}'})

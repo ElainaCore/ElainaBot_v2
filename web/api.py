@@ -136,6 +136,8 @@ def get_routes() -> list:
         web.get('/api/update/check', _(update_handler.handle_check_update)),
         web.post('/api/update/start', _(update_handler.handle_start_update)),
         web.get('/api/update/progress', _(update_handler.handle_get_update_progress)),
+        web.get('/api/update/dependencies', _(update_handler.handle_dependency_update)),
+        web.post('/api/update/dependencies', _(update_handler.handle_dependency_update)),
         web.get('/api/update/mirrors', _(update_handler.handle_get_mirrors)),
         web.get('/api/update/test-mirrors', _(update_handler.handle_test_mirrors)),
         web.post('/api/update/mirror', _(update_handler.handle_set_custom_mirror)),
@@ -233,19 +235,19 @@ def get_routes() -> list:
 # ======================== 初始化 ========================
 
 
-def set_context(bot_manager, base_dir: str):
+def set_context(bot_manager, base_dir: str, *, app=None):
     """注入运行时上下文到所有工具模块"""
     global _bot_manager, _base_dir
     _bot_manager = bot_manager
     _base_dir = base_dir
 
     robot_info.set_context(bot_manager)
+    bot_restart.set_context(base_dir)
     _plugin_mgr_shared.set_context(base_dir, bot_manager)
     config_handler.set_context(base_dir)
     _msg_set_ctx(base_dir, bot_manager)
     statistics_handler.set_context(bot_manager, base_dir)
-    update_handler.set_context(base_dir)
-    bot_restart.set_context(base_dir)
+    update_handler.set_context(base_dir, app=app)
     system_info.set_context(bot_manager)
     deps_info.set_context(base_dir)
     openapi_handler.set_context(base_dir, bot_manager)

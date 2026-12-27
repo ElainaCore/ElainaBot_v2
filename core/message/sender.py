@@ -3,10 +3,8 @@
 
 import asyncio
 import json
-import os
 import re
 from urllib.parse import quote, unquote
-from weakref import WeakValueDictionary
 
 from core.base.cache import ExpiringCache
 from core.base.config import cfg
@@ -31,12 +29,12 @@ from core.message._media_send import (
 from core.message._sender_log import _SenderLogMixin
 from core.message._status import Action, TargetError, group_refresh_error, target_error
 from core.message.keyboard import build_keyboard, convert_simple_ark_data
-from core.message.media import CHUNK_THRESHOLD, _resolve_upload_ep, upload_local_file, upload_media_bytes, upload_media_via_url
 from core.message.media import get_image_size as _get_image_size
+from core.message.media import upload_media_bytes
 from core.message.media_preview import bind_preview, remember_preview
 from core.message.template import tpl
 from core.storage.group_profile import GROUP_RECORD_COLUMNS, admin_permissions, group_bot_fields, group_profile_fields
-from core.storage.members import merge_member_page_rows
+from core.storage.members import GroupMemberPageWriter
 
 _ESCAPE_MAP = {'n': '\n', 't': '\t', 'r': '\r', '\\': '\\', '0': '\0', 'a': '\a', 'b': '\b', 'f': '\f', 'v': '\v'}
 _STREAM_CONTENT_TYPES = frozenset({'text', 'markdown'})
@@ -117,7 +115,7 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
         '_media_dir',
         '_material_upload_lock',
         '_log_service',
-        '_group_member_sync_locks',
+        '_group_member_writer',
         '_group_record_cache',
         '_group_record_revision',
         '_reply_log_cb',
@@ -133,7 +131,7 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
         self._bot_name = ''
         self._bot_qq = ''
         self._log_service = None
-        self._group_member_sync_locks = WeakValueDictionary()
+        self._group_member_writer = None
         # 群记录读缓存: 插件可能在每条消息上调用 get_group_record, 用短 TTL
         # 有界缓存吸收重复读, 不持有长期状态
         self._group_record_cache = ExpiringCache(4096, max_entries=512, unit_bytes=512, adaptive=True)
@@ -473,33 +471,12 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
         target_user_id=None,
         target_group_id=None,
     ):
-        if not (target_user_id or target_group_id) and getattr(event, 'reply_endpoint', None) == '':
-            return None
-        kw = dict(
+        return await self._send_media(
+            event, file_data, 4, content, file_name=file_name,
             auto_delete_time=auto_delete_time,
             target_user_id=target_user_id,
             target_group_id=target_group_id,
         )
-        # URL → 直接上传
-        if isinstance(file_data, str) and file_data.startswith(('http://', 'https://')):
-            file_info = await upload_media_via_url(
-                self, event, file_data, 4, file_name=file_name, target_user_id=target_user_id, target_group_id=target_group_id,
-            )
-            return await self._send_media_payload(event, file_info, content, **kw) if file_info else None
-        if isinstance(file_data, str):
-            try:
-                size = await asyncio.to_thread(os.path.getsize, file_data)
-            except (OSError, ValueError):
-                return None
-            file_name = file_name or os.path.basename(file_data)
-            if size > CHUNK_THRESHOLD:
-                endpoint = _resolve_upload_ep(target_group_id, target_user_id, event)
-                if not endpoint:
-                    return None
-                file_info, label = await upload_local_file(self, file_data, size, endpoint, file_name=file_name, event=event)
-                return await self._send_media_payload(event, file_info, content, media_label=label, **kw) if file_info else None
-            file_data = await asyncio.to_thread(self._read_file_sync, file_data)
-        return await self._send_media(event, file_data, 4, content, file_name=file_name, **kw)
 
     async def reply_ark(self, event, template_id, kv_data, content='', *, auto_delete_time=None):
         if isinstance(kv_data, tuple | list) and template_id in (23, 24, 37):
@@ -948,104 +925,12 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
             return
 
         try:
-            merge_page = getattr(self._log_service, 'group_members_merge_page', None)
-            if merge_page is None and not hasattr(self._log_service, 'group_member_rows'):
-                async with self._group_member_sync_locks.setdefault(group_id, asyncio.Lock()):
-                    await self._sync_legacy_group_members(group_id, members)
-                return
-
-            updates, bot_ids = {}, set()
-            for member in members:
-                if not isinstance(member, dict):
-                    continue
-                uid = str(member.get('member_openid') or '').strip()
-                if not uid:
-                    continue
-                updates.setdefault(uid, {}).update({
-                    key: value for key in ('username', 'member_role', 'joined_at', 'union_openid')
-                    if (value := member.get(key)) not in (None, '')
-                })
-                if member.get('bot'):
-                    bot_ids.add(uid)
-
-            if merge_page is not None:
-                await merge_page(group_id, updates, bot_ids)
-            else:
-                # 兼容仅提供整群读取接口的行表适配器，仅提交本页变化。
-                async with self._group_member_sync_locks.setdefault(group_id, asyncio.Lock()):
-                    rows = await self._log_service.group_member_rows(group_id)
-                    existing = ((r['user_id'], r['last_active'], r['member_role'], r['extra']) for r in rows)
-                    await self._log_service.group_members_write(merge_member_page_rows(group_id, updates, existing))
-                    for uid in bot_ids:
-                        await self._log_service.group_bot_mark(uid)
+            if self._group_member_writer is None or self._group_member_writer.service is not self._log_service:
+                self._group_member_writer = GroupMemberPageWriter(self._log_service)
+            await self._group_member_writer.merge(group_id, members)
             self._forget_group_record(group_id)
         except Exception as error:
             log.warning(f'[{self._appid}] 群成员列表写入数据库失败 group={group_id}: {error}')
-
-    async def _sync_legacy_group_members(self, group_id, members):
-        """兼容仍以 groups_users.users JSON 列存储成员的旧日志服务。"""
-        fetch_one = getattr(self._log_service, 'db_fetch_one', None)
-        if fetch_one:
-            row = await fetch_one(
-                'SELECT users FROM groups_users WHERE group_id=?',
-                (group_id,),
-            )
-            raw_users = row.get('users', '[]') if isinstance(row, dict) else '[]'
-        else:
-            raw_users = getattr(self._log_service, 'users', '[]')
-        try:
-            stored_users = json.loads(raw_users or '[]')
-        except (json.JSONDecodeError, TypeError):
-            stored_users = []
-        if not isinstance(stored_users, list):
-            stored_users = []
-
-        user_map = {}
-        for item in stored_users:
-            if isinstance(item, dict):
-                entry = dict(item)
-                uid = entry.get('userid') or entry.get('member_openid') or entry.get('openid')
-            else:
-                uid = item
-                entry = {'value': 1, 'last_active': ''}
-            uid = str(uid or '').strip()
-            if uid:
-                entry['userid'] = uid
-                user_map.setdefault(uid, {}).update(entry)
-
-        for member in members:
-            if not isinstance(member, dict):
-                continue
-            member_openid = str(member.get('member_openid') or '').strip()
-            if not member_openid:
-                continue
-            entry = user_map.setdefault(
-                member_openid,
-                {'userid': member_openid, 'value': 1, 'last_active': ''},
-            )
-            entry['userid'] = member_openid
-            entry.update({
-                key: value
-                for key in ('username', 'member_role', 'joined_at', 'union_openid')
-                if (value := member.get(key)) not in (None, '')
-            })
-            if member.get('bot') is not None:
-                if member['bot']:
-                    entry['is_bot'] = True
-                else:
-                    entry.pop('is_bot', None)
-
-        encoded_users = json.dumps(list(user_map.values()), ensure_ascii=False)
-        execute = getattr(self._log_service, 'db_execute', None)
-        if execute:
-            await execute(
-                'INSERT INTO groups_users (group_id, users) VALUES (?, ?) '
-                'ON CONFLICT(group_id) DO UPDATE SET users=excluded.users',
-                (group_id, encoded_users),
-            )
-        else:
-            self._log_service.users = encoded_users
-        self._forget_group_record(group_id)
 
     async def batch_remove_group_members(
         self,
@@ -1447,11 +1332,12 @@ class MessageSender(_HttpMixin, _MediaSendMixin, _MaterialMixin, _SenderLogMixin
     async def upload_media(self, event, file_bytes, file_type, *, file_name=None):
         endpoint = event.media_upload_endpoint
         if not endpoint:
+            event.error = None
             return None
-        return await self._upload_with_preview(file_bytes, file_type, endpoint, file_name=file_name)
+        return await self._upload_with_preview(file_bytes, file_type, endpoint, file_name=file_name, event=event)
 
-    async def _upload_with_preview(self, file_bytes, file_type, endpoint, *, file_name=None):
-        file_info = await upload_media_bytes(self, file_bytes, file_type, endpoint, file_name=file_name)
+    async def _upload_with_preview(self, file_bytes, file_type, endpoint, *, file_name=None, event=None):
+        file_info = await upload_media_bytes(self, file_bytes, file_type, endpoint, file_name=file_name, event=event)
         if file_info:
             if isinstance(file_bytes, bytes):
                 await bind_preview(self, file_info, await self._save_media(file_bytes, file_type))

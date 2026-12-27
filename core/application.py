@@ -12,7 +12,7 @@ from collections.abc import Callable
 from core.base.config import cfg
 from core.base.logger import SYSTEM, get_logger
 from core.base.logger import setup as setup_logger
-from core.base.restart import RESTART_RECOVERY_ENV, stop_child_processes
+from core.base.restart import stop_child_processes
 from core.bot.event import EventHandlerMixin
 from core.bot.registry import BotRegistry
 from core.message.silk import shutdown_pool
@@ -82,6 +82,12 @@ def get_app() -> 'Application | None':
     return _app
 
 
+def request_restart() -> bool:
+    """向当前运行的应用请求优雅重启。未启动或已停止时返回 False。"""
+    app = get_app()
+    return app is not None and app.request_restart()
+
+
 def close_console_window():
     """关闭当前 Windows 控制台窗口。"""
     import ctypes
@@ -96,17 +102,14 @@ def relaunch():
     children = stop_child_processes()
     if children:
         log.info(f'重启前已停止子进程: {children}')
-    env = os.environ.copy()
-    env[RESTART_RECOVERY_ENV] = '1'
     if sys.platform == 'win32':
         subprocess.Popen(
             [sys.executable] + sys.argv,
             creationflags=subprocess.CREATE_NEW_CONSOLE,
-            env=env,
         )
         close_console_window()
         os._exit(0)
-    os.execve(sys.executable, [sys.executable] + sys.argv, env)
+    os.execv(sys.executable, [sys.executable] + sys.argv)
 
 
 class Application(EventHandlerMixin):
@@ -139,6 +142,7 @@ class Application(EventHandlerMixin):
         self._web_log_cb: Callable[[str, dict], None] | None = None
         self._log_base = ''
         self._media_dir = ''
+        self._main_loop: asyncio.AbstractEventLoop | None = None
         self._stop_event: asyncio.Event | None = None
         self._restart_requested = False
         self._wait_for_plugin_threads = False
@@ -197,24 +201,37 @@ class Application(EventHandlerMixin):
 
     async def start(self):
         global _app
-        if self._shutdown_job is not None and self._shutdown_job.done():
+        if self._main_loop is not None or (self._shutdown_job is not None and not self._shutdown_job.done()):
+            raise RuntimeError('应用已经启动或正在关闭')
+        if self._shutdown_job is not None:
             # 嵌入方可以重用已正常关闭的 Application，新一轮需重新接收追踪任务。
             self._shutdown_job = None
             self._init_event_state()
-            self._restart_requested = False
-        _app = self
-        asyncio.get_running_loop().set_default_executor(PluginContextExecutor(thread_name_prefix='asyncio'))
-
-        try:
-            from core.bot import manager as _bot_manager_module
-
-            _bot_manager_module._bot_manager_ref = self
-        except ImportError:
-            pass
-
-        # 1) 初始化配置
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(PluginContextExecutor(thread_name_prefix='asyncio'))
         cfg.init(self._path('config'))
 
+        from core.bot import manager
+
+        self._main_loop = loop
+        self._stop_event = stop = asyncio.Event()
+        self._restart_requested = False
+        _app = manager._bot_manager_ref = self
+        try:
+            await self._start_services()
+            self._install_signal_handlers()
+            with contextlib.suppress(KeyboardInterrupt, asyncio.CancelledError):
+                await stop.wait()
+        finally:
+            stop.set()
+            try:
+                await self.shutdown(retry_storage=True)
+            finally:
+                self._stop_event = None
+                self._main_loop = None
+        return self._restart_requested
+
+    async def _start_services(self):
         from core.plugin._blacklist import migrate_blacklist_config
 
         migrate_blacklist_config()
@@ -245,8 +262,6 @@ class Application(EventHandlerMixin):
             log.info(f'机器人 {b.get("appid", "?")} 已关闭, 跳过启动')
 
         # 2) HTTP 应用
-        from core.server.http_server import HttpServer
-
         self._http_server = HttpServer(self, self._base_dir)
         self._http_server.init_app()
 
@@ -317,7 +332,7 @@ class Application(EventHandlerMixin):
         self._config_watcher = ConfigWatcherService(interval=5.0)
         self._media_cleanup = MediaCleanupService(media_dir=self._media_dir, max_age_days=3, interval=3600)
         self._auto_update = AutoUpdateService(self._base_dir, self)
-        self._restart_scheduler = RestartScheduler(on_restart=self._trigger_restart)
+        self._restart_scheduler = RestartScheduler(on_restart=self.request_restart)
         self._health_watch = HealthWatchService(self)
 
         for svc in (self._config_watcher, self._media_cleanup, self._auto_update,
@@ -330,15 +345,23 @@ class Application(EventHandlerMixin):
         log.info(msg)
         self._push_web_log('framework', {'source': '启动器', 'content': msg})
 
-        self._stop_event = asyncio.Event()
-        self._install_signal_handlers()
+    def request_restart(self) -> bool:
+        """所有入口都在应用所在事件循环提交重启请求，工作线程无需等待停机。"""
+        loop, stop = self._main_loop, self._stop_event
+        if loop is None or stop is None or stop.is_set() or self._shutdown_job is not None:
+            return False
+
+        def restart():
+            # 回调可能晚于关停或下一轮启动。只操作发起请求时的那次运行。
+            if stop is self._stop_event and not stop.is_set() and self._shutdown_job is None:
+                self._restart_requested = True
+                stop.set()
+
         try:
-            await self._stop_event.wait()
-        except (KeyboardInterrupt, asyncio.CancelledError):
-            pass
-        finally:
-            await self.shutdown(retry_storage=True)
-        return self._restart_requested
+            loop.call_soon_threadsafe(restart)
+        except RuntimeError:  # 应用所属的事件循环已经关闭
+            return False
+        return True
 
     def _install_signal_handlers(self):
         """注册 SIGTERM/SIGINT 信号处理器"""
@@ -348,7 +371,7 @@ class Application(EventHandlerMixin):
 
         def _handle(signame):
             log.info(f'收到 {signame} 信号, 触发优雅关闭')
-            if self._stop_event and not self._stop_event.is_set():
+            if self._stop_event is not None:
                 self._stop_event.set()
 
         for sig in (signal.SIGTERM, signal.SIGINT):
@@ -425,7 +448,7 @@ class Application(EventHandlerMixin):
         failures = []
         if self._http_server:
             try:
-                await self._http_server.stop(timeout=5)
+                await self._http_server.stop()
             except Exception as exc:
                 failures.append(exc)
         if isinstance(self._bot_registry, BotRegistry):
@@ -482,6 +505,8 @@ class Application(EventHandlerMixin):
                 raise result
         if failures:
             raise ExceptionGroup('关闭未完成', failures)
+        if self._stop_event is not None:
+            self._stop_event.set()
         if _app is self:
             from core.bot import manager
 
@@ -573,12 +598,6 @@ class Application(EventHandlerMixin):
         if self._web_log_cb:
             with contextlib.suppress(Exception):
                 self._web_log_cb(log_type, entry)
-
-    def _trigger_restart(self):
-        self._push_web_log('framework', {'content': '⏰ 定时重启触发'})
-        self._restart_requested = True
-        if self._stop_event:
-            self._stop_event.set()
 
     @property
     def bot_registry(self):

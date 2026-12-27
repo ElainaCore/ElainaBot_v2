@@ -11,6 +11,7 @@ from typing import cast
 
 from aiohttp import BodyPartReader, ClientPayloadError, web
 
+from web.response import error, ok
 from web.tools._updater.framework import UPDATE_BUSY, FrameworkUpdater
 from web.tools._updater.mirror import _test_one_mirror, clear_mirror_cache, detect_environment
 from web.tools._updater.shared import GITHUB_FILE_MIRRORS, _load_mirror_cache, _save_mirror_cache
@@ -21,16 +22,29 @@ _base_dir = ''
 _updater = None
 
 
-def set_context(base_dir: str):
+def set_context(base_dir: str, *, app=None):
     global _base_dir, _updater
     _base_dir = base_dir
     _updater = FrameworkUpdater(base_dir)
+    if app is not None:
+        app.on_shutdown.append(_updater.dependencies.stop)
 
 
 def _get_updater():
     if not _updater:
         raise RuntimeError('更新器未初始化')
     return _updater
+
+
+async def handle_dependency_update(request: web.Request):
+    updater = _get_updater()
+    if request.method == 'POST':
+        reservation = updater.reserve_update()
+        if reservation is None:
+            return error(UPDATE_BUSY, status=409)
+        updater.dependencies.start(reservation)
+        return ok(updater.dependencies.status, status=202)
+    return ok(updater.dependencies.status)
 
 
 # ==================== 环境检测 ====================

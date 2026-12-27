@@ -417,7 +417,7 @@ ensure_framework() {
 }
 
 ensure_dependencies() {
-    step '[4/6] 正在按 pip.auto_install 设置核对框架、模块和插件的依赖...'
+    step '[4/6] 正在检查依赖，按 pip.auto_install 设置补装缺失的包...'
     local args=()
     if (( SETUP_ONLY )); then args+=(--setup-only); fi
     "$VENV_PYTHON" -m core.base.pip_helper "${args[@]}" || fail '依赖未就绪，请查看上方依赖安装日志。'
@@ -429,6 +429,7 @@ get_configured_web_port() {
 import os
 import sys
 
+from core.base import pip_helper  # 使用本次启动选定的依赖目录
 from core.base.config import cfg
 
 config_dir = os.path.join(sys.argv[1], 'config')
@@ -441,37 +442,6 @@ except (TypeError, ValueError):
 if not 1 <= port <= 65535:
     raise SystemExit('配置项 server.port 必须在 1 到 65535 之间。')
 print(port)
-PY
-}
-
-local_port_open() {
-    "$VENV_PYTHON" - "$1" <<'PY'
-import socket
-import sys
-
-port = int(sys.argv[1])
-for host in ('127.0.0.1', '::1'):
-    try:
-        with socket.create_connection((host, port), timeout=0.8):
-            raise SystemExit(0)
-    except OSError:
-        pass
-raise SystemExit(1)
-PY
-}
-
-web_panel_available() {
-    "$VENV_PYTHON" - "$1" <<'PY'
-import sys
-import urllib.request
-
-port = int(sys.argv[1])
-opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-try:
-    with opener.open(f'http://127.0.0.1:{port}/web/', timeout=3) as response:
-        raise SystemExit(0 if 200 <= response.status < 400 else 1)
-except Exception:
-    raise SystemExit(1)
 PY
 }
 
@@ -492,14 +462,5 @@ if ! web_port="$(get_configured_web_port)"; then
 fi
 
 step "Web 管理面板：http://localhost:${web_port}/web/"
-step "[6/6] 正在检查配置端口 $web_port 是否已经开启..."
-if local_port_open "$web_port"; then
-    if web_panel_available "$web_port"; then
-        step "[6/6] 检测到 ElainaBot 已在端口 $web_port 运行，无需重复启动。"
-        exit 0
-    fi
-    fail "配置端口 $web_port 已被其他程序占用，但未检测到 ElainaBot 管理面板。"
-fi
-
-step "[6/6] 配置端口 $web_port 尚未开启，正在启动 ElainaBot 框架..."
+step "[6/6] 正在启动 ElainaBot，绑定冲突时将强制结束监听端口 $web_port 的其他进程。"
 exec "$VENV_PYTHON" "$ROOT_DIR/main.py"

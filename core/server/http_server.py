@@ -16,8 +16,6 @@ from aiohttp.http_exceptions import BadHttpMessage
 from aiohttp.web import AppRunner, TCPSite
 
 from core.base.config import cfg
-from core.base.restart import RESTART_RECOVERY_ENV
-from core.base.retry import ExponentialBackoff
 from core.network.api_errors import collect_api_errors, error_message, is_api_error, report_api_error
 from core.server.webhook import request_appid
 
@@ -111,31 +109,40 @@ def _is_address_in_use(error: OSError) -> bool:
     return error.errno == errno.EADDRINUSE or getattr(error, 'winerror', None) == 10048
 
 
-def _kill_port_listeners(port: int):
-    """一次性杀掉监听指定端口的全部其他进程。"""
-    listeners = []
-    for process in psutil.process_iter():
-        if process.pid == os.getpid():
-            continue
-        try:
-            if any(
-                conn.status == psutil.CONN_LISTEN and conn.laddr and conn.laddr.port == port
-                for conn in process.net_connections(kind='inet')
-            ):
-                listeners.append(process)
-        except psutil.Error:
-            pass
+def _kill_port_listeners(port: int) -> list[int]:
+    """仅在绑定冲突后强制结束监听该 TCP 端口的其他进程。"""
 
+    def listening(conn):
+        return conn.status == psutil.CONN_LISTEN and conn.laddr and conn.laddr.port == port
+
+    own_pid = os.getpid()
+    pids = {
+        conn.pid for conn in psutil.net_connections(kind='tcp')
+        if conn.pid is not None and conn.pid > 0 and conn.pid != own_pid and listening(conn)
+    }
     killed = []
-    for process in listeners:
+    for pid in sorted(pids):
         try:
+            process = psutil.Process(pid)
+            # 枚举后进程可能退出、PID 被复用或监听已经关闭，操作前重新核实。
+            if not any(listening(conn) for conn in process.net_connections(kind='tcp')):
+                continue
             process.kill()
-            killed.append(process.pid)
-        except psutil.Error:
-            pass
-    if killed:
-        log.warning(f'重启恢复: 已一次性杀掉端口 {port} 的占用进程 PID={killed}')
-    return killed
+            killed.append(process)
+        except psutil.NoSuchProcess:
+            continue
+        except (psutil.Error, OSError) as exc:
+            log.error('无法强制结束端口 %s 的监听进程 PID=%s: %s', port, pid, exc)
+    if not killed:
+        return []
+    # Windows 的强制终止是异步的。发出全部 kill 后只同步进程退出，避免与套接字回收竞争。
+    gone, alive = psutil.wait_procs(killed, timeout=1)
+    if alive:
+        log.warning('端口 %s 的进程尚未退出 PID=%s', port, [p.pid for p in alive])
+    terminated = sorted(p.pid for p in gone)
+    if terminated:
+        log.warning('已强制结束端口 %s 的监听进程 PID=%s', port, terminated)
+    return terminated
 
 
 class HttpServer:
@@ -147,8 +154,6 @@ class HttpServer:
         self._panel_dist: str | None = None
         self._app: web.Application | None = None
         self._runner: AppRunner | None = None
-        self._site: TCPSite | None = None
-        self._sites: list[TCPSite] = []
 
     @property
     def app(self) -> web.Application:
@@ -174,63 +179,25 @@ class HttpServer:
         except Exception as e:
             log.warning(f'Web 面板加载失败: {e}')
 
-    async def start(self, bind_timeout: float = 30, retry_interval: float = 0.1):
-        """启动 HTTP 服务器 (支持 IPv4/IPv6, host 可为字符串或列表)
-
-        端口被占用时在 bind_timeout 内重试, 覆盖重启时旧进程/子进程尚未释放端口的窗口。
-        """
+    async def start(self):
+        """启动 HTTP 服务器。首次绑定冲突时立即清理监听进程并重新绑定一次。"""
         host = cfg.get('settings', 'server.host', '0.0.0.0')
-        port = cfg.get('settings', 'server.port', 5200)
+        port = int(cfg.get('settings', 'server.port', 5200))
 
-        self._runner = AppRunner(self.app)
-        await self._runner.setup()
-
+        runner = AppRunner(self.app, shutdown_timeout=5)
+        self._runner = runner
         hosts = host if isinstance(host, list) else [host]
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + bind_timeout
-        retry = ExponentialBackoff(retry_interval if retry_interval > 0 else 0.1, maximum=1)
-        pending = list(hosts)
-        restart_recovery = os.environ.pop(RESTART_RECOVERY_ENV, '') == '1'
-        while pending:
-            failed: list = []
-            address_in_use = False
-            for h in pending:
-                try:
-                    site = TCPSite(self._runner, h, port, reuse_address=True)
-                    await site.start()
-                    self._sites.append(site)
-                    log.info(f'HTTP 服务器已启动: http://{"[" + h + "]" if ":" in str(h) else h}:{port}')
-                except OSError as e:
-                    log.warning(f'绑定 {h}:{port} 失败: {e}')
-                    failed.append(h)
-                    address_in_use = address_in_use or _is_address_in_use(e)
-            pending = failed
-
-            if restart_recovery and address_in_use:
-                log.warning(f'重启后端口 {port} 仍被占用，开始清理监听进程')
-                try:
-                    await asyncio.to_thread(_kill_port_listeners, port)
-                except (psutil.Error, OSError) as e:
-                    log.error(f'重启恢复: 清理端口 {port} 失败: {e}')
-
-            remaining = deadline - loop.time()
-            if not pending or remaining <= 0:
-                break
-            delay = min(remaining, retry.next_delay())
-            log.info(f'等待端口释放, {delay}s 后重试绑定: {pending}:{port}')
-            await asyncio.sleep(delay)
-
-        if not self._sites:
-            await self._runner.cleanup()
+        try:
+            await runner.setup()
+            await self._bind(runner, hosts, port)
+        except BaseException:
+            await runner.cleanup()
             self._runner = None
-            raise RuntimeError(f'无法绑定任何地址 ({hosts}:{port})')
-
-        # 兼容旧属性
-        self._site = self._sites[0]
+            raise
 
         if self._panel_dist:
             urls = []
-            for address in self._runner.addresses:
+            for address in runner.addresses:
                 host, bound_port = address[:2]
                 if len(address) == 4 and address[3] and '%' not in host:
                     host = f'{host}%{address[3]}'
@@ -241,8 +208,39 @@ class HttpServer:
                 'Web 面板已挂载 (dist: %s) 访问地址: %s', self._panel_dist, ' '.join(dict.fromkeys(urls))
             )
 
-    async def stop(self, timeout: float = 5):
-        """关闭 HTTP 服务器: 先断开面板长连接, 再限时 cleanup"""
+    @staticmethod
+    async def _bind(runner, hosts, port):
+        """同一端口只清理一次，保留已成功绑定的站点。"""
+        pending = list(dict.fromkeys(hosts))
+        for attempt in range(2):
+            busy = []
+            for host in pending:
+                # 使用 asyncio 的平台默认策略，避免 Windows 上共享已占用的监听端口。
+                site = TCPSite(runner, host, port)
+                try:
+                    await site.start()
+                except OSError as exc:
+                    # aiohttp 在绑定 socket 之前就注册站点，失败的尝试也必须释放。
+                    if site in runner.sites:
+                        await site.stop()
+                    if attempt == 0 and port and _is_address_in_use(exc):
+                        busy.append(host)
+                    else:
+                        log.warning('绑定 %s:%s 失败: %s', host, port, exc)
+                else:
+                    log.info('HTTP 服务器已启动: %s', site.name)
+            if not busy:
+                break
+            try:
+                await asyncio.to_thread(_kill_port_listeners, port)
+            except (psutil.Error, OSError) as exc:
+                log.error('清理端口 %s 失败: %s', port, exc)
+            pending = busy
+        if not runner.sites:
+            raise RuntimeError(f'无法绑定任何地址 ({hosts}:{port})')
+
+    async def stop(self, timeout: float | None = None):
+        """断开面板长连接，由 AppRunner 关闭全部站点。调用方可额外限制总等待时长。"""
         try:
             from web.ws import get_broadcast
 
@@ -250,16 +248,8 @@ class HttpServer:
         except Exception as e:
             log.debug(f'关闭面板长连接失败: {e}')
 
-        if self._sites:
-            for site in self._sites:
-                await site.stop()
-            self._sites.clear()
-        elif self._site:
-            await self._site.stop()
-        if self._runner:
-            self._runner._shutdown_timeout = timeout
-            await self._runner.cleanup()
-
-        self._runner = None
-        self._site = None
+        if self._runner is not None:
+            async with asyncio.timeout(timeout):
+                await self._runner.cleanup()
+            self._runner = None
         log.info('HTTP 服务器已关闭')

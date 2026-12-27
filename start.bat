@@ -846,7 +846,7 @@ function Ensure-Framework {
 }
 
 function Ensure-Dependencies {
-    Write-Step '[4/6] 正在按 pip.auto_install 设置核对框架、模块和插件的依赖...'
+    Write-Step '[4/6] 正在检查依赖，按 pip.auto_install 设置补装缺失的包...'
     $arguments = @('-m', 'core.base.pip_helper')
     if ($SetupOnly) { $arguments += '--setup-only' }
     Invoke-Checked -FilePath $VenvPython -Arguments $arguments
@@ -868,6 +868,7 @@ function Get-ConfiguredWebPort {
 import os
 import sys
 
+from core.base import pip_helper  # 使用本次启动选定的依赖目录
 from core.base.config import cfg
 
 config_dir = os.path.join(sys.argv[1], 'config')
@@ -907,70 +908,41 @@ print(port)
     return $port
 }
 
-function Test-LocalPortOpen {
-    param([Parameter(Mandatory = $true)][int]$Port)
-
-    foreach ($address in @('127.0.0.1', '::1')) {
-        $client = New-Object Net.Sockets.TcpClient
-        try {
-            $connection = $client.ConnectAsync($address, $Port)
-            if ($connection.Wait(800) -and $client.Connected) {
-                return $true
-            }
-        } catch {
-        } finally {
-            $client.Dispose()
-        }
-    }
-    return $false
-}
-
-function Test-WebPanelAvailable {
-    param([Parameter(Mandatory = $true)][string]$Url)
-
-    $response = $null
-    try {
-        $request = [Net.HttpWebRequest]::Create($Url)
-        $request.Proxy = $null
-        $request.Method = 'GET'
-        $request.AllowAutoRedirect = $true
-        $request.Timeout = 3000
-        $request.ReadWriteTimeout = 3000
-        $response = $request.GetResponse()
-        $statusCode = [int]$response.StatusCode
-        return $statusCode -ge 200 -and $statusCode -lt 400
-    } catch {
-        return $false
-    } finally {
-        if ($response) {
-            $response.Close()
-        }
-    }
-}
-
 function Start-WebPanelWindow {
     param([Parameter(Mandatory = $true)][string]$Url)
 
+    # 面板窗口与框架并行启动。只在本次启动的服务监听后打开，避免误开旧实例。
+    $waitForPanel = @'
+import sys
+import time
+import urllib.request
+from urllib.parse import urlsplit
+
+from core.base import pip_helper
+import psutil
+
+panel_url = sys.argv[1]
+port = urlsplit(panel_url).port
+launcher = psutil.Process(int(sys.argv[2]))
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+for _ in range(120):
+    try:
+        children = {child.pid for child in launcher.children(recursive=True)}
+        if any(c.pid in children and c.status == psutil.CONN_LISTEN and c.laddr.port == port
+               for c in psutil.net_connections(kind='tcp')):
+            with opener.open(panel_url, timeout=2):
+                break
+    except (OSError, psutil.Error):
+        pass
+    time.sleep(1)
+else:
+    raise SystemExit(1)
+'@
     $windowSource = if ($UseSystemBrowserPanel) {
         @'
 import os
 import shutil
 import subprocess
-import sys
-import time
-import urllib.request
-
-panel_url = sys.argv[1]
-opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-for _ in range(120):
-    try:
-        with opener.open(panel_url, timeout=2):
-            pass
-        break
-    except Exception:
-        time.sleep(1)
-else:
-    raise SystemExit(1)
 
 browser_candidates = (
     'msedge.exe',
@@ -1003,24 +975,9 @@ raise SystemExit(2)
 '@
     } else {
         @'
-import sys
-import time
-import urllib.request
 import webbrowser
 
 import webview
-
-panel_url = sys.argv[1]
-opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-for _ in range(120):
-    try:
-        with opener.open(panel_url, timeout=2):
-            pass
-        break
-    except Exception:
-        time.sleep(1)
-else:
-    raise SystemExit(1)
 
 window = webview.create_window(
     'ElainaBot 管理面板',
@@ -1188,9 +1145,9 @@ webview.start()
 '@
     }
 
-    $encodedSource = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($windowSource))
+    $encodedSource = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($waitForPanel + [Environment]::NewLine + $windowSource))
     $launcherSource = "import base64;exec(base64.b64decode('$encodedSource'))"
-    $arguments = @('-c', "`"$launcherSource`"", "`"$Url`"")
+    $arguments = @('-c', "`"$launcherSource`"", "`"$Url`"", "$PID")
     $windowPython = Join-Path $VenvDir 'Scripts\pythonw.exe'
     if (-not (Test-Path -LiteralPath $windowPython)) {
         $windowPython = $VenvPython
@@ -1216,25 +1173,11 @@ try {
     $panelPort = Get-ConfiguredWebPort
     $panelUrl = "http://localhost:${panelPort}/web/"
     Write-Step "Web 管理面板：$panelUrl"
-    Write-Step "[6/6] 正在检查配置端口 $panelPort 是否已经开启..."
-    if (Test-LocalPortOpen -Port $panelPort) {
-        if (-not (Test-WebPanelAvailable -Url $panelUrl)) {
-            throw "配置端口 $panelPort 已被占用，但未检测到 ElainaBot 管理面板。请检查端口占用情况。"
-        }
-        Write-Step "[6/6] 检测到框架已经运行，仅重新打开管理面板。"
-        $existingPanelWindow = Start-WebPanelWindow -Url $panelUrl
-        if ($existingPanelWindow) {
-            $existingPanelWindow.Dispose()
-        }
-        Write-Step '管理面板已打开，无需重新启动框架。'
-        exit 0
-    }
-
-    Write-Step "[6/6] 配置端口 $panelPort 尚未开启，正在启动 ElainaBot 框架..."
+    Write-Step "[6/6] 正在启动 ElainaBot，绑定冲突时将强制结束监听端口 $panelPort 的其他进程。"
     Write-Step '面板就绪后将自动打开 ElainaBot 管理面板。'
     # Keep the framework in the foreground on every supported Windows version
     # so this console remains available for runtime logs and diagnostics.
-   $panelWindow = Start-WebPanelWindow -Url $panelUrl
+    $panelWindow = Start-WebPanelWindow -Url $panelUrl
     try {
         & $VenvPython (Join-Path $RootDir 'main.py')
         $frameworkExitCode = $LASTEXITCODE

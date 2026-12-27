@@ -2,11 +2,12 @@
 
 import contextlib
 import contextvars
+import inspect
 import json
 
 from core.base.config import cfg
 from core.base.logger import FRAMEWORK, report_error_raw
-from core.message._http import MSG_TYPE_MEDIA, _send_log_context
+from core.message._http import MSG_TYPE_MEDIA, _send_log_context, log
 from core.message.media_preview import cached_preview, preview_from_media, preview_label
 from core.message.response import extract_message_id, extract_reference_id
 from core.message.template import tpl
@@ -15,6 +16,53 @@ from core.network.api_errors import clean_for_log, qq_error_code
 
 # 发送失败处理上下文: None=不在链路内, 否则 {'failed': bool} 记录链路内是否再失败 (切断递归)
 _failure_ctx = contextvars.ContextVar('_failure_ctx', default=None)
+
+
+class ReplyLogCallback:
+    """插件回复日志，分发时绑定本次处理的插件和日志服务。"""
+
+    __slots__ = ('plugin_name', 'service')
+
+    def __init__(self, plugin_name, service):
+        self.plugin_name = plugin_name
+        self.service = service
+
+    def __call__(self, text, uid, gid, raw_message='', message_id='', context=None, reference_id=''):
+        if not self.service:
+            return
+        store_raw = cfg.get('settings', 'logging.record_raw_message', True)
+        self.service.add_sync(
+            'message',
+            {
+                'message_id': message_id,
+                'reference_id': reference_id,
+                'user_id': uid,
+                'group_id': gid,
+                'content': text,
+                'plugin_name': self.plugin_name,
+                'raw_message': raw_message if store_raw else '',
+                'direction': 'send',
+                'context': context if context is not None and store_raw else '',
+            },
+        )
+
+
+def _write_reply_log(callback, args, reference_id):
+    """调用前识别旧版六参数回调，写入失败时不能重复执行。"""
+    if isinstance(callback, ReplyLogCallback):
+        return callback(*args, reference_id=reference_id)
+    try:
+        signature = inspect.signature(callback)
+    except (TypeError, ValueError):
+        # 无法检查签名的可调用对象按现行接口调用。
+        signature = None
+    if signature is not None:
+        try:
+            signature.bind(*args, reference_id=reference_id)
+        except TypeError:
+            signature.bind(*args)
+            return callback(*args)
+    return callback(*args, reference_id=reference_id)
 
 
 class _SenderLogMixin:
@@ -223,19 +271,11 @@ class _SenderLogMixin:
         msg_id = extract_message_id(resp_data)
         ref_id = extract_reference_id(resp_data)
         if reply_log_cb:
+            args = (text, user_id, group_id, raw_msg, msg_id, resp_data if resp_data is not None else '')
             try:
-                reply_log_cb(
-                    text,
-                    user_id,
-                    group_id,
-                    raw_msg,
-                    msg_id,
-                    resp_data if resp_data is not None else '',
-                    reference_id=ref_id,
-                )
-            except TypeError:
-                with contextlib.suppress(Exception):
-                    reply_log_cb(text, user_id, group_id, raw_msg, msg_id, resp_data if resp_data is not None else '')
+                _write_reply_log(reply_log_cb, args, ref_id)
+            except Exception:
+                log.exception(f'[{self._appid}] 回复日志写入失败 plugin={plugin_name} message_id={msg_id}')
         # 无论是否有 reply_log_cb, 都推送到 Web 面板实时日志
         if reply_log_cb and self._web_log_cb:
             with contextlib.suppress(Exception):

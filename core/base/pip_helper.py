@@ -26,6 +26,32 @@ _ROOT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__fi
 _DEPS_DIR = os.path.join(_ROOT_DIR, '.pydeps')
 
 
+def framework_env_root(root: Path) -> Path:
+    """不同 Python ABI 和平台的二进制包不能混用。"""
+    import sysconfig
+
+    return root / '.pydeps' / '.framework' / f'{sys.implementation.cache_tag}-{sysconfig.get_platform()}'
+
+
+def selected_framework_env(root: Path) -> Path | None:
+    directory = framework_env_root(root)
+    try:
+        name = (directory / 'current').read_text(encoding='ascii').strip()
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeError) as exc:
+        log.warning(f'无法读取框架依赖版本，沿用原环境: {exc}')
+        return None
+    if re.fullmatch(r'env-[0-9a-f]{32}', name) and (directory / name).is_dir():
+        return directory / name
+    log.warning('框架依赖目录无效，沿用原环境')
+    return None
+
+
+# 进程启动时只选择一次。面板在后台准备下一版时，当前进程和 pip 子进程仍使用本版。
+_ACTIVE_ENV = selected_framework_env(Path(_ROOT_DIR)) if os.path.isdir(_DEPS_DIR) else None
+
+
 def load_bootstrap_env():
     path = Path(_ROOT_DIR, '.env')
     if not path.is_file():
@@ -117,13 +143,17 @@ def _subprocess_env():
     """子进程使用与当前进程一致的依赖搜索路径，包括免 root 的 .pydeps。"""
     env = os.environ.copy()
     if _DEPS_DIR in sys.path:
-        env['PYTHONPATH'] = os.pathsep.join(filter(None, (_DEPS_DIR, env.get('PYTHONPATH'))))
+        paths = [str(_ACTIVE_ENV)] if _ACTIVE_ENV else []
+        paths.extend((_DEPS_DIR, env.get('PYTHONPATH', '')))
+        env['PYTHONPATH'] = os.pathsep.join(filter(None, paths))
     return env
 
 
 def _ensure_deps_dir_on_path():
     if _DEPS_DIR not in sys.path:
         sys.path.insert(0, _DEPS_DIR)
+    if _ACTIVE_ENV and str(_ACTIVE_ENV) not in sys.path:
+        sys.path.insert(0, str(_ACTIVE_ENV))
     importlib.invalidate_caches()
 
 
@@ -275,7 +305,7 @@ def _direct_url_matches(dist, url):
     return all((info.get('subdirectory') if key == 'subdirectory' else hashes.get(key)) == value for key, value in parse_qsl(fragment))
 
 
-def _check_specs(specs, constraints=(), *, older=None):
+def _check_specs(specs, constraints=(), *, older=None, conflicts=None):
     """区分确定缺失与无法离线核对的声明，避免配置了私有源就停用插件。"""
     try:
         from packaging.requirements import InvalidRequirement, Requirement
@@ -287,21 +317,24 @@ def _check_specs(specs, constraints=(), *, older=None):
 
     required_names = set()
 
-    def satisfied(req, seen, *, allow_lower_bound=False):
+    def satisfied(req, seen, *, direct=None):
         required_names.add(_norm_pkg(req.name))
         try:
             dist = _metadata.distribution(req.name)
         except _metadata.PackageNotFoundError:
             return False
-        if req.url and not _direct_url_matches(dist, req.url):
-            return False
-        if req.specifier and not req.specifier.contains(dist.version, prereleases=True):
-            if not allow_lower_bound or any(
-                bound.operator not in ('>=', '>') and not bound.contains(dist.version, prereleases=True)
+        wrong_source = req.url and not _direct_url_matches(dist, req.url)
+        if wrong_source or (req.specifier and not req.specifier.contains(dist.version, prereleases=True)):
+            # 框架只把直接依赖的版本下限视为建议。上限、排除项、来源和约束仍须满足。
+            if older is not None and direct is not None and not wrong_source and all(
+                bound.operator in ('>=', '>') or bound.contains(dist.version, prereleases=True)
                 for bound in req.specifier
             ):
+                older[direct] = (req, dist.version)
+            else:
+                if conflicts is not None:
+                    conflicts.add(f'{req.name} 已安装 {dist.version}，要求 {req.specifier or "指定来源"}')
                 return False
-            older[req.name] = (dist.version, str(req.specifier))
         # 约束也适用于间接依赖；只沿当前环境和所选 extras 实际启用的依赖查找。
         if not (req.extras or constraints) or str(req) in seen:
             return True
@@ -320,7 +353,7 @@ def _check_specs(specs, constraints=(), *, older=None):
             req = Requirement(spec)
             if req.marker and not req.marker.evaluate():
                 continue
-            if not satisfied(req, set(), allow_lower_bound=older is not None):
+            if not satisfied(req, set(), direct=spec):
                 missing.append(spec)
         except (InvalidRequirement, ValueError):
             unknown.append(spec)
@@ -339,8 +372,9 @@ def _missing_specs(specs):
     return None if unknown else missing
 
 
-def _check_files(files, *, allow_older=False):
-    specs, constraints = [], []
+def _read_files(files):
+    """解析本地清单并保留 pip 选项和哈希，供跳过已接受的旧版本时使用。"""
+    specs, constraints, lines = [], [], []
     visited = set()
 
     def read(path, is_constraint=False):
@@ -348,8 +382,8 @@ def _check_files(files, *, allow_older=False):
         if key in visited:
             return
         visited.add(key)
-        lines = path.read_text(encoding='utf-8-sig').replace('\\\n', '').splitlines()
-        for line in lines:
+        contents = path.read_text(encoding='utf-8-sig').replace('\\\n', '').splitlines()
+        for line in contents:
             spec = re.split(r'\s+#', line.strip(), maxsplit=1)[0].strip()
             if not spec or spec.startswith('#'):
                 continue
@@ -357,19 +391,30 @@ def _check_files(files, *, allow_older=False):
             if include:
                 nested = include[2].strip().strip('"\'')
                 if '://' not in nested:
-                    read(path.parent / nested, is_constraint or include[1] in ('-c', '--constraint'))
+                    nested_path = path.parent / nested
+                    constraint = include[1] in ('-c', '--constraint')
+                    if not is_constraint and constraint:
+                        lines.append((None, f'-c "{nested_path.resolve()}"'))
+                    read(nested_path, is_constraint or constraint)
                     continue
-            if spec.split('=', 1)[0].split()[0] in ('-i', '--index-url', '--extra-index-url', '--find-links', '-f', '--trusted-host', '--no-index', '--require-hashes'):
+            declaration = re.split(r'\s+--hash(?:=|\s)', spec, maxsplit=1)[0]
+            if not is_constraint:
+                lines.append((declaration, line))
+            if spec.split('=', 1)[0].split()[0] in (
+                '-i', '--index-url', '--extra-index-url', '--find-links', '-f', '--trusted-host',
+                '--no-index', '--require-hashes', '--pre', '--prefer-binary', '--no-binary', '--only-binary',
+            ):
                 continue
-            (constraints if is_constraint else specs).append(re.split(r'\s+--hash(?:=|\s)', spec, maxsplit=1)[0])
+            (constraints if is_constraint else specs).append(declaration)
 
     for file in files:
         read(Path(file))
-    older = {} if allow_older else None
-    result = _check_specs(specs, constraints, older=older)
-    for name, (version, declared) in (older or {}).items():
-        log.warning(f'[框架] {name} 已安装 {version}，低于声明版本 {declared}，继续使用当前版本')
-    return result
+    return specs, constraints, lines
+
+
+def _check_files(files):
+    specs, constraints, _ = _read_files(files)
+    return _check_specs(specs, constraints)
 
 
 def all_requirements_met(req_path):
@@ -396,8 +441,7 @@ def _build_cmd(requirement_args, mirror, no_cache, target=None):
     if no_cache:
         cmd.append('--no-cache-dir')
     if target:
-        # 装到可写目录 (免 root); --upgrade 让已存在的旧文件被覆盖, 避免 target 冲突报错
-        cmd.extend(['--target', target, '--upgrade'])
+        cmd.extend(['--target', target])
     if mirror is not None:
         cmd.extend(['-i', mirror or os.environ.get('ELAINABOT_OFFICIAL_PIP_SOURCE') or 'https://pypi.org/simple'])
     return cmd + requirement_args
@@ -411,40 +455,92 @@ def _install_requirements_sync(name, target_dir, no_cache, cancel=None):
 
 
 def _pip_file_args(files):
-    """合并安装时沿用已接受的旧版框架包；扩展和含 pip 指令的清单交给 pip 原样解析。"""
-    framework = os.path.join(_ROOT_DIR, 'requirements.txt')
-    args = []
-    for path in files:
-        if path == framework:
-            lines = Path(path).read_text(encoding='utf-8-sig').splitlines()
-            specs = [spec for line in lines if (spec := re.split(r'(?:^|\s)#', line.strip(), maxsplit=1)[0].strip())]
-            flags = {'--no-index', '--pre', '--prefer-binary'}
-            if all(spec in flags or re.fullmatch(r'[\w.-]+(?:\s*>=\s*[\w.]+)?', spec) for spec in specs):
-                older = {}
-                _check_specs([spec for spec in specs if spec not in flags], older=older)
-                if older:
-                    for spec in specs:
-                        name = spec.split('>=', 1)[0].strip()
-                        args.append(name if name in older else spec)
-                    continue
-        args.extend(('-r', path))
-    return args
+    """优先将完整清单交给 pip。"""
+    return [arg for path in files for arg in ('-r', path)]
 
 
-def _ensure_specs(name, specs, no_cache=False, req_files=(), *, cancel=None):
+def _installed_pins(*, environment=None):
+    """补缺时保护所有可见版本。扩展修正版本时只锁定面板选定的独立框架环境。"""
+    pins = {}
+    distributions = _metadata.distributions(path=[str(environment)]) if environment else _metadata.distributions()
+    for dist in distributions:
+        name, version = dist.name, dist.version
+        if not name or not version or not re.fullmatch(r'[\w.-]+', name) or not re.fullmatch(r'[\w.+!-]+', version):
+            continue
+        # .pydeps 与虚拟环境可能有同名包，优先保留搜索路径中最先出现的版本。
+        pins.setdefault(_norm_pkg(name), version)
+    return [f'{name}=={version}' for name, version in pins.items()]
+
+
+def _extension_limits(framework, directory):
+    """只约束扩展与框架共享的包，避免 --target 连带安装整个框架。"""
+    try:
+        from packaging.requirements import InvalidRequirement, Requirement
+    except ImportError:
+        from pip._vendor.packaging.requirements import InvalidRequirement, Requirement
+
+    specs, constraints, _ = _read_files([framework])
+    older = {}
+    _check_specs(specs, constraints, older=older)
+    limits = []
+    for declarations, direct in ((specs, True), (constraints, False)):
+        for spec in declarations:
+            try:
+                req = Requirement(spec)
+            except InvalidRequirement:
+                continue  # pip 专用安装指令不能作为版本约束。
+            if req.marker and not req.marker.evaluate():
+                continue
+            # 约束文件不接受 extras。已允许的低版本只放宽下限，保留上限和排除项。
+            bounds = req.specifier
+            if direct and spec in older:
+                bounds = [bound for bound in bounds if bound.operator not in ('>', '>=')]
+            suffix = f' @ {req.url}' if req.url else ','.join(map(str, bounds))
+            limits.append(req.name + suffix)
+    path = Path(directory) / 'framework.txt'
+    path.write_text('\n'.join(limits), encoding='utf-8')
+    return str(path)
+
+
+def _ensure_specs(name, specs, no_cache=False, req_files=(), *, cancel=None, require_known=False, warn_older=True, protect_versions=False):
     framework = os.path.join(_ROOT_DIR, 'requirements.txt')
     is_framework = framework in req_files
-    missing, unknown = _check_files(req_files, allow_older=is_framework) if req_files else _check_specs(specs)
+    older = {} if is_framework else None
+    conflicts = set()
+    constraints, lines = [], []
+    if req_files:
+        specs, constraints, lines = _read_files(req_files)
+    missing, unknown = _check_specs(specs, constraints, older=older, conflicts=conflicts)
+    if conflicts and (is_framework or protect_versions):
+        log.warning(f'[{name}] 依赖版本或来源不匹配，请手动更新: {", ".join(sorted(conflicts))}')
+        return False
+    if older and warn_older:
+        for req, version in older.values():
+            log.warning(f'[{name}] {req.name} 已安装 {version}，低于声明版本 {req.specifier}，继续使用当前版本')
     if not missing and not unknown:
         return True
     if not _auto_install_enabled():
-        return _report_manual_deps(name, missing, unknown, require_known=is_framework)
-    if req_files and not is_framework and os.path.isfile(framework):
-        req_files = [framework, *req_files]
-    requirement_args = _pip_file_args(req_files) if req_files else specs
-    if cancel is None:
-        return _install_packages(name, requirement_args, missing or unknown, no_cache)
-    return _install_packages(name, requirement_args, missing or unknown, no_cache, cancel=cancel)
+        return _report_manual_deps(name, missing, unknown, require_known=is_framework or require_known)
+
+    with tempfile.TemporaryDirectory(prefix='elaina-deps-') as directory:
+        args = _pip_file_args(req_files) if req_files else list(specs)
+        if conflicts and req_files and os.path.isfile(framework):
+            args = ['-c', _extension_limits(framework, directory), *args]
+        elif older:
+            pending = Path(directory) / 'requirements.txt'
+            # 保留 extras，仍可补装本机旧版所需的可选依赖。
+            retained = {
+                spec: f'{req.name}[{",".join(sorted(req.extras))}]' if req.extras else req.name
+                for spec, (req, _) in older.items()
+            }
+            pending.write_text('\n'.join(retained.get(spec, line) for spec, line in lines), encoding='utf-8')
+            args = ['-r', str(pending)]
+        if not conflicts or _ACTIVE_ENV:
+            pins = Path(directory) / 'installed.txt'
+            versions = _installed_pins(environment=_ACTIVE_ENV if conflicts else None)
+            pins.write_text('\n'.join(versions), encoding='utf-8')
+            args.extend(('-c', str(pins)))
+        return _install_packages(name, args, missing or unknown, no_cache, cancel=cancel, replace_target=bool(conflicts))
 
 
 def _report_manual_deps(name, missing, unknown, *, require_known=False):
@@ -455,9 +551,9 @@ def _report_manual_deps(name, missing, unknown, *, require_known=False):
     return not missing and (not require_known or not unknown)
 
 
-def _install_packages(name, requirement_args, specs, no_cache, *, cancel=None):
+def _install_packages(name, requirement_args, specs, no_cache, *, cancel=None, replace_target=False):
     if importlib.util.find_spec('pip') is None:
-        code, stderr = _pip_install_sync([sys.executable, '-m', 'ensurepip', '--upgrade'], name, 'pip', cancel=cancel)
+        code, stderr = _pip_install_sync([sys.executable, '-m', 'ensurepip'], name, 'pip', cancel=cancel)
         if code:
             log.warning(f'[{name}] 当前 Python 缺少 pip，自动初始化失败: {stderr[-1000:]}')
             return False
@@ -470,7 +566,9 @@ def _install_packages(name, requirement_args, specs, no_cache, *, cancel=None):
         """按镜像顺序尝试安装; 返回 (成功?, 最后错误, 是否疑似权限问题)。"""
         last, perm = '', False
         for mirror in mirrors:
-            cmd = _build_cmd(requirement_args, mirror, no_cache, target=target)
+            # pip --target 默认跳过已有目录，调整扩展版本时必须允许覆盖旧文件。
+            args = ['--upgrade', *requirement_args] if target and replace_target else requirement_args
+            cmd = _build_cmd(args, mirror, no_cache, target=target)
             source = '默认源' if mirror is None else mirror or '官方源'
             tag = f'{source}{" →.pydeps" if target else ""}'
             try:
@@ -502,7 +600,7 @@ def _install_packages(name, requirement_args, specs, no_cache, *, cancel=None):
 
 
 async def install_requirements(name, target_dir, *, skip_if_met=True, no_cache=False):
-    """只补装缺失的依赖，保留 skip_if_met 参数以兼容现有模块。"""
+    """检查扩展依赖，按自动安装设置补装缺失包或调整不兼容的版本。"""
     cancel = threading.Event()
     worker = _executor().submit(_install_requirements_sync, name, target_dir, no_cache, cancel)
     result = asyncio.wrap_future(worker)
@@ -528,35 +626,25 @@ def ensure_framework_dependencies():
 
 
 def _prepare_launcher_dependencies(*, setup_only=False):
-    """启动脚本与运行中的框架使用同一份依赖策略和版本检查。"""
+    """普通启动只检查框架；扩展在实际启用时检查，停用项不参与启动。"""
     load_bootstrap_env()
-    groups = {'框架': _discover_req_files(_ROOT_DIR)}
-    for kind in ('modules', 'plugins'):
-        for directory, _, names in os.walk(os.path.join(_ROOT_DIR, kind)):
-            if not any(name == 'requirements.txt' or name.endswith('_requirements.txt') for name in names):
-                continue
-            groups[os.path.relpath(directory, _ROOT_DIR)] = _discover_req_files(directory)
-    auto_install = _auto_install_enabled()
-    ready = True
-    pending = []
-    for name, files in groups.items():
-        required = name == '框架' or setup_only
-        try:
-            missing, unknown = _check_files(files, allow_older=name == '框架')
-        except (OSError, UnicodeError) as exc:
-            log.warning(f'[{name}] 无法读取依赖清单: {exc}')
-            if required or auto_install:
-                return False
-            continue
-        if auto_install:
-            pending.extend(missing or unknown)
-        elif not _report_manual_deps(name, missing, unknown, require_known=required) and required:
-            ready = False
-    if pending:
-        # 框架和各扩展共享同一个解释器，交给 pip 一起解析，避免后装的扩展覆盖先前的版本。
-        args = _pip_file_args([file for files in groups.values() for file in files])
-        ready = _install_packages('启动环境', args, pending, False)
-    return ready
+    try:
+        # 普通启动紧接着还会运行 main.py，由它统一提示一次低版本。
+        framework = _discover_req_files(_ROOT_DIR)
+        if not _ensure_specs('框架', (), req_files=framework, warn_older=setup_only):
+            return False
+        if not setup_only:
+            return True
+        # 显式准备完整环境时再合并扩展清单，一起检查约束与版本冲突。
+        files = []
+        for kind in ('modules', 'plugins'):
+            for directory, _, names in os.walk(os.path.join(_ROOT_DIR, kind)):
+                if any(name == 'requirements.txt' or name.endswith('_requirements.txt') for name in names):
+                    files.extend(_discover_req_files(directory))
+        return not files or _ensure_specs('模块和插件', (), req_files=files, require_known=True)
+    except (OSError, UnicodeError) as exc:
+        log.warning(f'启动依赖检查失败: {exc}')
+        return False
 
 
 if __name__ == '__main__':
@@ -564,5 +652,5 @@ if __name__ == '__main__':
     load_bootstrap_env()
     os.environ.setdefault('ELAINABOT_PIP_MIRROR', 'https://pypi.tuna.tsinghua.edu.cn/simple')
     if len(sys.argv) == 2 and sys.argv[1] == '--desktop':
-        raise SystemExit(0 if _ensure_specs('Windows 桌面面板', ['pywebview>=6.2,<7']) else 1)
+        raise SystemExit(0 if _ensure_specs('Windows 桌面面板', ['pywebview>=6.2,<7'], protect_versions=True) else 1)
     raise SystemExit(0 if _prepare_launcher_dependencies(setup_only='--setup-only' in sys.argv[1:]) else 1)

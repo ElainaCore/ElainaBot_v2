@@ -103,7 +103,7 @@ def setup_web(app: web.Application, bot_manager, base_dir: str) -> str | None:
     app.middlewares.append(_api_no_cache_middleware)
     app.middlewares.append(_noindex_middleware)
     _auth.init(base_dir)
-    _panel_api.set_context(bot_manager, base_dir)
+    _panel_api.set_context(bot_manager, base_dir, app=app)
 
     # 禁止搜索引擎抓取任何路径 (爬虫默认请求根路径下的 /robots.txt)
     app.router.add_get('/robots.txt', _robots_txt)

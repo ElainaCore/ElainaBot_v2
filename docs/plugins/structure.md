@@ -89,9 +89,9 @@ greeting: 早上好
 | 普通插件 | 无入口时按文件名顺序加载本层非 `_` 开头的 `.py` 文件 | `plugins/alone/weather.py` |
 
 - 新包用 `main.py`。**不要给 `alone/` 加入口**，否则同目录其他文件不会自动加载。
-- 目录内的插件共用 `requirements.txt` 和 `data/`。框架自动安装缺失依赖。独立配置可用 `ctx.ensure_config({}, filename='weather.yaml')`。
-- [文件监视器](../../core/plugin/_watcher.py)约每 2 秒检查已加载目录及子目录下非 `_` 开头的 `.py` 文件，改动会重载整目录。
-- 禁用状态保存在 `data/plugins_disabled.json`。[加载器源码](../../core/plugin/_loader.py)
+- 目录内的插件共用 `requirements.txt` 和 `data/`。启用 `pip.auto_install` 时，插件依赖缺失或版本不匹配会交给 pip 安装或调整。关闭自动安装或安装失败时，依赖未满足的插件会跳过加载。独立配置可用 `ctx.ensure_config({}, filename='weather.yaml')`。
+- [文件监视器](../../core/plugin/_watcher.py)约每 2 秒检查插件目录及子目录下非 `_` 开头的 `.py` 文件。入口或已加载的受监视文件存在语法错误时，旧实例继续运行。导入阶段报错时，旧实例可能已经卸载。修正并保存受监视的文件后，框架会重新尝试加载。
+- 禁用状态保存在 `data/plugins_disabled.json`。禁用包式插件的子文件后，[加载器](../../core/plugin/_loader.py)会跳过该文件的处理器和拦截器。入口显式导入的子文件仍会执行顶层代码，`@on_load` 和 `@on_unload` 随整包执行。
 
 ## 插件元数据
 
@@ -145,6 +145,8 @@ await event.reply(state or '暂无状态', msg_type=0)
 | `hook(hook_name, *, priority=100)` / `register_hook(hook_name, callback, *, priority=100)` | 用装饰器或已有函数注册[事件和发送钩子](extensions.md#插件事件钩子) |
 
 多机器人共用插件目录，按 `event.appid` 区分文件。避免用用户输入拼接路径。发布时排除 `data/` 中的凭据和用户数据。
+
+市场整包更新只保留插件的 `data/` 和 `config/`，同名文件以本地为准。根目录文件随新包替换，请把持久化数据放在这两个目录中。通过市场接口卸载目录插件时，显式传入 `keep_data=true` 可保留这两个目录和根目录的普通 JSON 文件。重新安装时，根目录的同名 JSON 文件以新包为准。
 
 ## 配置下拉框
 

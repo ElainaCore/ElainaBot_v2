@@ -8,7 +8,7 @@
 #   ["0.0.0.0", "::"]          — 显式 IPv4 + IPv6 双栈
 server:
   host: "0.0.0.0"
-  port: 5200
+  port: 5200                                 # 请使用独立端口。启动或重启时如绑定冲突，将强制结束监听该 TCP 端口的其他进程
 
 # 注: message/identity/welcome/maintenance/blacklist 已移至 bot.yaml (每个机器人可独立配置)
 
@@ -45,5 +45,5 @@ logging:
 
 # 依赖管理
 pip:
-  auto_install: true                         # 自动安装框架、模块和插件清单里的 Python 依赖
+  auto_install: true                         # 框架仅补装缺包，插件和模块还可按清单调整依赖版本。框架依赖升级可在 Web 面板手动操作
   mirror: ""                                 # pip 镜像源 (留空用默认, 示例: https://pypi.tuna.tsinghua.edu.cn/simple)

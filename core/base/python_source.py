@@ -3,6 +3,18 @@
 import ast
 import os
 
+PLUGIN_ENTRIES = ('index.py', 'app.py', 'main.py')
+
+
+def find_plugin_entry(directory, sources=None):
+    """用同一优先级选择包式插件入口，可复用监视器已经读取的快照。"""
+    exists = os.path.isfile if sources is None else sources.__contains__
+    for name in PLUGIN_ENTRIES:
+        path = os.path.join(directory, name)
+        if exists(path):
+            return path
+    return None
+
 
 def read_dict_assignment(file_path: str, variable_name: str) -> dict | None:
     """静态读取模块顶层字典赋值，不执行目标源码。"""

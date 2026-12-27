@@ -163,7 +163,7 @@ async def reply_to_nudge(event):
 | `event.interaction_data` | `dict 或 None` | 交互回调数据 |
 | `event.subscribe_results` | `list` | 订阅状态变化结果 |
 | `event.raw` | `dict 或 None` | 原始事件载荷，处理链结束后可能被释放 |
-| `event.error` | `dict 或 None` | 上一次媒体上传失败响应 |
+| `event.error` | `dict 或 None` | 最近一次媒体上传最终失败时的首个错误响应。上传成功或没有错误响应时为 `None` |
 
 开启 `dedup.enabled` 后，单聊还按发送者和 `message_scene.ext` 里的 `msg_idx` 去重。
 

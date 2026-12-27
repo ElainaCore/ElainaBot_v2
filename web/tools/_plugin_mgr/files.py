@@ -9,9 +9,9 @@ from typing import cast
 
 from aiohttp import BodyPartReader, web
 
+from core.base.python_source import find_plugin_entry
 from web.tools._plugin_mgr.shared import (
     create_backup_archive,
-    find_entry,
     get_pm,
     log,
     plugins_dir,
@@ -59,19 +59,14 @@ async def handle_toggle_plugin(request: web.Request):
     try:
         (pm.enable_plugin if action == 'enable' else pm.disable_plugin)(key)
         # 入口文件: 需加载/卸载整个插件; 子文件: 重载目录即可
-        is_entry = f'{file}.py' in ('main.py', 'index.py', 'app.py')
-        if is_entry:
+        entry = find_plugin_entry(os.path.join(plugins_dir(), name))
+        if entry and os.path.basename(entry) == f'{file}.py':
             if action == 'enable' and name not in pm.plugins:
                 await pm.reload(name)
             elif action == 'disable' and name in pm.plugins:
                 await pm.unload(name)
-        else:
-            if name in pm.plugins or (
-                action == 'enable'
-                and not pm.is_plugin_disabled(name)
-                and not find_entry(os.path.join(plugins_dir(), name))
-            ):
-                await pm.reload(name)
+        elif name in pm.plugins or (action == 'enable' and not pm.is_plugin_disabled(name) and not entry):
+            await pm.reload(name)
         label = '已启用' if action == 'enable' else '已禁用'
         return web.json_response({'success': True, 'message': f'{key} {label}', 'plugin_name': name})
     except Exception as e:
