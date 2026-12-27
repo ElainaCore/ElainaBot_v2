@@ -27,6 +27,16 @@ const uploadSkip = ref(false)
 const uploading = ref(false)
 const uploadMsg = ref('')
 const uploadErr = ref(false)
+const dependencies = ref({ stage: 'idle' })
+const updateBusy = computed(() => updating.value || uploading.value || progress.value.is_updating || dependencies.value.is_updating)
+const dependenciesText = computed(() => {
+  const status = dependencies.value
+  if (status.is_updating) return status.message || '正在后台更新依赖…'
+  if (status.stage === 'failed') return status.message || '依赖更新失败，请重试。'
+  if (status.restart_required) return status.message || '依赖已更新，下次重启框架时生效。'
+  if (status.stage === 'completed') return status.message || '依赖已是最新版本。'
+  return ''
+})
 
 const STAGE_MAP = { checking: '检查中', downloading: '下载中', backing_up: '备份中', updating: '更新中', completed: '完成', failed: '失败', preparing: '准备中' }
 const stageLabel = computed(() => STAGE_MAP[progress.value.stage] || progress.value.stage)
@@ -66,26 +76,67 @@ async function fetchLogs() {
 }
 
 async function startUpdate(version) {
+  if (updateBusy.value) return
   updating.value = true; progress.value = { stage: 'preparing', message: '准备中...', progress: 0, is_updating: true }
   try { const params = { skip_backup: skipBackup.value }; version ? params.version = version : params.force = true; await axios.post('/api/update/start', params); pollProgress() }
   catch (e) { progress.value = { stage: 'failed', message: e.normalizedMessage || e.message, progress: 0, is_updating: false }; updating.value = false }
 }
 
 let pollId = 0
-async function pollProgress() {
+async function pollProgress(resume = false) {
   const id = ++pollId
   while (id === pollId) {
     try {
       const d = responsePayload(await axios.get('/api/update/progress'))
       if (id !== pollId) return
+      if (resume && !d?.is_updating) return
+      resume = false
       if (d) progress.value = d
       if (!d?.is_updating) {
         updating.value = false
         if (d?.stage === 'completed') { fetchVersion(); notifyCompleted() }
         return
       }
-    } catch {}
+    } catch { if (resume) return }
     await new Promise(r => setTimeout(r, 1000))
+  }
+}
+
+const dependenciesUrl = '/api/update/dependencies'
+let dependenciesTimer
+let dependenciesRequest
+async function syncDependencies(start = false) {
+  if (start && updateBusy.value) return
+  clearTimeout(dependenciesTimer)
+  dependenciesRequest?.abort()
+  dependenciesRequest = new AbortController()
+  const { signal } = dependenciesRequest
+  if (start) dependencies.value = { stage: 'running', is_updating: true }
+  try {
+    const response = start
+      ? await axios.post(dependenciesUrl, null, { signal })
+      : await axios.get(dependenciesUrl, { signal })
+    if (signal.aborted) return
+    const status = responsePayload(response)
+    if (!responseOk(response) || !status?.stage) {
+      dependencies.value = { stage: 'failed', message: responseMessage(response, '无法读取依赖更新状态') }
+      return
+    }
+    dependencies.value = status
+    if (status.is_updating) dependenciesTimer = setTimeout(syncDependencies, 1500)
+  } catch (error) {
+    if (signal.aborted) return
+    if (start && error.response?.status === 409) {
+      pollProgress(true)
+      return syncDependencies()
+    }
+    if (dependencies.value.is_updating && (!error.response || (!start && error.response.status >= 500))) {
+      // 提交结果未知时只查询任务状态，避免重复发起更新。
+      dependencies.value.message = '暂时无法获取依赖更新状态，正在重试…'
+      dependenciesTimer = setTimeout(syncDependencies, 3000)
+    } else {
+      dependencies.value = { stage: 'failed', message: error.normalizedMessage || error.message }
+    }
   }
 }
 
@@ -105,14 +156,18 @@ function testMirrors() {
 
 function onFileChange(e) { uploadFile.value = e.target.files?.[0] || null; uploadMsg.value = '' }
 async function uploadUpdate() {
-  if (!uploadFile.value) return; uploading.value = true; uploadMsg.value = ''; uploadErr.value = false
+  if (!uploadFile.value || updateBusy.value) return; uploading.value = true; uploadMsg.value = ''; uploadErr.value = false
   try { const fd = new FormData(); fd.append('file', uploadFile.value); if (uploadVersion.value) fd.append('version_name', uploadVersion.value); fd.append('skip_backup', uploadSkip.value ? 'true' : 'false'); const r = await axios.post('/api/update/upload', fd, { timeout: 120000 }); uploadMsg.value = responseMessage(r, '上传成功'); pollProgress() }
   catch (e) { uploadMsg.value = e.normalizedMessage || responseMessage(e.response, e.message || '上传失败'); uploadErr.value = true }
   finally { uploading.value = false }
 }
 
-onMounted(() => { fetchVersion(); checkUpdate(); fetchLogs(); fetchMirrors() })
-onUnmounted(() => { pollId++ })
+onMounted(() => { fetchVersion(); checkUpdate(); fetchLogs(); fetchMirrors(); pollProgress(true); syncDependencies() })
+onUnmounted(() => {
+  pollId++
+  clearTimeout(dependenciesTimer)
+  dependenciesRequest?.abort()
+})
 </script>
 
 <template>
@@ -137,7 +192,7 @@ onUnmounted(() => { pollId++ })
         </template>
       </div>
       <div v-if="check.has_update" class="upd-card-actions">
-        <button class="btn btn-primary" @click="startUpdate()" :disabled="updating">一键更新到最新</button>
+        <button class="btn btn-primary" @click="startUpdate()" :disabled="updateBusy">一键更新到最新</button>
         <label class="upd-check"><input type="checkbox" v-model="skipBackup" /> 跳过备份</label>
       </div>
       <div v-if="check.error" class="upd-error">{{ check.error }}</div>
@@ -153,18 +208,26 @@ onUnmounted(() => { pollId++ })
 
     <div class="upd-cols">
       <div class="upd-card upd-col-log">
-        <div class="upd-card-header">
+        <div class="upd-card-header upd-log-header">
           <span class="upd-title"><SvgIcon name="document-text" :size="15" class="upd-title-ic" />更新日志</span>
-          <span class="upd-spacer" />
           <div class="upd-community-links">
+            <button class="btn btn-xs upd-deps-btn" type="button" @click="syncDependencies(true)"
+              :disabled="updateBusy" :aria-busy="!!dependencies.is_updating" title="后台更新依赖，下次重启框架时生效">
+              <SvgIcon :name="dependencies.is_updating ? 'refresh' : 'cube'" :size="14" aria-hidden="true" />
+              {{ dependencies.is_updating ? '更新中…' : '更新依赖' }}
+            </button>
             <a href="https://qm.qq.com/q/pQ3sp0xTyg" target="_blank" rel="noopener noreferrer"
               class="upd-icon-action" title="QQ 交流群" aria-label="QQ 交流群">
-              <SvgIcon name="qq" :size="18" />
+              <img src="/qq.svg" alt="" width="22" height="22" />
             </a>
             <a href="https://github.com/ElainaCore/ElainaBot_v2" target="_blank" rel="noopener"
               title="GitHub" aria-label="GitHub" class="upd-icon-action upd-github"><SvgIcon name="github" :size="16" /></a>
+            <button class="btn btn-xs" @click="fetchLogs" :disabled="logsLoading">{{ logsLoading ? '加载...' : '刷新' }}</button>
           </div>
-          <button class="btn btn-xs" @click="fetchLogs" :disabled="logsLoading">{{ logsLoading ? '加载...' : '刷新' }}</button>
+        </div>
+        <div v-if="dependenciesText" class="upd-deps-status" role="status" :class="dependencies.stage">
+          <SvgIcon :name="dependencies.stage === 'failed' ? 'alert-circle' : dependencies.is_updating ? 'cube' : 'check'" :size="15" aria-hidden="true" />
+          <span>{{ dependenciesText }}</span>
         </div>
         <div class="upd-log-wrap">
         <div class="upd-log-list">
@@ -176,7 +239,7 @@ onUnmounted(() => { pollId++ })
             </div>
             <div class="upd-log-msg">{{ log.message }}</div>
             <div class="upd-log-author">{{ log.author }}</div>
-            <div class="upd-log-actions"><button class="btn btn-xs" @click="startUpdate(log.full_sha)" :disabled="updating" title="更新到此版本">更新到此版本</button></div>
+            <div class="upd-log-actions"><button class="btn btn-xs" @click="startUpdate(log.full_sha)" :disabled="updateBusy" title="更新到此版本">更新到此版本</button></div>
           </div>
           <div v-if="logsError" class="upd-error">{{ logsError }}</div>
           <div v-else-if="!logs.length && !logsLoading" class="upd-empty">暂无更新日志</div>
@@ -214,7 +277,7 @@ onUnmounted(() => { pollId++ })
             <input type="file" ref="uploadFileRef" accept=".zip" @change="onFileChange" class="upd-file-input" />
             <input v-model="uploadVersion" placeholder="版本名 (可选)" class="upd-input" />
             <label class="upd-check"><input type="checkbox" v-model="uploadSkip" /> 跳过备份</label>
-            <button class="btn btn-primary btn-sm" @click="uploadUpdate" :disabled="!uploadFile || uploading">{{ uploading ? '上传中...' : '上传并更新' }}</button>
+            <button class="btn btn-primary btn-sm" @click="uploadUpdate" :disabled="!uploadFile || updateBusy">{{ uploading ? '上传中...' : '上传并更新' }}</button>
             <div v-if="uploadMsg" :class="['upd-upload-msg', { err: uploadErr }]">{{ uploadMsg }}</div>
           </div>
         </div>
@@ -261,7 +324,16 @@ onUnmounted(() => { pollId++ })
 .upd-log-author { color:var(--text3); font-size:11px; margin-top:2px }
 .upd-log-actions { margin-top:4px }
 .upd-empty { color:var(--text3); text-align:center; padding:20px 0; font-size:12px }
-.upd-community-links { display:flex; align-items:center; gap:4px }
+.upd-log-header { flex-wrap:wrap }
+.upd-community-links { display:flex; align-items:center; flex-wrap:wrap; gap:4px; margin-left:auto }
+.upd-deps-btn { display:inline-flex; align-items:center; gap:4px; min-height:25px }
+.upd-deps-btn .svg-icon { color:var(--accent) }
+.upd-deps-status { display:flex; align-items:flex-start; gap:6px; border-radius:6px; background:var(--bg3); margin:0 0 10px; padding:7px 9px; font-size:12px; line-height:1.5; overflow-wrap:anywhere; color:var(--text2) }
+.upd-deps-status .svg-icon { margin-top:1px; color:var(--success) }
+.upd-deps-status.running .svg-icon { color:var(--accent) }
+.upd-deps-status.failed .svg-icon { color:var(--danger) }
+@media(prefers-reduced-motion:no-preference) { .upd-deps-btn[aria-busy="true"] .svg-icon { animation:rotate-deps 1.2s linear infinite } }
+@keyframes rotate-deps { to { transform:rotate(360deg) } }
 .upd-icon-action { display:inline-flex; align-items:center; justify-content:center; width:28px; height:28px; flex-shrink:0; padding:0; border:0; border-radius:6px; background:transparent; color:var(--text2); text-decoration:none; cursor:pointer; transition:color .15s,background .15s }
 .upd-icon-action:hover { color:var(--accent); background:var(--accent-soft) }
 .upd-icon-action:focus-visible { outline:2px solid var(--accent); outline-offset:2px }
@@ -291,5 +363,6 @@ onUnmounted(() => { pollId++ })
 .btn-primary:hover:not(:disabled) { opacity:.85; color:#fff }
 .btn-sm { padding:4px 12px; font-size:12px }
 .btn-xs { padding:2px 8px; font-size:11px }
-@media(max-width:767px) { .upd-stats { grid-template-columns:repeat(2,1fr) } .upd-cols { flex-direction:column } .upd-log-wrap { min-height:320px } .upd-col-right { width:100% } .upd-card-header { flex-wrap:wrap; gap:8px } .upd-card-actions { flex-wrap:wrap } }
+@media(max-width:979px) { .upd-cols { flex-direction:column } .upd-log-wrap { min-height:320px } .upd-col-right { width:100% } }
+@media(max-width:767px) { .upd-stats { grid-template-columns:repeat(2,1fr) } .upd-card-header { flex-wrap:wrap; gap:8px } .upd-card-actions { flex-wrap:wrap } }
 </style>
