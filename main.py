@@ -12,22 +12,6 @@ import ssl
 import sys
 
 _ROOT = os.path.dirname(os.path.abspath(__file__))
-if _ROOT not in sys.path:
-    sys.path.insert(0, _ROOT)
-sys.dont_write_bytecode = True
-
-# 全局跳过 SSL 证书验证
-_orig_ctx = ssl.create_default_context
-
-
-def _no_verify(*a, **kw):
-    c = _orig_ctx(*a, **kw)
-    c.check_hostname = False
-    c.verify_mode = ssl.CERT_NONE
-    return c
-
-
-ssl.create_default_context = _no_verify
 
 
 def _migrate_deprecated_files(root):
@@ -122,4 +106,22 @@ def main():
 
 
 if __name__ == '__main__':
+    # 进程级设置只用于独立启动，导入入口模块时保留宿主环境。
+    if _ROOT not in sys.path:
+        sys.path.insert(0, _ROOT)
+    sys.dont_write_bytecode = True
+
+    # 全局跳过 SSL 证书验证
+    _orig_ctx = ssl.create_default_context
+
+
+    def _no_verify(*a, **kw):
+        c = _orig_ctx(*a, **kw)
+        c.check_hostname = False
+        c.verify_mode = ssl.CERT_NONE
+        return c
+
+
+    ssl.create_default_context = _no_verify
+
     main()
