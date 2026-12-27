@@ -44,20 +44,22 @@ def test_disabled_policy_covers_launchers_and_runtime(tmp_path, monkeypatch, set
     assert not deps._prepare_launcher_dependencies()
     with pytest.raises(RuntimeError, match='框架依赖未就绪'):
         deps.ensure_framework_dependencies()
+    assert not deps._install_requirements_sync('example', str(plugin), False)
     assert not deps._ensure_specs('Windows 桌面面板', ['test-panel-absent'])
     install.assert_not_called()
     assert 'test-core-absent' in caplog.text and 'test-extension-absent' in caplog.text
 
 
-def test_outdated_distribution_requests_upgrade(monkeypatch):
+def test_extension_version_conflict_never_upgrades_running_environment(monkeypatch, caplog):
     dist = SimpleNamespace(version='0.28.1')
     monkeypatch.setattr(deps._metadata, 'distribution', lambda _: dist)
     monkeypatch.setattr(deps, '_auto_install_enabled', lambda: True)
     install = Mock(return_value=True)
     monkeypatch.setattr(deps, '_install_packages', install)
     specs = ['httpx>=0.29', 'httpx<1']
-    assert deps._ensure_specs('extension', specs)
-    install.assert_called_once_with('extension', specs, ['httpx>=0.29'], False)
+    assert not deps._ensure_specs('extension', specs)
+    install.assert_not_called()
+    assert '请手动更新' in caplog.text and 'httpx' in caplog.text
 
 
 def test_clean_venv_reads_default_and_disabled_policy(tmp_path):
@@ -93,9 +95,9 @@ def test_installed_archive_checked_without_network(monkeypatch):
     assert deps._missing_specs([wrong]) == [wrong]
 
 
-def test_all_launcher_manifests_resolved_together(tmp_path, monkeypatch):
-    paths = [tmp_path / p / 'requirements.txt' for p in ('', 'plugins/a', 'plugins/b')]
-    for path, spec in zip(paths, ('framework==1', 'shared<2', 'shared>=2'), strict=True):
+def test_only_explicit_setup_resolves_all_extension_manifests(tmp_path, monkeypatch):
+    paths = [tmp_path / p / 'requirements.txt' for p in ('plugins/a', 'modules/b')]
+    for path, spec in zip(paths, ('shared<2', 'shared>=2'), strict=True):
         path.parent.mkdir(exist_ok=True, parents=True)
         path.write_text(spec)
     monkeypatch.setattr(deps, '_ROOT_DIR', str(tmp_path))
@@ -103,7 +105,65 @@ def test_all_launcher_manifests_resolved_together(tmp_path, monkeypatch):
     monkeypatch.setattr(deps._metadata, 'distribution', Mock(side_effect=PackageNotFoundError))
     install = Mock(return_value=False)
     monkeypatch.setattr(deps, '_install_packages', install)
-    assert not deps._prepare_launcher_dependencies()
+    assert deps._prepare_launcher_dependencies()
+    install.assert_not_called()
+    assert not deps._prepare_launcher_dependencies(setup_only=True)
     install.assert_called_once()
     args = install.call_args.args[1]
-    assert set(args[1::2]) == set(map(str, paths)) and args[::2] == ['-r'] * 3
+    assert set(args[1:-2:2]) == set(map(str, paths)) and args[:-2:2] == ['-r'] * 2
+    assert args[-2] == '-c'
+
+
+@pytest.mark.parametrize('spec', ['sample==2', 'sample>=2,!=1', 'sample<1', 'sample~=2.0'])
+def test_framework_rejects_strict_conflicts_without_installing(tmp_path, monkeypatch, spec):
+    (tmp_path / 'requirements.txt').write_text(spec, encoding='utf8')
+    monkeypatch.setattr(deps, '_ROOT_DIR', str(tmp_path))
+    monkeypatch.setattr(deps._metadata, 'distribution', lambda _: SimpleNamespace(version='1'))
+    monkeypatch.setattr(deps, '_auto_install_enabled', lambda: True)
+    install = Mock()
+    monkeypatch.setattr(deps, '_install_packages', install)
+    assert not deps._prepare_launcher_dependencies()
+    with pytest.raises(RuntimeError, match='框架依赖未就绪'):
+        deps.ensure_framework_dependencies()
+    install.assert_not_called()
+
+
+def test_framework_missing_install_keeps_old_versions_and_pip_options(tmp_path, monkeypatch):
+    manifest = tmp_path / 'requirements.txt'
+    manifest.write_text('--no-index\n-r nested.txt\n-c versions.txt\n', encoding='utf8')
+    nested = tmp_path / 'nested.txt'
+    nested.write_text('a_pkg[extra]>2,<4  # keep local version\nabsent>=1 --hash=sha256:abcd\n', encoding='utf8')
+    constraint = tmp_path / 'versions.txt'
+    constraint.write_text('absent<3\n', encoding='utf8')
+    original = {path: path.read_bytes() for path in tmp_path.iterdir()}
+    active = SimpleNamespace(name='a_pkg', version='1', requires=[])
+    hidden = SimpleNamespace(name='a-pkg', version='2', requires=[])
+    transitive = SimpleNamespace(name='dependency', version='1.1', requires=[])
+
+    def distribution(name):
+        if name == 'a_pkg':
+            return active
+        raise PackageNotFoundError(name)
+
+    monkeypatch.setattr(deps, '_ROOT_DIR', str(tmp_path))
+    monkeypatch.setattr(deps, '_auto_install_enabled', lambda: True)
+    monkeypatch.setattr(deps._metadata, 'distribution', distribution)
+    monkeypatch.setattr(deps._metadata, 'distributions', lambda: [active, hidden, transitive])
+    paths = []
+
+    def install(name, args, specs, no_cache, *, cancel=None):
+        assert args[::2] == ['-r', '-c']
+        requirements, pins = map(Path, args[1::2])
+        paths.extend((requirements, pins))
+        text = requirements.read_text(encoding='utf8')
+        assert '--no-index' in text and 'absent>=1 --hash=sha256:abcd' in text
+        assert str(constraint.resolve()) in text
+        assert 'a_pkg[extra]' in text.splitlines()
+        assert set(pins.read_text(encoding='utf8').splitlines()) == {'a-pkg==1', 'dependency==1.1'}
+        assert '--upgrade' not in deps._build_cmd(args, None, False, target='private')
+        return True
+
+    monkeypatch.setattr(deps, '_install_packages', install)
+    deps.ensure_framework_dependencies()
+    assert paths and all(not path.exists() for path in paths)
+    assert original == {path: path.read_bytes() for path in tmp_path.iterdir()}

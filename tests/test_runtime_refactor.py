@@ -48,7 +48,7 @@ main.main()
 
 
 @pytest.mark.parametrize('auto', [True, False])
-def test_minimum_versions_match_for_bootstrap_and_launcher(auto, monkeypatch, tmp_path):
+def test_bootstrap_and_launcher_reuse_installed_framework_versions(auto, monkeypatch, tmp_path, caplog):
     manifest = tmp_path / 'requirements.txt'
     manifest.write_text('sample>=2.0\nunchanged>=1.0\n')
     monkeypatch.setattr(pip_helper, '_ROOT_DIR', str(tmp_path))
@@ -56,16 +56,17 @@ def test_minimum_versions_match_for_bootstrap_and_launcher(auto, monkeypatch, tm
     monkeypatch.setattr(pip_helper._metadata, 'distribution', lambda name: SimpleNamespace(version='1.0'))
     install = Mock(return_value=True)
     monkeypatch.setattr(pip_helper, '_install_packages', install)
-    assert pip_helper._prepare_launcher_dependencies() is auto
-    if auto:
-        pip_helper.ensure_framework_dependencies()
-        assert install.call_count == 2
-        for call in install.call_args_list:
-            assert call.args[1:3] == (['-r', str(manifest)], ['sample>=2.0'])
-    else:
-        with pytest.raises(RuntimeError, match='框架依赖未就绪'):
-            pip_helper.ensure_framework_dependencies()
-        install.assert_not_called()
+    assert pip_helper._prepare_launcher_dependencies()
+    assert 'sample 已安装' not in caplog.text
+    pip_helper.ensure_framework_dependencies()
+    install.assert_not_called()
+    assert caplog.text.count('sample 已安装 1.0') == 1
+    assert 'unchanged' not in caplog.text
+    assert not pip_helper.all_requirements_met(str(manifest))
+    caplog.clear()
+    assert pip_helper._prepare_launcher_dependencies(setup_only=True)
+    assert caplog.text.count('sample 已安装 1.0') == 1
+    install.assert_not_called()
 
 
 def test_cache_accounting_uses_explicit_units():
