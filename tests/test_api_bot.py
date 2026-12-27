@@ -52,9 +52,18 @@ class TestRobotQrcode:
 class TestBotRestart:
     """机器人重启接口测试"""
 
-    async def test_restart(self, api_client, auth_cookies):
+    async def test_restart(self, api_client, auth_cookies, monkeypatch):
+        from unittest.mock import Mock
+
+        restart = Mock(return_value=True)
+        monkeypatch.setattr('web.tools._bot.restart.request_restart', restart)
         resp = await api_client.post('/api/bot/restart', json={}, cookies=auth_cookies)
-        assert resp.status in (200, 400, 500)
+        assert resp.status == 200 and (await resp.json())['success']
+        restart.assert_called_once_with()
+
+    async def test_restart_without_running_application(self, api_client, auth_cookies):
+        resp = await api_client.post('/api/bot/restart', json={}, cookies=auth_cookies)
+        assert resp.status == 503 and not (await resp.json())['success']
 
     async def test_restart_no_auth(self, api_client):
         resp = await api_client.post('/api/bot/restart', json={})

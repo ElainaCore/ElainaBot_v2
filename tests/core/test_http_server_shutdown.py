@@ -94,7 +94,7 @@ class TestWSBroadcastShutdown:
 
 @pytest.mark.integration
 class TestHttpServerStopLifecycle:
-    """验证 stop() 的调用序列: site.stop() → runner.cleanup()，且注入 _shutdown_timeout"""
+    """验证站点统一交由 aiohttp Runner 清理。"""
 
     @pytest.fixture
     def setup_http_server(self):
@@ -106,38 +106,32 @@ class TestHttpServerStopLifecycle:
         server = HttpServer(bot_manager, os.path.dirname(ROOT))
         yield server
 
-    async def test_stop_calls_site_stop_then_runner_cleanup(self, setup_http_server):
-        """stop() 先 site.stop()，再 runner.cleanup()，且 _shutdown_timeout 被注入"""
-        from unittest.mock import MagicMock
+    async def test_stop_calls_runner_cleanup_once(self, setup_http_server):
+        from unittest.mock import AsyncMock
 
         server = setup_http_server
-        server._app = MagicMock()
-
-        call_order = []
-
-        class _FakeSite:
-            async def stop(self):
-                call_order.append('site.stop')
-
-        class _FakeRunner:
-            _shutdown_timeout = 60.0  # 默认值
-
-            async def cleanup(self):
-                call_order.append(f'runner.cleanup(timeout={self._shutdown_timeout})')
-
-        server._site = _FakeSite()
-        server._runner = _FakeRunner()
-
+        runner = server._runner = AsyncMock()
         await server.stop(timeout=3)
-
-        assert call_order == ['site.stop', 'runner.cleanup(timeout=3)']
+        await server.stop(timeout=3)
+        runner.cleanup.assert_awaited_once()
         assert server._runner is None
-        assert server._site is None
+
+    async def test_caller_deadline_allows_cleanup_retry(self, setup_http_server):
+        from unittest.mock import AsyncMock
+
+        server = setup_http_server
+        runner = server._runner = AsyncMock()
+        runner.cleanup.side_effect = asyncio.Event().wait
+        with pytest.raises(TimeoutError):
+            await server.stop(timeout=0.01)
+        assert server._runner is runner
+        runner.cleanup.side_effect = None
+        await server.stop()
+        assert server._runner is None
 
     async def test_stop_handles_missing_runner(self, setup_http_server):
         """runner 为 None 时不抛异常"""
         server = setup_http_server
-        server._site = None
         server._runner = None
 
         await server.stop(timeout=1)  # 不应抛异常
@@ -147,13 +141,10 @@ class TestHttpServerStopLifecycle:
         call_order = []
 
         class _FakeRunner:
-            _shutdown_timeout = 60.0
-
             async def cleanup(self):
                 call_order.append('cleanup')
 
         server = setup_http_server
-        server._site = None
         server._runner = _FakeRunner()
 
         await server.stop(timeout=1)
@@ -287,8 +278,9 @@ class TestStopEndToEnd:
 
         server._runner = AppRunner(app)
         await server._runner.setup()
-        server._site = TCPSite(server._runner, '127.0.0.1', 0)
-        await server._site.start()
+        runner = server._runner
+        site = TCPSite(runner, '127.0.0.1', 0)
+        await site.start()
 
         t0 = time.monotonic()
         await server.stop(timeout=5)
@@ -296,7 +288,7 @@ class TestStopEndToEnd:
 
         assert elapsed < 3.0, f'正常关闭耗时 {elapsed:.2f}s，超过 3s 阈值'
         assert server._runner is None
-        assert server._site is None
+        assert not runner.sites
 
     async def test_stop_short_timeout_no_hang(self):
         """即使 timeout=0.1（极短），stop() 也能完成而不永久阻塞"""
@@ -315,8 +307,9 @@ class TestStopEndToEnd:
 
         server._runner = AppRunner(app)
         await server._runner.setup()
-        server._site = TCPSite(server._runner, '127.0.0.1', 0)
-        await server._site.start()
+        runner = server._runner
+        site = TCPSite(runner, '127.0.0.1', 0)
+        await site.start()
 
         t0 = time.monotonic()
         await server.stop(timeout=0.1)  # 极短 timeout
@@ -325,4 +318,4 @@ class TestStopEndToEnd:
         # 即使 timeout 短，也应在 2 秒内完成（不会被永久阻塞）
         assert elapsed < 2.0, f'短 timeout 关闭耗时 {elapsed:.2f}s，疑似阻塞'
         assert server._runner is None
-        assert server._site is None
+        assert not runner.sites

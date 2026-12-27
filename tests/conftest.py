@@ -10,6 +10,8 @@ import pytest
 
 # 测试产物不应污染工作区；Pytest 缓存由 pyproject.toml 禁用。
 sys.dont_write_bytecode = True
+if sys.platform == 'win32':
+    os.environ.setdefault('AIOHTTP_NOSENDFILE', '1')
 
 # 确保项目根在 sys.path 中
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

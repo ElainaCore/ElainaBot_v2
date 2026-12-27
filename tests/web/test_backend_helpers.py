@@ -4,7 +4,7 @@ from core.base.python_source import read_dict_assignment
 from web.tools._bots import iter_bots
 from web.tools._market.install import (
     _clear_dir_except_persistent,
-    _migrate_legacy_groupguard_templates,
+    _migrate_legacy_plugin_data,
 )
 
 
@@ -61,7 +61,7 @@ def test_migrate_legacy_groupguard_templates(tmp_path):
     legacy = plugin_dir / 'reply_templates.json'
     legacy.write_text('{"custom": true}', encoding='utf-8')
 
-    _migrate_legacy_groupguard_templates(str(plugin_dir))
+    _migrate_legacy_plugin_data(str(plugin_dir))
 
     assert (plugin_dir / 'data' / 'reply_templates.json').read_text(
         encoding='utf-8'
@@ -73,6 +73,6 @@ def test_legacy_groupguard_migration_ignores_other_plugins(tmp_path):
     plugin_dir.mkdir()
     (plugin_dir / 'reply_templates.json').write_text('{}', encoding='utf-8')
 
-    _migrate_legacy_groupguard_templates(str(plugin_dir))
+    _migrate_legacy_plugin_data(str(plugin_dir))
 
     assert not (plugin_dir / 'data').exists()

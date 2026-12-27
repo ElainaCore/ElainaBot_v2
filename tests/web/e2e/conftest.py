@@ -34,7 +34,7 @@ async def e2e_app(dist_dir, api_config_dir):
     import web.api as _api
     import web.auth as _auth
     from core.base.config import ConfigManager
-    from web.setup import _disable_sendfile_on_windows, _make_spa_handler, _redirect_to_web
+    from web.setup import _make_spa_handler, _redirect_to_web
 
     # 重置并初始化
     ConfigManager._instance = None
@@ -54,7 +54,6 @@ async def e2e_app(dist_dir, api_config_dir):
     app.router.add_routes(_api.get_routes())
 
     # 与正式面板共用资源选择、压缩协商与缓存逻辑。
-    _disable_sendfile_on_windows()
     app.router.add_get('/web', _redirect_to_web)
     app.router.add_get('/web/{path:.*}', _make_spa_handler(dist_dir))
 

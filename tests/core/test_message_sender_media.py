@@ -61,22 +61,24 @@ async def test_voice_url_download_failure_is_saved_without_warning(monkeypatch, 
 async def test_voice_upload_failure_is_saved_without_warning(monkeypatch, caplog):
     sender = _RecordingSender()
     event = _event()
-    event.error = {'err_code': 40093013, 'message': '上传音频时长超过限制'}
+
+    async def upload_failed(self, endpoint, payload):
+        if 'url' in payload:
+            return False, {'err_code': 40093013, 'message': '上传音频时长超过限制'}
+        return False, {'err_code': 40093004, 'message': '本地上传失败'}
 
     async def download_ok(self, url, *, silent=False):
         assert silent is True
         return b'raw-audio'
 
-    async def upload_failed(*args, **kwargs):
-        return None
-
+    monkeypatch.setattr(MessageSender, 'post_json', upload_failed)
     monkeypatch.setattr(media_send._MediaSendMixin, 'download_media', download_ok)
+    monkeypatch.setattr(media_send, 'split_voice', lambda data: [])
 
     async def convert_ok(data):
         return data
 
     monkeypatch.setattr(media_send, 'convert_to_silk', convert_ok)
-    monkeypatch.setattr(media_send, 'upload_media_bytes', upload_failed)
 
     with caplog.at_level(logging.WARNING, logger='ElainaBot.框架.消息发送'):
         result = await sender.reply_voice(event, 'https://example.test/voice.m4a')
@@ -85,6 +87,7 @@ async def test_voice_upload_failure_is_saved_without_warning(monkeypatch, caplog
     assert len(sender.errors) == 1
     assert 'URL直传与本地上传均失败' in sender.errors[0][0]
     assert sender.errors[0][1]['err_code'] == 40093013
+    assert event.error['err_code'] == 40093013
     assert not any('URL直传与本地上传均失败' in record.getMessage() for record in caplog.records)
 
 

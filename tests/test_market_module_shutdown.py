@@ -95,7 +95,7 @@ class MarketModuleShutdownTests(IsolatedAsyncioTestCase):
 
     async def test_shutdown_releases_install_before_http_stops(self):
         # HTTP 在模块卸载前关闭，等待请求完成时，启用任务必须已经收到取消。
-        async def stop_http(timeout):
+        async def stop_http():
             await asyncio.wait_for(self.deps_stopped.wait(), 0.5)
 
         self.app._http_server = SimpleNamespace(stop=stop_http)
