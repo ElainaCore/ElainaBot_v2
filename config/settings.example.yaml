@@ -8,7 +8,7 @@
 #   ["0.0.0.0", "::"]          — 显式 IPv4 + IPv6 双栈
 server:
   host: "0.0.0.0"
-  port: 5200                                 # 请使用独立端口。启动或重启时如绑定冲突，将强制结束监听该 TCP 端口的其他进程
+  port: 5200                                 
 
 # 注: message/identity/welcome/maintenance/blacklist 已移至 bot.yaml (每个机器人可独立配置)
 
