@@ -35,16 +35,16 @@ async def test_preserve_unloaded_plugin(legacy_plugin, update, conflict):
         (stage / 'main.py').write_text('# new')
         await install._activate_stage(stage, plugin)
         assert (plugin / 'main.py').read_text() == '# new'
+        assert not (plugin / 'prefs.json').exists()
         assert plugin.name in install._get_installed_names()
     else:
         request = SimpleNamespace(json=AsyncMock(return_value={'name': plugin.name, 'keep_data': True}))
         response = await install.handle_market_uninstall(request)
         assert json.loads(response.body)['success']
         assert not (plugin / 'main.py').exists()
+        assert (plugin / 'prefs.json').read_bytes() == b'{"custom":true}'
         assert plugin.name not in install._get_installed_names()
 
-    # 在插件尚未初始化时，保留原路径及同名的现有数据，插件自行决定何时迁移。
-    assert (plugin / 'prefs.json').read_bytes() == b'{"custom":true}'
     if conflict:
         assert (data / 'prefs.json').read_bytes() == b'{"current":true}'
     else:
@@ -74,11 +74,15 @@ async def test_update_uses_packaged_resources_and_removes_old_code(legacy_plugin
     stage.mkdir()
     (stage / 'main.py').write_text('# new')
     (stage / 'catalog.json').write_bytes(b'{"version":2}')
+    for root in (plugin, stage):
+        (root / 'config').mkdir()
+        (root / 'config' / 'local.json').write_text(root.name)
 
     await install._activate_stage(stage, plugin)
 
     assert (plugin / 'catalog.json').read_bytes() == b'{"version":2}'
-    assert (plugin / 'prefs.json').read_bytes() == b'{"custom":true}'
+    assert (plugin / 'config' / 'local.json').read_text() == plugin.name
+    assert not (plugin / 'prefs.json').exists()
     assert not (plugin / 'obsolete.py').exists()
 
 

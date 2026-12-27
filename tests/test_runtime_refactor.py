@@ -28,23 +28,18 @@ assert ctx.check_hostname and ctx.verify_mode == ssl.CERT_REQUIRED
     subprocess.run([sys.executable, '-B', '-c', probe], check=True, timeout=15)
 
 
-def test_windows_transfer_policy_precedes_aiohttp_import():
-    probe = """
-import sys
-import main
-from core.base import pip_helper
-sys.platform = 'win32'
-def verify():
-    import os
-    assert os.environ.get('AIOHTTP_NOSENDFILE') == '1'
-    assert 'aiohttp.web_fileresponse' not in sys.modules
-    raise SystemExit(0)
-pip_helper.load_bootstrap_env = verify
-main.main()
-"""
-    env = os.environ.copy()
-    env.pop('AIOHTTP_NOSENDFILE', None)
-    subprocess.run([sys.executable, '-B', '-c', probe], check=True, timeout=15, env=env)
+@pytest.mark.parametrize('platform, disabled', [('win32', True), ('linux', False)])
+def test_panel_transfer_policy_after_aiohttp_import(monkeypatch, platform, disabled):
+    import aiohttp.web_fileresponse as file_response
+
+    from web import setup
+
+    monkeypatch.delenv('AIOHTTP_NOSENDFILE', raising=False)
+    monkeypatch.setattr(file_response, 'NOSENDFILE', False)
+    monkeypatch.setattr(setup.sys, 'platform', platform)
+    setup._disable_sendfile_on_windows()
+    assert file_response.NOSENDFILE is disabled
+    assert os.environ.get('AIOHTTP_NOSENDFILE') == ('1' if disabled else None)
 
 
 @pytest.mark.parametrize('auto', [True, False])
@@ -69,9 +64,12 @@ def test_bootstrap_and_launcher_reuse_installed_framework_versions(auto, monkeyp
     install.assert_not_called()
 
 
-def test_cache_accounting_uses_explicit_units():
-    for capacity in (100, 1024**2, 2 * 1024**2):
-        assert ExpiringCache(capacity, max_entries=10).budget.unit_bytes == 384
+def test_cache_accounting_preserves_legacy_byte_weights():
+    for capacity in (100, 1024**2 - 1, 1024**2, 2 * 1024**2):
+        expected = 1 if capacity >= 1024**2 else 384
+        assert ExpiringCache(capacity, max_entries=10).budget.unit_bytes == expected
+        assert ExpiringCache(capacity).budget.unit_bytes == 384
+        assert ExpiringCache(capacity, max_entries=10, unit_bytes=64).budget.unit_bytes == 64
         cache = ExpiringCache(capacity, max_entries=2, unit_bytes=1)
         assert cache.budget.unit_bytes == 1
         cache.put('a', 1, 5, weight=capacity)

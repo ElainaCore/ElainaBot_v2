@@ -50,16 +50,96 @@ def test_disabled_policy_covers_launchers_and_runtime(tmp_path, monkeypatch, set
     assert 'test-core-absent' in caplog.text and 'test-extension-absent' in caplog.text
 
 
-def test_extension_version_conflict_never_upgrades_running_environment(monkeypatch, caplog):
+def test_desktop_version_conflict_never_upgrades_running_environment(monkeypatch, caplog):
     dist = SimpleNamespace(version='0.28.1')
     monkeypatch.setattr(deps._metadata, 'distribution', lambda _: dist)
     monkeypatch.setattr(deps, '_auto_install_enabled', lambda: True)
     install = Mock(return_value=True)
     monkeypatch.setattr(deps, '_install_packages', install)
     specs = ['httpx>=0.29', 'httpx<1']
-    assert not deps._ensure_specs('extension', specs)
+    assert not deps._ensure_specs('Windows 桌面面板', specs, protect_versions=True)
     install.assert_not_called()
     assert '请手动更新' in caplog.text and 'httpx' in caplog.text
+
+
+@pytest.mark.parametrize('kind', ['plugins', 'modules'])
+@pytest.mark.parametrize('declaration', ['addon>=2', 'addon<1'])
+@pytest.mark.parametrize('auto', [True, False])
+def test_extension_version_adjustment_respects_install_policy(tmp_path, monkeypatch, kind, declaration, auto):
+    (tmp_path / 'requirements.txt').write_text('framework[extra]>=2,<4\nother<3\n')
+    addon = tmp_path / kind / 'example'
+    addon.mkdir(parents=True)
+    manifest = addon / 'requirements.txt'
+    manifest.write_text(declaration)
+    monkeypatch.setattr(deps, '_ROOT_DIR', str(tmp_path))
+    monkeypatch.setattr(deps, '_ACTIVE_ENV', None)
+    monkeypatch.setattr(deps, '_auto_install_enabled', lambda: auto)
+    monkeypatch.setattr(deps._metadata, 'distribution', lambda _: SimpleNamespace(version='1'))
+    commands = []
+
+    def install(cmd, *args, **kwargs):
+        commands.append(cmd)
+        assert cmd[-4::2] == ['-c', '-r'] and cmd[-1] == str(manifest)
+        assert Path(cmd[-3]).read_text().splitlines() == ['framework<4', 'other<3']
+        assert '--upgrade' not in cmd
+        return 0, ''
+
+    monkeypatch.setattr(deps, '_pip_install_sync', install)
+    assert deps._install_requirements_sync('example', str(addon), False) is auto
+    assert len(commands) == int(auto)
+
+
+def test_extension_fallback_does_not_reinstall_framework(tmp_path, monkeypatch):
+    root = tmp_path / 'requirements.txt'
+    root.write_text('framework>=1')
+    addon = tmp_path / 'plugins' / 'test'
+    addon.mkdir(parents=True)
+    manifest = addon / 'requirements.txt'
+    manifest.write_text('addon>=2')
+    monkeypatch.setattr(deps, '_ROOT_DIR', str(tmp_path))
+    monkeypatch.setattr(deps, '_DEPS_DIR', str(tmp_path / '.pydeps'))
+    monkeypatch.setattr(deps, '_ACTIVE_ENV', None)
+    monkeypatch.setattr(deps, '_auto_install_enabled', lambda: True)
+    monkeypatch.setattr(deps, '_mirror_attempts', lambda: [None])
+    monkeypatch.setattr(deps._metadata, 'distribution', lambda _: SimpleNamespace(version='1'))
+    monkeypatch.setattr(deps, '_ensure_deps_dir_on_path', Mock())
+    install = Mock(side_effect=[(1, 'permission denied'), (0, '')])
+    monkeypatch.setattr(deps, '_pip_install_sync', install)
+    assert deps._install_requirements_sync('example', str(addon), False)
+    normal, fallback = (call.args[0] for call in install.call_args_list)
+    assert '--upgrade' not in normal and '--upgrade' in fallback and '--target' in fallback
+    assert fallback[-4] == '-c' and fallback[-2:] == ['-r', str(manifest)]
+    assert str(root) not in fallback
+
+
+def test_extension_conflict_preserves_panel_environment_and_reports_failure(tmp_path, monkeypatch):
+    addon = tmp_path / 'modules' / 'test'
+    addon.mkdir(parents=True)
+    (addon / 'requirements.txt').write_text('addon>=2')
+    active = tmp_path / 'env'
+    active.mkdir()
+    monkeypatch.setattr(deps, '_ROOT_DIR', str(tmp_path))
+    monkeypatch.setattr(deps, '_ACTIVE_ENV', active)
+    monkeypatch.setattr(deps, '_auto_install_enabled', lambda: True)
+    monkeypatch.setattr(deps, '_mirror_attempts', lambda: [None])
+    monkeypatch.setattr(deps._metadata, 'distribution', lambda _: SimpleNamespace(version='1'))
+
+    def protected(*, path):
+        assert path == [str(active)]
+        return [SimpleNamespace(name='framework', version='3')]
+
+    monkeypatch.setattr(deps._metadata, 'distributions', protected)
+    attempts = []
+
+    def install(cmd, *args, **kwargs):
+        attempts.append(cmd)
+        assert cmd[-2] == '-c'
+        assert Path(cmd[-1]).read_text() == 'framework==3'
+        return 1, 'dependency conflict'
+
+    monkeypatch.setattr(deps, '_pip_install_sync', install)
+    assert not deps._install_requirements_sync('example', str(addon), False)
+    assert len(attempts) == 1
 
 
 def test_clean_venv_reads_default_and_disabled_policy(tmp_path):
@@ -151,7 +231,8 @@ def test_framework_missing_install_keeps_old_versions_and_pip_options(tmp_path, 
     monkeypatch.setattr(deps._metadata, 'distributions', lambda: [active, hidden, transitive])
     paths = []
 
-    def install(name, args, specs, no_cache, *, cancel=None):
+    def install(name, args, specs, no_cache, *, cancel=None, replace_target=False):
+        assert not replace_target
         assert args[::2] == ['-r', '-c']
         requirements, pins = map(Path, args[1::2])
         paths.extend((requirements, pins))

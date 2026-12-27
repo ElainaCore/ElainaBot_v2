@@ -128,7 +128,7 @@ async def stop():
     assert manager.get_command_list()[0]['name'] == 'updated'
 
 
-async def test_disabled_submodule_only_cleans_up_previous_instance(plugin):
+async def test_disabled_submodule_keeps_lifecycle_but_skips_dispatch(plugin):
     manager, directory = plugin
     (directory / 'main.py').write_text('from . import commands\n', encoding='utf-8')
     (directory / 'commands.py').write_text("""
@@ -161,9 +161,11 @@ async def intercept(event):
     manager.disable_plugin(f'{directory.name}/commands')
     assert await manager.reload(directory.name)
     info = manager.plugins[directory.name]
-    assert not (info.handlers or info.interceptors or info.on_load_funcs or info.on_unload_funcs)
+    assert not info.handlers and not info.interceptors
+    assert len(info.on_load_funcs) == len(info.on_unload_funcs) == 1
+    assert marker.read_text(encoding='utf-8').splitlines() == ['start', 'stop', 'start']
     assert await manager.unload(directory.name)
-    assert marker.read_text(encoding='utf-8').splitlines() == ['start', 'stop']
+    assert marker.read_text(encoding='utf-8').splitlines() == ['start', 'stop', 'start', 'stop']
 
 
 @pytest.mark.parametrize('fail_setup', [False, True])
