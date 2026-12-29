@@ -90,7 +90,6 @@ async def handle_get_robot_info(request: web.Request):
             raise Exception(api_resp.get('msg', 'API 错误'))
 
         robot = api_resp.get('data', {}).get('robot_data', {})
-        commands = api_resp.get('data', {}).get('commands', [])
         avatar = robot.get('robot_avatar', '')
         if avatar and 'myqcloud.com' in avatar:
             avatar += ('&' if '?' in avatar else '?') + 'imageMogr2/format/png'
@@ -104,11 +103,9 @@ async def handle_get_robot_info(request: web.Request):
                 'description': robot.get('robot_desc', '暂无描述'),
                 'avatar': avatar,
                 'appid': robot.get('appid', appid),
-                'developer': robot.get('create_name', '未知'),
                 'status': '正常' if robot.get('robot_offline', 1) == 0 else '离线',
                 'data_source': 'api',
                 'is_banned': robot.get('robot_ban', False),
-                'commands_count': len(commands),
             }
         )
     except Exception as e:

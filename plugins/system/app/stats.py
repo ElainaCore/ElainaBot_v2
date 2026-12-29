@@ -1,12 +1,15 @@
 """用户、群组和日活统计，每个机器人独立计算。"""
 
 import asyncio
+import json
+import sqlite3
 import struct
 from datetime import datetime, timedelta
 from time import perf_counter
 
 from core.base.config import cfg
 from core.base.logger import PLUGIN, get_logger
+from core.message.event import INTERACTION_CREATE, MESSAGE_TYPES
 from core.plugin.decorators import handler
 from core.storage.lifecycle_stats import (
     LIFECYCLE_COUNTS_SQL,
@@ -14,7 +17,7 @@ from core.storage.lifecycle_stats import (
     lifecycle_counts_from_rows,
 )
 
-from ._dau_image import render_dau_image
+from ._dau_image import TREND_METRICS, render_dau_image, render_dau_trend
 from ._reply import reply
 from ._shared import mask_id
 
@@ -46,31 +49,43 @@ async def _upload_dau_image(bot, image_bytes):
     return await hosting.upload_any(image_bytes, 'dau_stats.png', token_manager=bot.token_manager)
 
 
-async def _reply_dau(event, bot, stats, date, elapsed_ms, y_stats=None, is_today=False):
-    """优先发送统计图片，图床不可用时回退到文本。"""
-    now = datetime.now()
-    time_suffix = f' (截至{now.hour:02d}:{now.minute:02d})' if is_today else ''
+async def _prepare_dau_image(bot, renderer, *args, **kwargs):
+    """日报和趋势图共用渲染、上传和文字回退逻辑。"""
     try:
-        image = await asyncio.to_thread(
-            render_dau_image,
-            stats,
-            f'{date.strftime("%m-%d")} 活跃统计',
-            sub_title=f'{bot.name}{time_suffix}',
-            y_stats=y_stats,
-            elapsed_ms=elapsed_ms,
-        )
+        image = await asyncio.to_thread(renderer, *args, **kwargs)
+        if image:
+            url = await _upload_dau_image(bot, image)
+            if url:
+                return url, *_png_size(image)
     except Exception:
-        image = None
+        log.exception('日活统计图片生成或上传失败')
+    return None
+
+
+def _dau_buttons(now):
+    yesterday = now - timedelta(days=1)
+    return [
+        [
+            {'text': '昨天', 'data': f'dau{yesterday:%m%d}', 'type': 2, 'enter': True},
+            {'text': '今天', 'data': f'dau{now:%m%d}', 'type': 2, 'enter': True},
+            {'text': '总体', 'data': 'dau', 'type': 2, 'enter': True},
+        ]
+    ]
+
+
+async def _reply_dau(event, now, message='', *, image=None, retry_notice=False):
+    """所有视图都按当前日期导航，普通图片不支持键盘，改用命令提示。"""
+    buttons = _dau_buttons(now)
+    mention = f'<@{event.user_id}>'
+    if cfg.get_bot_setting(event.appid, 'message.use_markdown', True):
+        if image:
+            url, w, h = image
+            message = f'![活跃统计 #{w}px #{h}px]({url})'
+        return await reply(event, f'{mention}\n{message}', buttons=buttons, retry_notice=retry_notice)
+    commands = '  '.join(f'{b["text"]} {b["data"]}' for b in buttons[0])
     if image:
-        url = await _upload_dau_image(bot, image)
-        if url:
-            if cfg.get_bot_setting(event.appid, 'message.use_markdown', True):
-                w, h = _png_size(image)
-                md = f'<@{event.user_id}>\n![活跃统计 #{w}px #{h}px]({url})'
-                return await reply(event, md)
-            return await event.reply_image(url, f'<@{event.user_id}>')
-    msg = _build_dau_message(event, stats, date, elapsed_ms, y_stats=y_stats, is_today=is_today)
-    await reply(event, msg)
+        return await event.reply_image(image[0], f'{mention}\n{commands}')
+    return await reply(event, f'{mention}\n{message}\n{commands}', retry_notice=retry_notice)
 
 
 def _png_size(data):
@@ -137,24 +152,16 @@ def _stats_from_snapshot(snapshot):
         'groups_': snapshot['active_groups'],
         'peak_hour': snapshot['peak_hour'],
         'peak_hour_count': snapshot['peak_hour_count'],
+        'hourly_distribution': snapshot.get('hourly_distribution'),
         'top_groups': snapshot['top_groups'],
         'top_users': snapshot['top_users'],
     }
 
 
-def _query_today_stats_sync(bot):
-    """今日 DAU 与看板共用持久化精确统计。"""
-    return _query_stats_for_date_sync(bot, datetime.now().strftime('%Y-%m-%d'))
-
-
-def _build_dau_message(event, stats, date, elapsed_ms, y_stats=None, is_today=False):
+def _build_dau_message(stats, date, elapsed_ms, y_stats=None, is_today=False):
     """构建日活统计消息。"""
-    now = datetime.now()
-    time_suffix = f' (截至{now.hour:02d}:{now.minute:02d})' if is_today else ''
-    info = [
-        f'<@{event.user_id}>',
-        f'📊 {date.strftime("%m-%d")} 活跃统计{time_suffix}',
-    ]
+    time_suffix = f' (截至{date:%H:%M})' if is_today else ''
+    info = [f'📊 {date:%m-%d} 活跃统计{time_suffix}']
 
     y_users = y_stats['users'] if y_stats else None
     y_groups = y_stats['groups_'] if y_stats else None
@@ -204,8 +211,8 @@ def _build_dau_message(event, stats, date, elapsed_ms, y_stats=None, is_today=Fa
     )
 
     if 'group_join' in stats:
-        info.append(f'➕ 今日加群: {stats.get("group_join", 0)}')
-        info.append(f'➖ 今日退群: {stats.get("group_leave", 0)}')
+        info.append(f'➕ 加群: {stats.get("group_join", 0)}')
+        info.append(f'➖ 退群: {stats.get("group_leave", 0)}')
 
     peak_hour = stats.get('peak_hour', 0)
     peak_count = stats.get('peak_hour_count', 0)
@@ -284,40 +291,105 @@ async def get_stats(event, match):
 @handler(
     r'^dau(?:\s+)?(\d{4})?$',
     name='DAU',
-    desc='查看日活统计 (dau / dau0503)',
+    desc='查看近 30 天日活趋势 (dau) 或指定日期的日报 (dau0503)',
     owner_only=True,
+    event_types=MESSAGE_TYPES | {INTERACTION_CREATE},
 )
 async def handle_dau(event, match):
+    now = datetime.now()
     bot = _get_bot(event)
     if not bot:
         return await reply(event, f'<@{event.user_id}>\n❌ 无法获取机器人实例')
 
     date_str = match.group(1)
-    if date_str:
-        await _handle_history_dau(event, bot, date_str)
-    else:
-        await _handle_today_dau(event, bot)
+    if not date_str:
+        return await _handle_dau_trend(event, bot, now)
+
+    month, day = int(date_str[:2]), int(date_str[2:])
+    year = now.year - 1 if (month, day) > (now.month, now.day) else now.year
+    try:
+        target = datetime(year, month, day)
+    except ValueError:
+        return await _reply_dau(event, now, '❌ 日期格式错误 (MMDD)')
+    await _handle_daily_dau(event, bot, target, now)
 
 
-async def _handle_today_dau(event, bot):
+_LIFECYCLE_FIELDS = ('group_join_count', 'group_leave_count', 'friend_add_count', 'friend_remove_count')
+
+
+def _trend_counts(logs, key, row, *, is_today):
+    """优先用日报归档，分别从消息、群和好友事件中补齐缺失字段。"""
+    counts = {field: row.get(field) for field in TREND_METRICS}
+    # 旧表迁移时收发列均默认填 0，单向零值则保留。
+    if row.get('total_messages') and not (counts['received_messages'] or counts['sent_messages']):
+        counts['received_messages'] = counts['sent_messages'] = None
+
+    missing = {field for field, value in counts.items() if value is None}
+    messages = missing.difference(_LIFECYCLE_FIELDS)
+    if messages and row.get('message_stats_detail'):
+        detail = _dau_detail(row['message_stats_detail'])
+        for field in messages:
+            counts[field] = detail.get(field)
+        messages = {field for field in messages if counts[field] is None}
+    if messages:
+        try:
+            snapshot = logs.message_statistics(key)
+        except sqlite3.DatabaseError as exc:
+            log.warning(f'日活趋势跳过无法读取的 {key} 消息汇总: {exc}')
+        else:
+            if not snapshot['pending'] and (is_today or snapshot['total_messages']):
+                for field in messages:
+                    counts[field] = snapshot.get(field)
+
+    changes = missing.intersection(_LIFECYCLE_FIELDS)
+    if changes:
+        try:
+            events = _query_lifecycle_counts(logs, key)
+        except sqlite3.DatabaseError as exc:
+            log.warning(f'日活趋势跳过无法读取的 {key} 群和好友事件: {exc}')
+        else:
+            # 有当日记录但没有群或好友变动时计零，整日无记录则保留缺口。
+            if any(value is not None for value in counts.values()) or any(events.values()):
+                for field in changes:
+                    counts[field] = events[field]
+    return counts
+
+
+def _query_dau_trend_sync(bot, now):
+    """按自然日对齐近 30 天。一次读取归档，只为今日和缺档日期读取消息汇总。"""
+    today = now.date()
+    dates = [today - timedelta(days=i) for i in range(29, -1, -1)]
+    logs = bot.log_service
+    # 旧版归档可能没有收发列，按日期只取最近 29 行，再按键读可用字段。
+    rows = logs.query('dau', 'SELECT * FROM log WHERE date >= ? AND date < ?', (dates[0].isoformat(), today.isoformat()))
+    archived = {r['date']: r for r in rows}
+    days = []
+    for day in dates:
+        key = day.isoformat()
+        counts = _trend_counts(logs, key, archived.get(key, {}), is_today=day == today)
+        days.append((day, counts))
+    return days
+
+
+async def _handle_dau_trend(event, bot, now):
     started_at = perf_counter()
-
-    stats, y_stats = await asyncio.gather(
-        asyncio.to_thread(_query_today_stats_sync, bot),
-        asyncio.to_thread(_query_yesterday_same_period_sync, bot),
-    )
-    if not stats:
-        return await reply(event, f'<@{event.user_id}>\n❌ 今日暂无消息数据')
-    if stats.get('pending'):
-        return await reply(event, f'<@{event.user_id}>\n⏳ 统计数据准备中，请稍后再试', retry_notice=True)
+    days = await asyncio.to_thread(_query_dau_trend_sync, bot, now)
+    if all(value is None for _, counts in days for value in counts.values()):
+        return await _reply_dau(event, now, '⏳ 暂无可用的日活统计，请稍后再试', retry_notice=True)
 
     elapsed = round((perf_counter() - started_at) * 1000)
-    await _reply_dau(event, bot, stats, datetime.now(), elapsed, y_stats=y_stats, is_today=True)
+    image = await _prepare_dau_image(bot, render_dau_trend, days, bot.name, now, elapsed)
+    if image:
+        return await _reply_dau(event, now, image=image)
+    lines = [f'📈 近 30 天日活 (截至 {now:%m-%d %H:%M})', '日期  ' + ' / '.join(label for label, _, _ in TREND_METRICS.values())]
+    for day, counts in days:
+        values = '/'.join(str(counts[k]) if counts[k] is not None else '—' for k in TREND_METRICS)
+        lines.append(f'{day:%m-%d}  {values}')
+    await _reply_dau(event, now, '\n'.join(lines))
 
 
-def _query_yesterday_same_period_sync(bot):
+def _query_yesterday_same_period_sync(bot, now):
     """昨日同时段按分钟汇总和首次活跃时间查询，避免扫描整日消息。"""
-    now = datetime.now()
     yesterday = (now - timedelta(days=1)).strftime('%Y-%m-%d')
     bound = f'{yesterday} {now.hour:02d}:{now.minute:02d}:00'
 
@@ -327,9 +399,17 @@ def _query_yesterday_same_period_sync(bot):
     return _stats_from_snapshot(snapshot)
 
 
+def _query_lifecycle_counts(logs, date_str):
+    """按群或好友去重，抵消当日反向事件。"""
+    try:
+        return lifecycle_counts_from_rows(logs.query('lifecycle', LIFECYCLE_COUNTS_SQL, date=date_str))
+    except Exception:
+        rows = logs.query('lifecycle', 'SELECT type, user_id, group_id FROM log ORDER BY id', date=date_str)
+        return compute_lifecycle_counts((r.get('type', ''), r.get('user_id', ''), r.get('group_id', '')) for r in rows)
+
+
 def _query_stats_for_date_sync(bot, date_str):
     """读取指定日期的消息汇总和生命周期事件。"""
-    q = bot.log_service.query
     snapshot = bot.log_service.message_statistics(date_str)
     if snapshot['pending']:
         return {'pending': True}
@@ -337,81 +417,91 @@ def _query_stats_for_date_sync(bot, date_str):
         return None
     stats = _stats_from_snapshot(snapshot)
 
-    try:
-        counts = lifecycle_counts_from_rows(q('lifecycle', LIFECYCLE_COUNTS_SQL, date=date_str))
-    except Exception:
-        lifecycle = q(
-            'lifecycle',
-            'SELECT type, user_id, group_id FROM log ORDER BY id',
-            date=date_str,
-        )
-        counts = compute_lifecycle_counts((r.get('type', ''), r.get('user_id', ''), r.get('group_id', '')) for r in lifecycle)
+    counts = _query_lifecycle_counts(bot.log_service, date_str)
     stats['group_join'] = counts['group_join_count']
     stats['group_leave'] = counts['group_leave_count']
     return stats
 
 
-async def _handle_history_dau(event, bot, date_str):
-    """查询历史统计: 今日 4 点 DAU 统计前查昨日时现场计算, 其余从日活数据库查询。"""
+def _dau_detail(value):
+    """兼容已经解码的日报详情和旧记录中的 JSON 字符串。"""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return {}
+    return value if isinstance(value, dict) else {}
+
+
+async def _handle_daily_dau(event, bot, target, now):
+    """今日查实时汇总，昨日未归档时也能查看单日报表。"""
     started_at = perf_counter()
-
-    year = datetime.now().year
-    month, day = int(date_str[:2]), int(date_str[2:])
-    try:
-        target = datetime(year, month, day)
-        if target > datetime.now():
-            target = datetime(year - 1, month, day)
-    except ValueError:
-        return await reply(event, f'<@{event.user_id}>\n❌ 日期格式错误 (MMDD)')
-
     target_date = target.strftime('%Y-%m-%d')
-    now = datetime.now()
-    today_run = now.replace(hour=4, minute=0, second=0, microsecond=0)
-    yesterday = (now - timedelta(days=1)).strftime('%Y-%m-%d')
-
-    if now < today_run and target_date == yesterday:
-        # 4 点前昨日 DAU 尚未写入 dau.db, 现场从消息日志计算
-        stats = await asyncio.to_thread(_query_stats_for_date_sync, bot, target_date)
-        if not stats:
-            return await reply(event, f'<@{event.user_id}>\n❌ {date_str[:2]}-{date_str[2:]} 无消息数据')
-        if stats.get('pending'):
-            return await reply(event, f'<@{event.user_id}>\n⏳ 统计数据准备中，请稍后再试', retry_notice=True)
+    is_today = target.date() == now.date()
+    is_yesterday = target.date() == (now - timedelta(days=1)).date()
+    y_stats = None
+    if is_today:
+        stats, y_stats = await asyncio.gather(
+            asyncio.to_thread(_query_stats_for_date_sync, bot, target_date),
+            asyncio.to_thread(_query_yesterday_same_period_sync, bot, now),
+        )
     else:
         from core.application import get_app
 
         app = get_app()
         dau_svc = app.dau_service if app else None
-        if not dau_svc:
-            return await reply(event, f'<@{event.user_id}>\n❌ DAU 服务未启动')
+        data = None
+        if dau_svc and not (is_yesterday and now.hour < 4):
+            data = await dau_svc.load(event.appid, target_date)
+        if data:
+            stats = _stats_from_archive(data)
+        elif is_yesterday:
+            stats = await asyncio.to_thread(_query_stats_for_date_sync, bot, target_date)
+        elif not dau_svc:
+            return await _reply_dau(event, now, '❌ DAU 服务未启动')
+        else:
+            stats = None
 
-        data = await dau_svc.load(event.appid, target_date)
-        if not data:
-            return await reply(event, f'<@{event.user_id}>\n❌ {date_str[:2]}-{date_str[2:]} 无 DAU 数据')
-
-        # 将数据库记录转换为统一统计结构
-        detail = data.get('message_stats_detail', {})
-        if isinstance(detail, str):
-            import json
-
-            try:
-                detail = json.loads(detail)
-            except Exception:
-                detail = {}
-
-        stats = {
-            'users': data.get('active_users', 0),
-            'groups_': data.get('active_groups', 0),
-            'total': data.get('total_messages', 0),
-            'received': data.get('received_messages', 0) or 0,
-            'sent': data.get('sent_messages', 0) or 0,
-            'private': data.get('private_messages', 0),
-            'group_join': data.get('group_join_count', 0) or 0,
-            'group_leave': data.get('group_leave_count', 0) or 0,
-            'peak_hour': detail.get('peak_hour', 0),
-            'peak_hour_count': detail.get('peak_hour_count', 0),
-            'top_groups': detail.get('top_groups', []),
-            'top_users': detail.get('top_users', []),
-        }
+    if not stats:
+        label = '今日' if is_today else target.strftime('%m-%d')
+        return await _reply_dau(event, now, f'❌ {label} 暂无消息数据')
+    if stats.get('pending'):
+        return await _reply_dau(event, now, '⏳ 统计数据准备中，请稍后再试', retry_notice=True)
 
     elapsed = round((perf_counter() - started_at) * 1000)
-    await _reply_dau(event, bot, stats, target, elapsed)
+    date = now if is_today else target
+    image = await _prepare_dau_image(
+        bot,
+        render_dau_image,
+        stats,
+        '活跃日报',
+        sub_title=bot.name,
+        date=date,
+        as_of=now if is_today else None,
+        y_stats=y_stats,
+        elapsed_ms=elapsed,
+    )
+    if image:
+        return await _reply_dau(event, now, image=image)
+    await _reply_dau(event, now, _build_dau_message(stats, date, elapsed, y_stats=y_stats, is_today=is_today))
+
+
+def _stats_from_archive(data):
+    detail = _dau_detail(data.get('message_stats_detail'))
+    users = _dau_detail(data.get('user_stats_detail'))
+
+    return {
+        'users': data.get('active_users', 0),
+        'groups_': data.get('active_groups', 0),
+        'total': data.get('total_messages', 0),
+        'received': data.get('received_messages', 0) or 0,
+        'sent': data.get('sent_messages', 0) or 0,
+        'private': data.get('private_messages', 0),
+        'group_join': data.get('group_join_count', 0) or 0,
+        'group_leave': data.get('group_leave_count', 0) or 0,
+        'peak_hour': detail.get('peak_hour', 0),
+        'peak_hour_count': detail.get('peak_hour_count', 0),
+        'hourly_distribution': detail.get('hourly_distribution'),
+        'top_groups': detail.get('top_groups', []),
+        'top_users': users.get('top_users', detail.get('top_users', [])),
+    }
