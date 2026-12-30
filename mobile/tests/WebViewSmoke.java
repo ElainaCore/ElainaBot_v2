@@ -320,11 +320,13 @@ final class WebViewSmoke {
         expect("Private chat from an unflushed message opens the sender's own history",
                 "document.querySelector('#pages > :last-child .ec-log')?.textContent.includes('你好，冷曦Elaina')");
         lastSend=null;
+        watchSendEcho("仅私聊可见");
         fill("#pages > :last-child .ec-draft","仅私聊可见");
         click("#pages > :last-child .ec-send");
         expect("Private reply is reconciled only in the member chat",
                 "document.querySelector('#pages > :last-child .ec-mine .ec-bubble')?.textContent.includes('仅私聊可见')"
                 +" && !document.querySelector('.ec-log [data-delivery]') && !document.querySelector('.ec-log').textContent.includes('仅私聊可见')");
+        checkSendEcho(1);
         if (lastSend==null || !"user".equals(lastSend.optString("chat_type")) || !"U1000010".equals(lastSend.optString("chat_id"))
                 || !"100001".equals(lastSend.optString("appid")) || lastSend.optString("msg_id").isEmpty())
             throw new AssertionError("Private reply target mismatch: "+lastSend);
@@ -1133,18 +1135,40 @@ final class WebViewSmoke {
                 +" && chatScroll.scrollHeight-chatScroll.clientHeight-chatScroll.scrollTop<2");
     }
 
+    // Count immediately after each push. Waiting only for the final history would miss a flash of duplicates.
+    private void watchSendEcho(String text) throws Exception {
+        eval("window.echoCounts=[];window.originalReceive=window.receiveMessages;"
+                +"window.receiveMessages=(token,json)=>{originalReceive(token,json);"
+                +"const text="+JSONObject.quote(text)+";"
+                +"if(typeof json==='string' && JSON.parse(json).some(m=>m.content===text && m.direction==='send'))"
+                +"echoCounts.push([...document.querySelectorAll('#pages > :last-child .ec-log .ec-mine .ec-bubble')]"
+                +".filter(b=>b.textContent===text).length)}");
+    }
+
+    private void checkSendEcho(int sends) throws Exception {
+        expect("Each outgoing echo reached the WebView","echoCounts.length>="+sends);
+        String counts=eval("echoCounts");
+        boolean matched="true".equals(eval("echoCounts.length==="+sends+" && echoCounts.every((count,i)=>count===i+1)"));
+        eval("window.receiveMessages=originalReceive;delete window.originalReceive");
+        if (!matched) throw new AssertionError("Unexpected outgoing bubble counts after each push: "+counts);
+    }
+
     private void checkSend() throws Exception {
+        watchSendEcho("本地回显测试");
         eval("window.sendDemo=t=>{const el=document.querySelector('.ec-draft');el.textContent=t;"
                 +"el.dispatchEvent(new Event('input'));document.querySelector('.ec-send').click();"
                 +"window.echoNow=document.querySelector('.ec-log .ec-row:last-child [data-delivery]')?.textContent}");
         for (int n=1;n<=2;n++) {
             eval("sendDemo('本地回显测试')");
             expect("Bubble appears before HTTP response","echoNow==='发送中' && !document.querySelector('.ec-draft').textContent");
+            if (n==1) expect("An unrelated WebPanel send stays visible while ours is pending",
+                    "document.querySelector('.ec-log [data-message*=\"/live-\"] .ec-bubble')?.textContent==='其他设备发出的消息'");
             expect("Successful send pending delayed history", "document.querySelector('.ec-log .ec-row:last-child [data-delivery]')"
                     +"?.textContent==='已发送' && (document.querySelector('.ec-log').textContent.match(/本地回显测试/g)||[]).length==="+n);
         }
         expect("Repeated sends reconciled once each", "!document.querySelector('.ec-log [data-delivery]')"
                 +" && (document.querySelector('.ec-log').textContent.match(/本地回显测试/g)||[]).length===2");
+        checkSendEcho(2);
         eval("sendDemo('测试发送失败')");
         expect("Failed send restores draft","document.querySelector('.ec-log [data-delivery]')?.textContent==='发送失败'"
                 +" && document.querySelector('.ec-draft').textContent==='测试发送失败'"

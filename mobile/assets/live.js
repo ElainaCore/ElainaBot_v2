@@ -24,7 +24,7 @@ window.ElainaLive = (() => {
           author:element?.author?.member_nickname || element?.author?.username || ''};
       } catch (_) { /* History supplies the compact reference if available. */ }
     }
-    const source = data.source || (data.plugin_name==='WebPanel'?'web_panel':'');
+    const source = data.source || (data.plugin_name==='WebPanel'?'web_panel':data.plugin_name || '');
     return {id:'live-'+(++serial),received:Date.now(),type,chat_id,appid:bot.appid,
       message_id:String(data.message_id || ''),reference_id:String(data.reference_id || ''),reference,
       user_id:String(data.user_id || ''),raw_user_id:data.raw_user_id,is_self:mine,source,

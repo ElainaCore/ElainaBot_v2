@@ -557,27 +557,34 @@
             catch (_) { /* An older server can still display conversations. */ }
             finally { ids.forEach(id=>pendingRoles.delete(id)); }
         }
-        // Old stations acknowledge a send without a message ID. Match only newly
-        // arrived outgoing rows, once each, in submission order (even for repeats).
+        // Text/Markdown pushes come from the proactive sender, media from WebPanel.
+        // Both can arrive before the HTTP acknowledgement, which may omit the ID.
+        function outgoingIndex(m,live=false) {
+            if (!outbox.length || !m.is_self || m.recalled || m.event_type) return -1;
+            const id = local => local.message_id || local.echo?.message_id;
+            if (m.message_id) {
+                const exact = outbox.findIndex(local=>local.delivery!=='发送失败' && id(local)===m.message_id);
+                if (exact>=0) return exact;
+            }
+            if (m.source && m.source!=='web_panel' && m.source!=='proactive') return -1;
+            const text = String(m.content || '').replace(/\r\n?/g,'\n').trim();
+            return outbox.findIndex(local => {
+                // A second identical send needs its own slot. Never pair conflicting IDs.
+                if (local.delivery==='发送失败' || (live && local.echo) || (m.message_id && id(local))) return false;
+                if (!local.media) return text===local.plain || text===local.display;
+                const tag = text.match(/\[(图片|文件|视频|语音|媒体)\]/);
+                if (!tag || (tag[1]!==local.media && tag[1]!=='媒体')) return false;
+                return text.slice(0,tag.index).trim()===local.plain ||
+                    text.slice(tag.index+tag[0].length).trim()===local.plain;
+            });
+        }
         function reconcile(added) {
             if (!outbox.length) return;
             for (const m of added) {
-                if (!m.is_self || m.recalled || m.event_type) continue;
-                const text = String(m.content || '').replace(/\r\n?/g,'\n').trim();
-                const i = outbox.findIndex(local => {
-                    if (local.delivery==='发送失败') return false;
-                    if (local.message_id && m.message_id) return local.message_id===m.message_id;
-                    if (m.source && m.source!=='web_panel') return false;
-                    if (local.media) {
-                        const tag = text.match(/\[(图片|文件|视频|语音|媒体)\]/);
-                        if (!tag || (tag[1]!==local.media && tag[1]!=='媒体')) return false;
-                        return text.slice(0,tag.index).trim()===local.plain ||
-                            text.slice(tag.index+tag[0].length).trim()===local.plain;
-                    }
-                    return text===local.plain || text===local.display;
-                });
+                const i = outgoingIndex(m);
                 if (i>=0) {
                     const [local]=outbox.splice(i,1);
+                    if (local.echo) local.echo.confirmed=true;
                     // History may omit the format or truncate card JSON. Keep the original
                     // rendering for a confirmed submission while this conversation is open.
                     const format = {};
@@ -602,10 +609,16 @@
             if (!alive() || !batch.length) return;
             const added = [];
             for (const m of batch) {
-                // A local send already has a bubble, even if SSE wins the race with its HTTP response.
-                if (m.is_self && m.source==='web_panel' && outbox.some(local=>local.delivery!=='发送失败' &&
-                    (!local.message_id || !m.message_id || local.message_id===m.message_id))) continue;
-                if (rows.slice(-60).some(row=>matchesLive(row,m))) continue;
+                if (rows.slice(-60).some(row=>matchesLive(row,m))) {
+                    m.confirmed=true;
+                    continue;
+                }
+                // Keep the local bubble and its delivery status until history replaces it.
+                const i = outgoingIndex(m,true);
+                if (i>=0) {
+                    outbox[i].echo=m;
+                    continue;
+                }
                 if (!m.is_self) {
                     m.nickname = names.get(m.user_id) || m.nickname || '用户'+m.user_id.slice(-6);
                     if (m.message_id) replyId=m.message_id;

@@ -414,7 +414,7 @@ class Robot:
         if not text:
             return error('消息内容为空')
         self.add(*key, text, True)
-        if text == '本地回显测试' or text.startswith(('图片回显测试','[语音]/api/media/','[视频]/api/media/')):
+        if text in ('本地回显测试', '仅私聊可见') or text.startswith(('图片回显测试','[语音]/api/media/','[视频]/api/media/')):
             rows[-1]['visible_after'] = monotonic()+1.4
         # Outbound message_reference in compact history carries only the target ID.
         ref = body.get('message_reference_id') or body.get('quote_message_id')
@@ -963,7 +963,35 @@ def site(index, starrail=None):
                 for item in events:
                     feed.put_nowait(dict(type='new_log', data=item))
             return ok()
-        if path == 'message/send' and body.get('content') in ('本地回显测试', '图片回显测试'):
+        if path == 'message/send' and body.get('content') in ('本地回显测试', '仅私聊可见'):
+            # Plain text and Markdown use the framework's proactive sender. The
+            # push can precede the HTTP acknowledgement or follow it, before the log flush.
+            key = body['chat_type'], body['chat_id']
+            private = key[0] == 'user'
+            other = None
+            if not private and not any(r['content'] == '其他设备发出的消息' for r in bot.messages[key]):
+                bot.add(*key, '其他设备发出的消息', True)
+                other = bot.messages[key][-1]
+                other['visible_after'] = monotonic()+1.4
+            response = bot.conversation('send', body)
+            row = bot.messages[key][-1]
+            row['source'] = ''
+            data = dict(log_type='message', appid=bot.appid, is_bot=True, direction='send', plugin_name='proactive',
+                        user_id=key[1] if private else '', group_id='' if private else key[1],
+                        message_id='' if private else row['message_id'], timestamp=row['timestamp'], content=row['content'])
+            for feed in message_feeds.get(token, ()):
+                if other:
+                    feed.put_nowait(dict(type='new_log', data=dict(data, plugin_name='WebPanel', source='web_panel',
+                                      message_id=other['message_id'], timestamp=other['timestamp'], content=other['content'])))
+                event = dict(type='new_log', data=data)
+                if private:
+                    asyncio.get_running_loop().call_later(0.15, feed.put_nowait, event)
+                else:
+                    feed.put_nowait(event)
+            if not private:
+                await asyncio.sleep(0.35)
+            return response
+        if path == 'message/send' and body.get('content') == '图片回显测试':
             await asyncio.sleep(0.35)
         if path=='message/send' and body.get('content')=='测试发送失败':
             return error('本地测试拒绝发送')
