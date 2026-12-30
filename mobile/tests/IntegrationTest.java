@@ -101,6 +101,29 @@ public final class IntegrationTest extends Instrumentation {
                 "cursor", cursor, "limit", 3, "include_raw", false);
     }
 
+    private void attachmentLimits(String site, String group) throws Exception {
+        int limit = 20 * 1024 * 1024;
+        java.io.File sample = java.io.File.createTempFile("media-limit-", ".bin", getTargetContext().getCacheDir());
+        android.net.Uri uri = android.net.Uri.fromFile(sample);
+        try (java.io.RandomAccessFile file = new java.io.RandomAccessFile(sample, "rw")) {
+            file.setLength(limit);
+            for (int kind = 1; kind <= 4; kind++) {
+                JSONObject result = api(site, "message/send", "appid", FIRST, "chat_type", "group", "chat_id", group,
+                        "msg_type", "media", "content", "附件大小测试", "media_file_type", kind, "file_token", MediaPicker.issue(uri));
+                check(result.getInt("bytes") == limit && result.getInt("kind") == kind, "20 MiB uploaded for type " + kind);
+            }
+            // Bypass picker metadata to exercise the actual stream limit.
+            file.setLength(limit + 1L);
+            JSONObject body = fields("appid", FIRST, "chat_type", "group", "chat_id", group,
+                    "msg_type", "media", "content", "附件大小测试", "media_file_type", 4, "file_token", MediaPicker.issue(uri));
+            JSONObject result = new JSONObject(client.call("request", fields("id", site, "path", "/api/message/send", "body", body).toString()));
+            check(!result.getBoolean("ok") && result.getInt("status") == 413
+                    && result.getString("message").contains("20 MB"), "Reject one byte above 20 MiB");
+        } finally {
+            sample.delete();
+        }
+    }
+
     private void loginAndChoose() throws Exception {
         String base = "127.0.0.1:15200";
         check("http://127.0.0.1:5200".equals(SiteClient.normalize("127.0.0.1")), "Default port");
@@ -117,6 +140,7 @@ public final class IntegrationTest extends Instrumentation {
         choose(a, FIRST);
         JSONObject group = chat(a, FIRST, "group");
         String gid = group.getString("chat_id");
+        attachmentLimits(a, gid);
         String user = chat(a, FIRST, "user").getString("chat_id");
         check(!history(a, "user", user, "").getString("last_msg_id").isEmpty(), "Private history");
         String path = api(a, "database/list").getJSONArray("databases").getJSONObject(0).getString("path");

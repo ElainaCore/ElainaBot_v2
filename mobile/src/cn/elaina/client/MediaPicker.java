@@ -32,6 +32,10 @@ import java.util.UUID;
 /** The system camera only gets a temporary grant for the current output file. */
 public final class MediaPicker extends ContentProvider {
     static final int REQUEST = 81;
+    private static final int MAX_MIB = 20;
+    static final int MAX_BYTES = MAX_MIB * 1024 * 1024;
+    static final String SIZE_ERROR = "单个附件不能超过 " + MAX_MIB + " MB";
+    static final class TooLarge extends Exception {}
     private static final String AUTHORITY = "cn.elaina.client.camera";
     private static final int GRANTS = Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_READ_URI_PERMISSION;
     private static volatile Uri output;
@@ -131,8 +135,8 @@ public final class MediaPicker extends ContentProvider {
             if (uri == null || !"content".equals(uri.getScheme()) ||
                     (capture == null && AUTHORITY.equals(uri.getAuthority()))) return null;
             try (Cursor c = screen.getContentResolver().query(uri,new String[]{OpenableColumns.SIZE},null,null,null)) {
-                if (c != null && c.moveToFirst() && c.getLong(0) > 10 * 1024 * 1024)
-                    throw new IllegalArgumentException();
+                if (c != null && c.moveToFirst() && c.getLong(0) > MAX_BYTES)
+                    throw new TooLarge();
             }
             String type = screen.getContentResolver().getType(uri);
             String filename = name(screen, uri);

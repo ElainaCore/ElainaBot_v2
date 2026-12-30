@@ -793,7 +793,9 @@ def site(index, starrail=None):
             body = {}
             async for field in await request.multipart():
                 # Never persist uploaded files, even temporarily.
-                body[field.name] = bool(await field.read()) if field.name == 'media' else await field.text()
+                body[field.name] = len(await field.read()) if field.name == 'media' else await field.text()
+            if path == 'message/send' and body.get('content') == '附件大小测试':
+                return ok({'bytes': body.get('media'), 'kind': body.get('media_file_type')})
         else:
             body = await request.json()
         if path == 'database/query':
@@ -889,7 +891,7 @@ def site(index, starrail=None):
             return error('本地测试拒绝发送')
         return bot.conversation(path.split('/')[-1], body)
 
-    app = web.Application()
+    app = web.Application(client_max_size=20 * 1024 * 1024)
     app.router.add_get('/link-test', link_test)
     app.router.add_get('/link-test/next', link_test)
     # Both mounts share this site's sessions and data, as behind a prefix-stripping reverse proxy.

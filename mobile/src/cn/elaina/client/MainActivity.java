@@ -324,8 +324,10 @@ public final class MainActivity extends Activity {
             try {
                 JSONObject picked = picker.complete(this,result,data);
                 response = new JSONObject().put("ok",true).put("data",picked).toString();
+            } catch (MediaPicker.TooLarge failure) {
+                response = "{\"ok\":false,\"message\":" + JSONObject.quote(MediaPicker.SIZE_ERROR) + "}";
             } catch (Exception failure) {
-                response = "{\"ok\":false,\"message\":\"无法读取附件，请选择 10 MB 以内的文件\"}";
+                response = "{\"ok\":false,\"message\":\"无法读取附件，请重新选择文件\"}";
             }
             String reply = response;
             runOnUiThread(() -> { picking = -1; deliver(seq,reply); });

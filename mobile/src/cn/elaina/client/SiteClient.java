@@ -48,7 +48,7 @@ final class SiteClient {
     private static final Pattern STATS = Pattern.compile(
         "/api/statistics/(core|events|chart|top|totals|hourly)\\?appid=([a-zA-Z0-9_-]{0,128})(?:&days=(7|14|30))?");
     private static final String ALIAS = "elaina.client.sessions.v1";
-    private static final int MAX_MEDIA = 10 * 1024 * 1024;
+    private static final int MAX_MEDIA = MediaPicker.MAX_BYTES;
     // Serialize preference updates across activity recreation, never across HTTP calls.
     private static final Object LOCK = new Object();
     private final Context context;
@@ -557,7 +557,7 @@ final class SiteClient {
         int total = 0, n;
         while ((n = in.read(buffer)) != -1) {
             total += n;
-            if (total > limit) throw new Failure(413, limit == MAX_MEDIA ? "文件不能超过 10 MiB" : "站点返回的数据过大");
+            if (total > limit) throw new Failure(413, limit == MAX_MEDIA ? MediaPicker.SIZE_ERROR : "站点返回的数据过大");
             out.write(buffer, 0, n);
         }
     }
