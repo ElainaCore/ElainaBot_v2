@@ -555,7 +555,10 @@ final class WebViewSmoke {
         Bitmap baseline=Bitmap.createBitmap(box.getInt(2),box.getInt(3),Bitmap.Config.ARGB_8888);
         Bitmap current=Bitmap.createBitmap(baseline.getWidth(),baseline.getHeight(),Bitmap.Config.ARGB_8888);
         try {
-            for (int i=0;i<40;i++) {
+            // The DOM can report the row before the detached WebView paints its name.
+            // Only wait for the initial paint. Once visible, compare all 40 frames.
+            int pending=0;
+            for (int i=0;i<40;) {
                 Thread.sleep(33);
                 Bitmap frame=i==0?baseline:current;
                 runner.runOnMainSync(()->{
@@ -564,14 +567,19 @@ final class WebViewSmoke {
                     canvas.translate(-x,-y);
                     view.draw(canvas);
                 });
-                if (!baseline.sameAs(frame)) throw new AssertionError("Contact name changed at frame "+i);
+                if (i==0) {
+                    int ink=0;
+                    for(int row=0;row<baseline.getHeight() && ink<15;row++) for(int col=0;col<baseline.getWidth();col++){
+                        int pixel=baseline.getPixel(col,row);
+                        if((pixel>>>24)>200 && (pixel&255)<160) ink++;
+                    }
+                    if (ink<15) {
+                        if (++pending>=30) throw new AssertionError("Contact name is blank");
+                        continue;
+                    }
+                } else if (!baseline.sameAs(frame)) throw new AssertionError("Contact name changed at frame "+i);
+                i++;
             }
-            int ink=0;
-            for(int j=0;j<baseline.getHeight();j++) for(int i=0;i<baseline.getWidth();i++){
-                int pixel=baseline.getPixel(i,j);
-                if((pixel>>>24)>200 && (pixel&255)<160) ink++;
-            }
-            if (ink<15) throw new AssertionError("Contact name is blank");
             checks++;
         } finally { baseline.recycle(); current.recycle(); }
     }
