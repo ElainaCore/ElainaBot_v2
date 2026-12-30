@@ -852,12 +852,12 @@ async def handle_get_group_roles(request: web.Request):
         'SELECT in_group,is_admin,admin_permissions,owner_openid,owner_union_openid FROM groups_users WHERE group_id=?',
         (group_id,)
     ) if bot else []
-    record = records[0] if records else None
-    bot_is_admin = bool(record and record.get('in_group') and record.get('is_admin'))
-    if bot_is_admin:
+    record = records[0] if records else {}
+    bot_is_admin = bool(record.get('in_group') and record.get('is_admin'))
+    if record:
         for uid in (record.get('owner_openid'), record.get('owner_union_openid')):
-            if uid in members:
-                members[uid]['role'] = 'owner'
+            if uid and (user_ids is None or uid in members):
+                members.setdefault(uid, {})['role'] = 'owner'
         for uid in bot_openid.known_ids(bot.appid):
             if uid in members:
                 members[uid]['is_bot'] = True
@@ -867,7 +867,12 @@ async def handle_get_group_roles(request: web.Request):
         'bot_is_admin': bot_is_admin,
         'bot_can_unmute': bot_is_admin,
         'bot_can_remove': bot_is_admin and may_remove_member(record.get('admin_permissions')),
+        'bot_can_blacklist': bot_is_admin,
     })
+
+
+def _moderation_id(value: object) -> str:
+    return value.strip() if isinstance(value, str) else ''
 
 
 async def handle_set_group_member_mute(request: web.Request):
@@ -882,15 +887,70 @@ async def handle_remove_group_member(request: web.Request):
     return await _moderate_group_member(request, 'remove')
 
 
+async def handle_blacklist_group_member(request: web.Request):
+    return await _moderate_group_member(request, 'blacklist')
+
+
+async def handle_get_group_blacklist(request: web.Request):
+    return await _group_blacklist(request, unblock=False)
+
+
+async def handle_unblacklist_group_member(request: web.Request):
+    return await _group_blacklist(request, unblock=True)
+
+
+async def _group_blacklist(request: web.Request, *, unblock: bool):
+    """黑名单可能包含已离群的用户。解除时直接使用 QQ 黑名单返回的成员 OpenID。"""
+    body = await json_body(request) or {}
+    appid = body.get('appid')
+    group_id = _moderation_id(body.get('group_id'))
+    if not isinstance(appid, str) or not appid.strip() or not group_id:
+        return error('缺少 appid/group_id')
+    bot = _get_bot(appid)
+    if not bot:
+        return _bot_unavailable(appid)
+    record = await bot.log_service.db_fetch_one('SELECT in_group,is_admin FROM groups_users WHERE group_id=?', (group_id,))
+    if not record or not record['in_group']:
+        return error('机器人不在该群或群信息未同步', status=409)
+    if not record['is_admin']:
+        return error('机器人不是该群管理员', status=403)
+    if unblock:
+        uid = _moderation_id(body.get('user_id'))
+        if not uid:
+            return error('缺少 user_id')
+        success, data = await bot.sender.operate_group_member_blacklist(group_id, 'del', [uid])
+        if not success or data.get('fail_openids'):
+            reason = data.get('message') if not success else None
+            return error(reason or 'QQ 未能解除拉黑', status=502)
+        log.info('[%s] 面板群管理: group=%s member=%s 已解除拉黑', bot.appid, group_id, uid)
+        return ok({}, message='已解除拉黑')
+
+    cursor = body.get('cursor', '')
+    if not isinstance(cursor, str):
+        return error('无效的黑名单分页游标')
+    page, failure = await bot.sender.get_group_member_blacklist(group_id, cursor=cursor, limit=50, return_error=True)
+    if page is None:
+        return error((failure or {}).get('message') or '查询群黑名单失败', status=502)
+    users = []
+    for item in page.get('users') or []:
+        if isinstance(item, str):
+            item = {'member_openid': item}
+        if not isinstance(item, dict):
+            continue
+        member_id = item.get('member_openid') or item.get('openid') or item.get('user_openid') or item.get('user_id') or item.get('id')
+        if member_id:
+            users.append({'user_id': str(member_id), 'nickname': item.get('member_nickname') or item.get('username') or item.get('nickname') or ''})
+    return ok({'users': users, 'next_cursor': page.get('next_cursor') or ''})
+
+
 async def _moderate_group_member(request: web.Request, action: str):
     """操作由独立路由指定，防止旧面板把解禁请求当成默认时长的禁言。"""
     body = await json_body(request) or {}
-    group_id = body.get('group_id')
-    user_id = body.get('user_id')
+    group_id = _moderation_id(body.get('group_id'))
+    user_id = _moderation_id(body.get('user_id'))
     appid = body.get('appid', '')
-    if not all(isinstance(key, str) and key.strip() for key in (group_id, user_id)):
+    if not group_id or not user_id:
         return error('缺少 group_id/user_id')
-    group_id, user_id = group_id.strip(), user_id.strip()
     if action != 'mute' and (not isinstance(appid, str) or not appid.strip()):
         return error('请选择机器人')
 
@@ -925,12 +985,15 @@ async def _moderate_group_member(request: web.Request, action: str):
     if any((m.get('member_role') or m.get('role')) in ('owner', 'admin') for m in identities):
         return error('不能对群主或群管理员执行该操作')
 
-    result = {}
+    result: dict[str, str | list[str]] = {}
     if action == 'remove':
         if not all(m['can_remove'] for m in identities):
             return error('请群主为机器人开启移除成员权限', status=403)
         success, data = await bot.sender.batch_remove_group_members(group_id, [openid])
         message = '已移出本群'
+    elif action == 'blacklist':
+        success, data = await bot.sender.operate_group_member_blacklist(group_id, 'add', [openid])
+        message = '已加入本群黑名单'
     else:
         payload = {'op': 'del', 'member_openid': openid}
         message = '已解除禁言'
