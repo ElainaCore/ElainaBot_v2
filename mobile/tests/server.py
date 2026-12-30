@@ -176,6 +176,7 @@ class Robot:
                     'https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=long_A-123&rkey=example%2Bkey%3D&spec=0',
                     '两张图<https://qqbot.ugcimg.cn/qqbot/one> <https://gchat.qpic.cn/gchatpic_new/two>',
                     '![示例 #160px #120px](https://multimedia.nt.qq.com.cn/download?fileid=md&spec=0)',
+                    r'![#640px #901px]\(https\://t.lala.fan/imgs/jltj/%E5%90%BE%E7%8E%8B.jpg)',
                     'https://example.org/hello',
                     '[图片]https://multimedia.nt.qq.com.cn/download?fileid=retry',
                 ]

@@ -78,7 +78,7 @@ public final class MainActivity extends Activity {
     }
 
     static boolean imageHost(String host) {
-        return host.equals("multimedia.nt.qq.com.cn") || host.equals("qqbot.ugcimg.cn")
+        return host.equals("multimedia.nt.qq.com.cn") || host.equals("qqbot.ugcimg.cn") || host.equals("t.lala.fan")
                 || host.matches("[A-Za-z0-9.-]+\\.(qq\\.com|qpic\\.cn|qlogo\\.cn|myqcloud\\.com|gtimg\\.cn)");
     }
 

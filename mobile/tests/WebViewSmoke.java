@@ -137,7 +137,7 @@ final class WebViewSmoke {
                 // Record attempts before serving our local PNG. No test image ever reaches a remote host.
                 String host = request.getUrl().getHost();
                 if (host!=null && (host.endsWith(".myqcloud.com") || host.equals("multimedia.nt.qq.com.cn")
-                        || host.equals("qqbot.ugcimg.cn") || host.equals("gchat.qpic.cn"))) {
+                        || host.equals("qqbot.ugcimg.cn") || host.equals("gchat.qpic.cn") || host.equals("t.lala.fan"))) {
                     if (!MainActivity.imageHost(host)) error = "Image host blocked in the app: "+host;
                     boolean fail = (RETRY_IMAGE.equals(url) || QQ_RETRY.equals(url)) && !imageRequests.contains(url);
                     imageRequests.add(url);
@@ -1073,7 +1073,7 @@ final class WebViewSmoke {
         String retry = ".ec-log .ec-photo[data-act=load-photo]";
         expect("QQ media rendered inline, no long URLs in chat",
                 "(()=>{const log=document.querySelector('.ec-log');"
-                + "return log && log.querySelectorAll('.ec-photo').length===5"
+                + "return log && log.querySelectorAll('.ec-photo').length===6"
                 + " && !/multimedia\\.nt\\.qq\\.com\\.cn|qqbot\\.ugcimg\\.cn|gchat\\.qpic\\.cn|fileid=|rkey=/.test(log.textContent)"
                 + " && log.querySelector('[data-act=link]')?.textContent.includes('example.org/hello')})()");
         // Activate the existing lazy images in this detached WebView, without tapping or assigning src.
@@ -1083,14 +1083,21 @@ final class WebViewSmoke {
                 + "const find=s=>images.find(img=>img.src===s);"
                 + "const one=find('https://qqbot.ugcimg.cn/qqbot/one'), two=find('https://gchat.qpic.cn/gchatpic_new/two');"
                 + "const md=find('https://multimedia.nt.qq.com.cn/download?fileid=md&spec=0');"
-                + "return images.length===4 && images.every(img=>img.naturalWidth>0 && img.referrerPolicy==='no-referrer')"
+                + "return images.length===5 && images.every(img=>img.naturalWidth>0 && img.referrerPolicy==='no-referrer')"
                 + " && find(" + JSONObject.quote(QQ_DOWNLOAD) + ") && one && two && one.closest('.ec-bubble')===two.closest('.ec-bubble')"
                 + " && md?.alt==='示例' && md.getAttribute('width')==='160' && md.getAttribute('height')==='120'"
                 + " && md.offsetWidth===160 && md.offsetHeight===120})()");
         if (!imageRequests.contains(QQ_DOWNLOAD)) throw new AssertionError("QQ download query changed");
+        String portrait = "https://t.lala.fan/imgs/jltj/%E5%90%BE%E7%8E%8B.jpg";
+        expect("Escaped Markdown with dimensions alone keeps its URL and aspect ratio",
+                "(()=>{const img=[...document.querySelectorAll('" + photos + "')].find(i=>i.src===" + JSONObject.quote(portrait) + ");"
+                + "return img?.alt==='图片' && img.getAttribute('width')==='640' && img.getAttribute('height')==='901'"
+                + " && img.offsetWidth>0 && Math.abs(img.offsetWidth*901/640-img.offsetHeight)<2"
+                + " && !img.closest('.ec-bubble').textContent.trim()})()");
+        if (!imageRequests.contains(portrait)) throw new AssertionError("Missing image request for size-only Markdown");
         expect("Failed QQ media can be retried", "document.querySelector('" + retry + "')?.textContent.includes('重试')");
         click(retry);
-        expect("QQ image recovered in place", "document.querySelectorAll('" + photos + "').length===5"
+        expect("QQ image recovered in place", "document.querySelectorAll('" + photos + "').length===6"
                 + " && document.querySelector(\"" + photos + "[src$='fileid=retry']\")?.naturalWidth>0"
                 + " && !document.querySelector('" + retry + "')");
         if (Collections.frequency(imageRequests,QQ_RETRY)!=2) throw new AssertionError("QQ retry request count");

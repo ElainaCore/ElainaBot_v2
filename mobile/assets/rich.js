@@ -4,12 +4,12 @@ import {Z as Marked} from './markdown.js';
 import {hasTex,texExtensions,texMarkup,texSummary,typeset} from './tex.js';
 
 const parser = new Marked({breaks:true, gfm:true});
-// QQ also logs standalone image lines with escaped parentheses and URL colon.
+// QQ can escape the opening parenthesis, colon and closing parenthesis independently.
 parser.use({extensions:[...texExtensions,{
-    name:'qqEscapedImage', level:'block',
-    start(src) { return src.match(/(?:^|\n)(?=!\[[^\]\n]*\]\\\()/)?.index; },
+    name:'qqEscapedImage', level:'inline',
+    start(src) { return src.indexOf('!['); },
     tokenizer(src) {
-        const m = src.match(/^!\[([^\]\n]*#\d+px[ \t]+#\d+px[^\]\n]*)\]\\\((https?\\?:\/\/[^\s<>\\]+)\\\)\\?[ \t]*(?:\n|$)/i);
+        const m = src.match(/^!\[([^\]\n]*)\]\\\((https?\\?:\/\/(?:[^\s<>\\()]|\([^\s<>\\()]*\))+)\\?\)(?:\\(?=[ \t]*(?:\n|$)))?/i);
         if (m) return {type:'image',raw:m[0],text:m[1],href:m[2].replace('\\:',':')};
     }
 },{

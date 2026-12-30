@@ -30,7 +30,7 @@
             const qqImage = window.ElainaRich?.qqImageHost(u.hostname);
             if (qqImage && u.protocol==='http:') u.protocol='https:';
             if (u.protocol === 'https:' && !u.username && !u.password && !u.port &&
-                (qqImage || /\.(?:qq\.com|qpic\.cn|qlogo\.cn|myqcloud\.com|gtimg\.cn)$/i.test(u.hostname))) return u.href;
+                (qqImage || u.hostname==='t.lala.fan' || /\.(?:qq\.com|qpic\.cn|qlogo\.cn|myqcloud\.com|gtimg\.cn)$/i.test(u.hostname))) return u.href;
         } catch (_) { /* Malformed attachment. */ }
         return '';
     }
