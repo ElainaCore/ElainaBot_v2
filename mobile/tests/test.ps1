@@ -10,7 +10,8 @@ param(
     [string]$BuildTools,
     [switch]$Screenshots,
     [switch]$StarRail,
-    [switch]$StatusBar
+    [switch]$StatusBar,
+    [string]$FrameworkRoot
 )
 $ErrorActionPreference = 'Stop'
 $local = Join-Path $env:USERPROFILE 'tools\android'
@@ -49,13 +50,7 @@ $sources = Join-Path $PSScriptRoot '..\src\cn\elaina\client'
 $java = "$Jdk\bin\java.exe"
 try {
     New-Item -ItemType Directory -Path "$work\classes", "$work\dex", "$work\assets" -Force | Out-Null
-    Copy-Item -Path "$PSScriptRoot\..\assets\*" -Destination "$work\assets" -Recurse
-    Copy-Item -LiteralPath "$PSScriptRoot\..\..\web\dist\favicon.png" -Destination "$work\assets\elaina.png"
-    Copy-Item -LiteralPath "$PSScriptRoot\..\..\web\dist\assets\markdown.js" -Destination "$work\assets\markdown.js"
-    Copy-Item -LiteralPath "$PSScriptRoot\..\..\web\dist\assets\messageLatex.js" -Destination "$work\assets\message-latex.js"
-    Copy-Item -LiteralPath "$PSScriptRoot\..\..\web\dist\MathJax-LICENSE.txt" -Destination "$work\assets\MathJax-LICENSE.txt"
-    Copy-Item -LiteralPath "$PSScriptRoot\..\..\web\dist\assets\messageVoice.worker.js" -Destination "$work\assets\voice-worker.js"
-    Copy-Item -LiteralPath "$PSScriptRoot\..\..\web\dist\assets\silk.wasm","$PSScriptRoot\..\..\web\dist\silk-wasm-LICENSE.txt" -Destination "$work\assets"
+    $resources = & "$PSScriptRoot\..\prepare-assets.ps1" -Work $work -FrameworkRoot $FrameworkRoot -ForTests
     New-Item -ItemType Directory -Path "$work\res\values" -Force | Out-Null
     Copy-Item -LiteralPath "$PSScriptRoot\..\res\values\styles.xml" -Destination "$work\res\values\styles.xml"
     Invoke-CheckedTool "$BuildTools\aapt2.exe" compile --dir "$work\res" -o "$work\res.zip"
@@ -76,6 +71,7 @@ try {
     $info.Arguments = '-B -u server.py --managed'
     if ($StarRail) { $info.Arguments += ' --starrail' }
     $info.UseShellExecute = $false
+    $info.EnvironmentVariables['ELAINA_FRAMEWORK_ROOT'] = $resources
     $info.WindowStyle = 'Hidden'
     $info.CreateNoWindow = $true
     $info.RedirectStandardInput = $true

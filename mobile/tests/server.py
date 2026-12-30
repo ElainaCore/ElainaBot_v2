@@ -7,6 +7,7 @@ static UI. Never import the live framework or read runtime data and configuratio
 
 import asyncio
 import json
+import os
 import secrets
 import sys
 import subprocess
@@ -22,7 +23,7 @@ from urllib.parse import urlsplit
 from aiohttp import web
 
 PASSWORD = 'mobile-demo'
-DIST = Path(__file__).resolve().parents[2] / 'web' / 'dist'
+DIST = Path(os.environ['ELAINA_FRAMEWORK_ROOT']).resolve() / 'web' / 'dist'
 # Keep the sample history in today's index even when tests start just after midnight.
 CLOCK_OFFSET = timedelta(hours=2 if datetime.now().hour < 2 else 0)
 GROUPS = (

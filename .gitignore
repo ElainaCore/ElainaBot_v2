@@ -1,69 +1,11 @@
-# --- Python ---
-__pycache__/
-*.py[cod]
-*$py.class
-.zcode/
-*.egg-info/
-dist/
-# The Web panel is shipped with the Python framework, including new build chunks.
-!/web/dist/
 build/
-*.egg
-
-# --- Virtual Environment ---
-venv/
-.env/
-.venv
-/.bootstrap/
-.venv.backup-*/
-.venv.failed-*/
-
-# --- IDE / Editor ---
-.vscode/
+*.jks
+*.p12
+*.keystore
+*.apk
+*.idsig
+.venv/
+__pycache__/
 .idea/
-*.swp
-*.swo
-*~
-
-# --- OS ---
-.DS_Store
-Thumbs.db
-
-# --- Project: Runtime Data ---
-/data
-/.elaina-version.json
-/web/data
-/web/open
-/web/new_open
-/.pydeps
-
-# --- Project: Module-local Runtime Data ---
-modules/modules_enabled.json
-modules/onebot_adapter/data/
-
-# --- Project: Test Output ---
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-.coverage
-.coverage.*
-coverage.xml
-htmlcov/
-junit.xml
-tests/stress/results/
-
-# --- Project: Backups ---
-*.bak
-*.ban
-
-# --- Project: WorkBuddy ---
-.workbuddy/
-
-# --- Sensitive Configuration ---
-.env
-*.local.yaml
-config/local.*
-
-# --- 配置文件: 示例文件受版本控制, 实际配置本地化 ---
-config/*.yaml
-!config/*.example.yaml
+.vscode/
+local.properties

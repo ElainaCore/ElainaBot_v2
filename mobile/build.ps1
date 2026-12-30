@@ -4,7 +4,8 @@ param(
     [string]$Sdk = $env:ANDROID_HOME,
     [string]$PlatformJar,
     [string]$BuildTools,
-    [string]$SigningDir = (Join-Path $env:LOCALAPPDATA 'ElainaClient\signing')
+    [string]$SigningDir = (Join-Path $env:LOCALAPPDATA 'ElainaClient\signing'),
+    [string]$FrameworkRoot
 )
 $ErrorActionPreference = 'Stop'
 $local = Join-Path $env:USERPROFILE 'tools\android'
@@ -26,19 +27,14 @@ function Invoke-BuildTool {
     & $Tool @args
     if ($LASTEXITCODE -ne 0) { throw "$Tool failed ($LASTEXITCODE)" }
 }
+if ($FrameworkRoot) { $FrameworkRoot = (Resolve-Path -LiteralPath $FrameworkRoot).Path }
 Push-Location $PSScriptRoot
 try {
     $out = Join-Path $PSScriptRoot 'build'
     $work = Join-Path $out "stage-$PID"
     $classes = Join-Path $work 'classes'
     New-Item -ItemType Directory -Force -Path $classes, "$work\dex", "$work\assets", $SigningDir | Out-Null
-    Copy-Item -Path 'assets\*' -Destination "$work\assets" -Recurse
-    Copy-Item -LiteralPath '..\web\dist\favicon.png' -Destination "$work\assets\elaina.png"
-    Copy-Item -LiteralPath '..\web\dist\assets\markdown.js' -Destination "$work\assets\markdown.js"
-    Copy-Item -LiteralPath '..\web\dist\assets\messageLatex.js' -Destination "$work\assets\message-latex.js"
-    Copy-Item -LiteralPath '..\web\dist\MathJax-LICENSE.txt' -Destination "$work\assets\MathJax-LICENSE.txt"
-    Copy-Item -LiteralPath '..\web\dist\assets\messageVoice.worker.js' -Destination "$work\assets\voice-worker.js"
-    Copy-Item -LiteralPath '..\web\dist\assets\silk.wasm','..\web\dist\silk-wasm-LICENSE.txt' -Destination "$work\assets"
+    & "$PSScriptRoot\prepare-assets.ps1" -Work $work -FrameworkRoot $FrameworkRoot
     # The Android launcher and the local login page share the framework's original logo.
     Copy-Item -LiteralPath 'res' -Destination "$work\res" -Recurse
     New-Item -ItemType Directory -Force -Path "$work\res\drawable-nodpi" | Out-Null
