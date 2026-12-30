@@ -65,17 +65,23 @@ def _restore_media_content(row, sender=None):
         restore_rows = marker and ' || ' not in labels and not labels.startswith('{') and '"keyboard"' in raw
         if not restore_rows and '"file_info"' not in raw:
             return
-    elif row.get('direction') != 'receive' or content:
+    elif row.get('direction') != 'receive' or (content and '"attachments"' not in raw):
         return
     try:
         payload = json.loads(raw)
     except (ValueError, RecursionError):
         return
-    data = payload.get('d', payload)
+    data = payload.get('d', payload) if isinstance(payload, dict) else None
     if not isinstance(data, dict):
         return
     if not outgoing:
-        row['content'] = MessageUtils.media_attachment_label(data.get('attachments')) or content
+        attachments = data.get('attachments')
+        images = MessageUtils.image_attachment_urls(attachments)
+        if images:
+            row['content'] = MessageUtils.append_images(content, images)
+            row['image_count'] = len(images)
+        elif not content:
+            row['content'] = MessageUtils.media_attachment_label(attachments)
         return
     footer = ''
     if marker and data.get('keyboard'):

@@ -604,6 +604,9 @@ class EventHandlerMixin:
 
     def _message_content(self, event):
         content = MessageUtils.sanitize_content(event.raw_content, keep_at=True) or event.content or ''
+        images = MessageUtils.image_attachment_urls(event.attachments)
+        if images:
+            return MessageUtils.append_images(content, images)
         if event.image_url:
             image = f'<{event.image_url}>'
             return content if image in content else f'{content}{image}'

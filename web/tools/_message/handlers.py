@@ -289,6 +289,7 @@ async def handle_get_chat_history(request: web.Request):
                 'source': source,
                 'raw_message': raw if include_raw and not recalled else '',
                 'raw_available': bool(raw and not recalled) if include_raw else r['raw_available'],
+                **({'image_count': r['image_count']} if 'image_count' in r else {}),
                 'reference': compact_reference(raw) if include_raw else r['reference'],
                 'recalled': recalled,
             }

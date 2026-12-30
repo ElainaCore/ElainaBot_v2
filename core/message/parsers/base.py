@@ -51,6 +51,36 @@ class MessageUtils:
         return ''
 
     @staticmethod
+    def image_attachment_urls(attachments):
+        """面板按附件顺序展示所有图片，插件的 image_url 仍指向第一张。"""
+        if not isinstance(attachments, list):
+            return []
+        urls = []
+        for att in attachments:
+            if not isinstance(att, dict) or not str(att.get('content_type') or '').lower().startswith('image/'):
+                continue
+            url = MessageUtils._media_url(att.get('url'))
+            if url and '<' not in url and '>' not in url:
+                urls.append(url)
+        return urls
+
+    @staticmethod
+    def append_images(content, urls):
+        """补齐旧日志或解析器已附带首图的消息，保留重复发送同一图片的次数。"""
+        existing = re.findall(r'(?:<|\[图片\]\s*|^)(https?://[^<>\s]+)', content)
+        has_images = bool(existing)
+        missing = []
+        for url in urls:
+            if url in existing:
+                existing.remove(url)
+            else:
+                missing.append(f'<{url}>')
+        if not missing:
+            return content
+        separator = ' ' if has_images else ''
+        return content + separator + ' '.join(missing)
+
+    @staticmethod
     def video_attachment_label(attachments):
         """取第一个可用的视频 URL，转为面板识别的媒体标记。"""
         if not isinstance(attachments, list):
@@ -64,7 +94,7 @@ class MessageUtils:
 
     @staticmethod
     def media_attachment_label(attachments):
-        """面板只展示一个媒体附件，保留已有的视频优先级。"""
+        """无图片时，保留已有的视频、语音预览优先级。"""
         if not isinstance(attachments, list) or not attachments:
             return ''
         if video := MessageUtils.video_attachment_label(attachments):
