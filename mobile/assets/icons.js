@@ -15,9 +15,9 @@
     message:'<path d="M32 6H29C14 6 5 15.7 5 28.5 5 42 15 49 39 57L37 48C48 46 55 39 55 27.5 55 15 45 6 32 6Z"/>',
     messageOn:'<path fill="currentColor" d="M32 6H29C14 6 5 15.7 5 28.5 5 42 15 49 39 57L37 48C48 46 55 39 55 27.5 55 15 45 6 32 6Z"/><g fill="white" stroke="none"><circle cx="21.5" cy="26" r="3"/><circle cx="38" cy="26" r="3"/></g>',
     bars:'<rect x="6" y="26" width="11" height="27" rx="5"/><rect x="25" y="6" width="11" height="47" rx="5"/><rect x="44" y="17" width="11" height="36" rx="5"/>',
-    person:'<circle cx="30" cy="17" r="12"/><path d="M9 50C9 30 51 30 51 50Q51 55 45 55H15Q9 55 9 50Z"/>',
+    person:'<path d="M19 6L21 11A13 13 0 1 0 32 6ZM8 56C8 44 17 39 25 39L30 44 35 39C44 39 52 45 52 56Z"/>',
+    personOn:'<path fill="currentColor" d="M19 6L21 11A13 13 0 1 0 32 6ZM8 56C8 44 17 39 25 39L30 44 35 39C44 39 52 45 52 56Z"/>',
     friend:'<circle cx="30" cy="17" r="12"/><path d="M32 35Q12 33 7 50Q6 54 10 54H28M45 36V54M36 45H54"/>',
-    bell:'<path d="M30 8C20 8 13 15 13 26C13 35 7 36 7 41Q7 45 13 45H47Q53 45 53 41C53 36 47 35 47 26C47 15 40 8 30 8ZM30 5V8M24 52Q30 59 36 52"/>',
     search:'<circle cx="25" cy="25" r="20"/><path d="M39 40L54 55"/>',
     plus:'<path d="M5 30H55M30 5V55"/>',
     pc:'<rect x="4" y="6" width="52" height="38" rx="5"/><path d="M25 45V53M35 45V53M15 53H45"/>',
@@ -33,6 +33,7 @@
     folder:'<path d="M5 19Q5 10 12 10H23L31 18H49Q55 18 55 25V45Q55 51 49 51H11Q5 51 5 45ZM6 25H54"/>',
     people:'<circle cx="23" cy="18" r="12"/><path d="M5 52C5 29 41 29 41 52ZM40 10Q55 20 40 28M44 35Q56 39 55 51H49"/>',
     mute:'<path d="M7 7L53 54M10 36L6 44H42M15 26V34M18 14Q38 2 45 23V31L51 39M26 50Q31 56 36 50M30 6V10"/>',
+    pin:'<g transform="rotate(40 30 30)"><path d="M16 8H44M20 8V24L12 33V37H48V33L40 24V8M30 37V55"/></g>',
     bot:'<rect x="6" y="15" width="48" height="37" rx="15"/><path d="M30 7V14M21 29V33M39 29V33M25 42Q30 45 35 42"/>',
     more:'<circle cx="11" cy="30" r="2.5"/><circle cx="30" cy="30" r="2.5"/><circle cx="49" cy="30" r="2.5"/>'
   };

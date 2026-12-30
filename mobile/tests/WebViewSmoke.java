@@ -18,6 +18,7 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.ByteArrayInputStream;
@@ -52,6 +53,7 @@ final class WebViewSmoke {
     private volatile boolean expectAllBots;
     private volatile boolean switchOnReturn;
     private volatile boolean checkingDraft;
+    private volatile JSONObject lastSend;
     private volatile boolean fetchedRaw;
     private volatile String copiedId;
 
@@ -63,15 +65,19 @@ final class WebViewSmoke {
     // Same JS contract as MainActivity. No device UI, network metadata or external image requests.
     private final class Bridge {
         @JavascriptInterface public String network() { return "WiFi"; }
-        @JavascriptInterface public String insets() { return "0,0"; }
+        @JavascriptInterface public int bottomInset() { return 0; }
         @JavascriptInterface public void bars(boolean chat) {}
         @JavascriptInterface public void panelControl(int seq,String action,String args) {}
         @JavascriptInterface public void call(int seq, String action, String args) {
             if ("request".equals(action)) {
                 if (args.contains("\"raw_id\":")) fetchedRaw = true;
-                if (checkingDraft && args.contains("\"/api/message/send\"")) {
-                    error = "A chat button sent a message without confirmation";
-                    return;
+                if (args.contains("\"/api/message/send\"")) {
+                    if (checkingDraft) {
+                        error = "A chat button sent a message without confirmation";
+                        return;
+                    }
+                    try { lastSend = new JSONObject(args).getJSONObject("body"); }
+                    catch (Exception e) { error="Malformed send request"; return; }
                 }
             }
             workers.execute(() -> {
@@ -103,7 +109,9 @@ final class WebViewSmoke {
                 } else reply = client.call(action,args);
                 String json = JSONObject.quote(reply)
                         .replace("\u2028", "\\u2028").replace("\u2029", "\\u2029");
-                String mark = "panel".equals(action) ? "window.panelFeed=document.querySelector('#shell.embedded #feed');" : "";
+                String mark = "panel".equals(action)
+                        ? "window.panelFeed=document.querySelector('#shell.embedded #feed');"
+                        + "window.panelTop=document.querySelector('#embedded-panel .panel-bar')?.getBoundingClientRect().top;" : "";
                 main.post(() -> {
                     if (view != null) view.evaluateJavascript(mark + "window.receive(" + seq + "," + json + ")", null);
                 });
@@ -205,6 +213,8 @@ final class WebViewSmoke {
                 + "overflow:[...document.querySelectorAll('.top,.top-left,.tabline button,.contact-pager,.contact-pager .grow,.contact-pager .page-number,.nav')]"
                 + ".map(el=>[el.className,el.scrollWidth-el.clientWidth,el.scrollHeight-el.clientHeight]).filter(([,x,y])=>x>1||y>1),"
                 + "text:(document.querySelector('.ec-log') || document.body).innerText.slice(-300),"
+                + "tex:[...document.querySelectorAll('.ec-tex-text b,.ec-tex-math')].map(el=>{const s=getComputedStyle(el);"
+                + "return [el.className,el.title,s.color,s.fontWeight,el.getClientRects().length,el.scrollWidth,el.clientWidth]}),"
                 + "photos:[...document.querySelectorAll('.ec-log .ec-photo')].map(el=>{const i=el.querySelector('img');"
                 + "return [el.dataset.act,i?.src,i?.naturalWidth,i?.complete,i?.loading,i?.referrerPolicy,i?.alt]})})")
                 + " requests="+imageRequests);
@@ -231,7 +241,7 @@ final class WebViewSmoke {
                 + "h=doc.clientHeight||window.visualViewport?.height||innerHeight;"
                 + "const shell=document.getElementById('shell').getBoundingClientRect();"
                 + "return Math.abs(w-" + width + ")<=2 && Math.abs(h-" + height + ")<=2"
-                + " && shell.width>w*.80 && shell.height>h*.75 && shell.bottom<=h+1})()");
+                + " && Math.abs(shell.top)<=1 && shell.width>w*.80 && shell.height>h*.75 && shell.bottom<=h+1})()");
         visible(".login h1",140,24,75);
         visible(".login input[name=url]",120,32,92);
         visible(".login input[name=password]",120,32,92);
@@ -257,15 +267,40 @@ final class WebViewSmoke {
                 + "new Set([...document.querySelectorAll('#feed .dialog-row[data-do=chat]')].map(el=>el.dataset.key)).size===11");
     }
 
+    private void checkPinnedDialogs() throws Exception {
+        String group = ".dialog-pin[data-key='group.G1000014']", user = ".dialog-pin[data-key='user.U1000010']";
+        String order = "[...document.querySelectorAll('#feed .dialog-row')].map(b=>b.dataset.key).join(',')";
+        click(group);
+        click(user);
+        expect("Pins keep message order across groups and private chats",
+                order+".startsWith('group.G1000014,user.U1000010,group.G1000010,')"
+                +" && document.querySelectorAll('.dialog-row.is-pinned').length===2");
+        eval("window.beforePinReload=true");
+        runner.runOnMainSync(()->view.reload());
+        expect("Fresh WebView document","!window.beforePinReload && window.App");
+        feed("冷曦Elaina");
+        expect("Both pins restored after reload",order+".startsWith('group.G1000014,user.U1000010,group.G1000010,')");
+        eval("App.api('/api/message/send',{appid:App.bot.appid,chat_type:'user',chat_id:'U1000012',"
+                +"msg_type:'text',content:'会话排序测试'}).then(()=>document.querySelector('.nav .current').click())");
+        expect("New unpinned message stays below pins with unread badge",
+                order+".startsWith('group.G1000014,user.U1000010,user.U1000012,')"
+                +" && document.querySelector(\".dialog-row[data-key='user.U1000012'] .badge\")");
+        click(group);
+        click(user);
+        expect("Unpin restores newest first and keeps badges",order+".startsWith('user.U1000012,group.G1000010,')"
+                +" && !document.querySelector('.dialog-row.is-pinned') && document.querySelector('.nav .badge')");
+    }
+
     private void tabPanel(String feed, String route, int index) throws Exception {
         expectedRoute = route;
         // The tab is already selected before the call. Wait for its return, not just its initial render.
-        eval("window.panelFeed=null");
+        eval("window.panelFeed=null; window.panelTop=undefined");
         click("#feed." + feed + " [data-route='" + route + "']");
         expect("Return from /web/" + route, "window.panelFeed && !document.querySelector('#embedded-panel') && document.querySelector('#feed." + feed + "')"
                 + (route.startsWith("custom/") ? " && window.panelFeed===document.querySelector('#feed')" : "")
                 + " && document.querySelector(\".nav .current[data-idx='" + index + "']\")"
                 + " && App.bot?.appid==='100001' && !document.querySelector('#pages .layer')");
+        expect("Embedded toolbar starts at the WebView top for " + route, "Math.abs(window.panelTop)<=1");
         if (expectedRoute != null) throw new AssertionError("Panel not opened: " + route);
     }
 
@@ -306,10 +341,66 @@ final class WebViewSmoke {
                 + " && document.querySelector('[data-scope=current].selected') && document.querySelector('.message-count b')?.textContent==='823'");
     }
 
+    // Android positions the WebView below the status bar. Reserve no second status bar in HTML.
+    private void checkToolbarAtTop(String selector) throws Exception {
+        expect("Toolbar starts at the WebView top: " + selector,
+                "(()=>{const r=document.querySelector(" + JSONObject.quote(selector) + ")?.getBoundingClientRect();"
+                + "return r && Math.abs(r.top)<=1 && r.height>=36})()");
+    }
+
+    private void checkHomeTheme(String label) throws Exception {
+        checkToolbarAtTop("#home .top");
+        expect(label, "(()=>{const home=document.querySelector('#home'),current=home.querySelector('.nav .current');"
+                + "return !home.querySelector('.top .eyebrow') && getComputedStyle(home).backgroundColor==='rgb(239, 243, 255)'"
+                + " && [document.body,home,home.querySelector('.top')].every(el=>getComputedStyle(el).backgroundImage==='none')"
+                + " && current && getComputedStyle(current).color==='rgb(0, 155, 250)'})()");
+    }
+
+    private void checkRankingLayout(boolean screenshots) throws Exception {
+        String previous = eval("document.querySelector('#feed').scrollTop");
+        try {
+            for (int[] size : new int[][]{{392,840,2},{600,1040,3}}) {
+                runner.runOnMainSync(()->sizeInDp(size[0],size[1]));
+                expect("Rankings use "+size[2]+" columns in descending order at "+size[0]+"dp",
+                        "(()=>{const cols="+size[2]+",feed=document.querySelector('#feed');"
+                        +"const counts={top_commands:[186,116,64,48,32,24,18,14,10,6],"
+                        +"top_users:[48,40,36,28,22,16,12,6],top_groups:[296,190,122,86,58,36,24,14]};"
+                        +"const fits=el=>el.scrollWidth<=el.clientWidth+1;"
+                        +"return Math.abs(document.documentElement.clientWidth-"+size[0]+")<2 && fits(feed)"
+                        +" && Object.entries(counts).every(([key,values])=>{"
+                        +"const card=feed.querySelector('[data-ranking='+key+']'),cells=[...card.querySelectorAll('.command-row')];"
+                        +"const boxes=cells.map(el=>el.getBoundingClientRect());"
+                        +"return fits(card) && cells.length===values.length && !card.querySelector('.command-row i')"
+                        +" && cells.every((el,i)=>{const r=boxes[i],col=i%cols,b=el.querySelector('b');"
+                        +"return r.width>0 && r.height>0 && fits(el) && fits(b) && Number(b.textContent)===values[i]"
+                        +" && el.querySelector('.rank-name').textContent.trim() && Math.abs(r.left-boxes[col].left)<1"
+                        +" && (col ? r.left>=boxes[i-1].right-1 && Math.abs(r.top-boxes[i-1].top)<1"
+                        +" : !i || r.top>=boxes[i-cols].bottom-1)})})})()");
+                if (screenshots) {
+                    eval("document.querySelector('[data-ranking=top_commands]').scrollIntoView({block:'start'})");
+                    capture(size[2]==2 ? "ranks-phone" : "ranks-wide");
+                }
+            }
+            String group = "[data-ranking=top_groups] .command-row:first-child";
+            String name = eval("document.querySelector('"+group+" .rank-name').textContent");
+            click(group);
+            expect("Ranking detail retains the full name, position and count",
+                    "document.querySelector('.sheet-title')?.textContent==="+name+"+'　·　第 1 名　·　消息数 296'");
+            click(".sheet [data-option='0']");
+            expect("Copy ranking name closes the sheet","!document.querySelector('.sheet') && document.querySelector('#toast').textContent==='已复制'");
+            if (!name.equals(JSONObject.quote(copiedId))) throw new AssertionError("Ranking name copy mismatch");
+        } finally {
+            runner.runOnMainSync(()->sizeInDp(360,640));
+            expect("Restore display after ranking checks","Math.abs(document.documentElement.clientWidth-360)<2");
+            eval("document.querySelector('#feed').scrollTop="+previous);
+        }
+    }
+
     private void checkDashboardTabs(boolean screenshots) throws Exception {
         click(".nav [data-idx='1']");
         expect("Statistics navigation", "document.querySelector('.nav .current')?.textContent.trim()==='统计'"
                 + " && !document.querySelector('.nav .current .badge')");
+        checkHomeTheme("Statistics keeps the blue and white theme");
         expect("Today's statistics and four sparklines", "document.querySelector('.stats-feed .message-count b')?.textContent==='1,646'"
                 + " && document.querySelectorAll('.stats-feed .today .sparkline').length===4"
                 + " && document.querySelector('#feed').textContent.includes('活跃用户')");
@@ -322,10 +413,23 @@ final class WebViewSmoke {
                 + " && card.querySelectorAll('[data-line]').length===lines"
                 + " && [...card.querySelectorAll('[data-line]')].every(el=>card.querySelector('[data-curve='+el.dataset.line+']'));}))";
         expect("Five weekly and two hourly charts by default", "document.querySelector('[data-period=week].selected') && " + charts + "(7)");
-        expect("Two distributions, with labelled data outside the rings",
-                "document.querySelectorAll('.breakdown svg.split-bar').length===2 && "
-                + "[...document.querySelectorAll('.split-row')].every(row=>row.querySelectorAll('b').length===2 && row.textContent.includes('%'))");
-        if (screenshots) capture("home-analytics");
+        expect("Statistics uses the original bars, labels and rounded white cards",
+                "document.querySelectorAll('.breakdown div.split-bar > i').length===2 && !document.querySelector('.stats-feed [data-caption]')"
+                + " && [...document.querySelectorAll('.split-row')].every(row=>row.querySelectorAll('span').length===2 && row.textContent.includes('%'))"
+                + " && getComputedStyle(document.querySelector('.today')).backgroundColor==='rgb(255, 255, 255)'"
+                + " && parseFloat(getComputedStyle(document.querySelector('.today')).borderRadius)>13");
+        if (screenshots) {
+            runner.runOnMainSync(()->sizeInDp(392,840));
+            try {
+                expect("Complete first plot on portrait display", "Math.abs(document.documentElement.clientWidth-392)<2"
+                        + " && document.querySelector('[data-chart=messages] .trend-chart').getBoundingClientRect().bottom"
+                        + " <= document.querySelector('#feed').getBoundingClientRect().bottom+1");
+                capture("home-analytics");
+            } finally {
+                runner.runOnMainSync(()->sizeInDp(360,640));
+            }
+            expect("Restore display after statistics capture","Math.abs(document.documentElement.clientWidth-360)<2");
+        }
         expect("All 11 daily series", "['msg_total','msg_received','msg_sent','msg_group','msg_private','active_users','active_groups',"
                 + "'ev_group_join','ev_group_leave','ev_friend_add','ev_friend_remove'].every(key=>document.querySelector('#feed [data-line='+key+']'))");
         eval("document.querySelector('[data-chart=messages] .trend-chart').scrollIntoView({block:'center'})");
@@ -344,6 +448,7 @@ final class WebViewSmoke {
         expect("Full single-robot rankings", "document.querySelectorAll('[data-ranking=top_commands] .command-row').length===10"
                 + " && document.querySelectorAll('[data-ranking=top_users] .command-row').length===8"
                 + " && document.querySelectorAll('[data-ranking=top_groups] .command-row').length===8");
+        checkRankingLayout(screenshots);
         click("[data-scope=all]");
         expect("All robots subtitle without a site prefix", "document.querySelector('.overview-header .cut')?.textContent==='全部机器人'");
         expect("All robots, unchanged chat selection", "document.querySelector('.message-count b')?.textContent==='2,469'"
@@ -381,10 +486,18 @@ final class WebViewSmoke {
         click(".nav [data-idx='3']");
         expect("Plugin navigation", "document.querySelector('.nav .current')?.textContent.trim()==='插件'"
                 + " && !document.querySelector('.nav .current .badge')");
+        checkHomeTheme("Plugins use the same QQ header and blue navigation");
         String plugin = "document.querySelector(\"#feed.plugins-feed [data-route='custom/mobile-test']\")";
         String module = "document.querySelector(\"#feed.plugins-feed [data-route='custom/module-test']\")";
         expect("Web pages from both sources", plugin + " && " + module);
         visible("#feed .plugins-main",240,50,150);
+        expect("Blue plugin management shortcut and white Web page list",
+                "(()=>{const action=document.querySelector('#feed .plugins-main[data-route=plugins]'),"
+                + "list=document.querySelector('#feed .registry');"
+                + "return document.querySelector('.overview-header .top-name')?.textContent.trim()==='插件与模块'"
+                + " && action && getComputedStyle(action).backgroundImage.includes('rgb(19, 141, 242)')"
+                + " && getComputedStyle(action).color==='rgb(255, 255, 255)'"
+                + " && list && getComputedStyle(list).backgroundColor==='rgb(255, 255, 255)'})()");
         if (screenshots) capture("home-extensions");
         click("#feed [data-kind='plugin']");
         expect("Only plugin pages", plugin + " && !" + module);
@@ -398,6 +511,7 @@ final class WebViewSmoke {
             tabPanel("plugins-feed", route, 3);
         click(".nav [data-idx='0']");
         feed("冷曦Elaina");
+        checkHomeTheme("Returning from plugins keeps the QQ message theme");
     }
 
     private void contactList(String name, String ids) throws Exception {
@@ -433,16 +547,77 @@ final class WebViewSmoke {
                 + "?.textContent.includes('" + updated + "') && !document.querySelector('.ec-chat')");
     }
 
+    private void checkContactFrames() throws Exception {
+        // Sample the group name at the recording's frame rate. Leave the asynchronous avatar out.
+        JSONArray box = new JSONArray(eval("(()=>{const r=firstContact.querySelector('.contact-name').getBoundingClientRect();"
+                +"return [r.left,r.top,r.width,r.height].map(n=>Math.round(n*devicePixelRatio))})()"));
+        int x=box.getInt(0), y=box.getInt(1);
+        Bitmap baseline=Bitmap.createBitmap(box.getInt(2),box.getInt(3),Bitmap.Config.ARGB_8888);
+        Bitmap current=Bitmap.createBitmap(baseline.getWidth(),baseline.getHeight(),Bitmap.Config.ARGB_8888);
+        try {
+            for (int i=0;i<40;i++) {
+                Thread.sleep(33);
+                Bitmap frame=i==0?baseline:current;
+                runner.runOnMainSync(()->{
+                    frame.eraseColor(0);
+                    Canvas canvas=new Canvas(frame);
+                    canvas.translate(-x,-y);
+                    view.draw(canvas);
+                });
+                if (!baseline.sameAs(frame)) throw new AssertionError("Contact name changed at frame "+i);
+            }
+            int ink=0;
+            for(int j=0;j<baseline.getHeight();j++) for(int i=0;i<baseline.getWidth();i++){
+                int pixel=baseline.getPixel(i,j);
+                if((pixel>>>24)>200 && (pixel&255)<160) ink++;
+            }
+            if (ink<15) throw new AssertionError("Contact name is blank");
+            checks++;
+        } finally { baseline.recycle(); current.recycle(); }
+    }
+
+    private void checkRemarkRefresh(boolean screenshots) throws Exception {
+        // Delay the first reply, then exercise one row, a transient empty index and a completed refresh.
+        eval("window.bookFeed=document.querySelector('#feed');window.bookControls=bookFeed.querySelector('.contact-controls');"
+                +"window.bookReceive=window.receive;window.receive=(seq,json)=>{const r=JSON.parse(json),d=r.data;"
+                +"if(!d?.chats?.some(c=>c.chat_id==='G1000025'))return bookReceive(seq,json);"
+                +"window.replyRemarks=(count,indexing)=>{window.replyRemarks=null;d.chats=d.chats.slice(0,count);"
+                +"d.total=d.chats.length;d.indexing=indexing;bookReceive(seq,JSON.stringify(r))}}");
+        click(".tabline [data-idx='1']");
+        expect("Delayed load keeps contact controls", "window.replyRemarks && bookControls.isConnected"
+                +" && bookControls.textContent.includes('正在加载会话') && !bookFeed.querySelector('.contact-main')");
+        eval("replyRemarks(1,false)");
+        expect("One loaded group", "bookFeed.isConnected && bookFeed.querySelectorAll('.contact-main').length===1"
+                +" && bookControls.textContent.includes('共 1 个会话') && !bookFeed.textContent.includes('正在加载')");
+        eval("window.firstContact=bookFeed.querySelector('.contact-main');window.lostContact=false;"
+                +"window.watchContacts=new MutationObserver(changes=>{if(!firstContact.isConnected || !bookControls.isConnected"
+                +" || bookFeed.textContent.includes('正在加载会话'))window.lostContact=true});"
+                +"watchContacts.observe(document.querySelector('#home'),{subtree:true,childList:true})");
+        if (screenshots) capture("contact-remark");
+        checkContactFrames();
+        click(".tabline [data-idx='1']");
+        expect("Background contact refresh pending","window.replyRemarks && firstContact.isConnected");
+        eval("replyRemarks(0,true)");
+        expect("Indexing never blanks a cached page","bookControls.textContent.includes('正在整理') && firstContact.isConnected");
+        click(".tabline [data-idx='1']");
+        expect("Final contact refresh pending","window.replyRemarks && firstContact.isConnected");
+        eval("replyRemarks(4,false);window.receive=bookReceive");
+        expect("New contacts keep existing row and scroll surface", "!lostContact && bookControls.isConnected"
+                +" && bookFeed.querySelectorAll('.contact-main').length===4 && firstContact===bookFeed.querySelector('.contact-main')");
+        eval("watchContacts.disconnect()");
+    }
+
     private void checkContacts(boolean screenshots) throws Exception {
         click(".nav [data-idx='2']");
         visible("#feed .tabline",250,36,90);
+        checkHomeTheme("Contacts retain the QQ header and blue navigation");
         expect("Only four framework filters", "[...document.querySelectorAll('#feed .tabline button')]"
                 + ".map(el=>el.textContent).join(',')==='全量群,备注,群聊,私聊'"
                 + " && !/频道|好友近况|特别关心|同学/.test(document.querySelector('#feed').textContent)");
         String full = "G1000010,G1000011,G1000013,G1000014,G1000016,G1000017,G1000018";
         String remarks = "G1000015,G1000018,G1000025,G1000028";
         contactList("全量群",full);
-        click(".tabline [data-idx='1']");
+        checkRemarkRefresh(screenshots);
         contactList("备注",remarks);
         expect("Site-wide remarks include groups outside the active robot", "document.querySelector('#feed').textContent.includes('助手·签到交流群')");
         editQuietGroup("周末读书会","周末夜读");
@@ -463,7 +638,10 @@ final class WebViewSmoke {
                     + "[...document.querySelectorAll('.top,.top-left,.tabline button,.contact-pager,.contact-pager .grow,.contact-pager .page-number,.nav')]"
                     + ".every(el=>el.scrollWidth<=el.clientWidth+1 && el.scrollHeight<=el.clientHeight+1) && "
                     + "document.querySelector('.contact-pager button[aria-label=上一页]') && document.querySelector('.contact-pager button[aria-label=下一页]')");
-            if (screenshots && size[0]==392) capture("home-contacts");
+            if (screenshots && size[0]==392) {
+                expect("Remark confirmation dismissed before contact capture","document.querySelector('#toast').hidden");
+                capture("home-contacts");
+            }
         }
         click(".tabline [data-idx='3']");
         contactList("私聊","U1000010,U1000011,U1000012");
@@ -508,6 +686,157 @@ final class WebViewSmoke {
         } finally { frame.recycle(); }
     }
 
+    private void checkLatex(boolean screenshots) throws Exception {
+        String row = "#feed .dialog-row[data-key='group.G1000014']";
+        expect("Conversation shows readable plugin warning", "(()=>{const el=document.querySelector("
+                + JSONObject.quote(row) + ");return el?.textContent.includes('请打劫指定玩家：打劫 @对方')"
+                + " && !el.textContent.includes('textcolor')})()");
+        String warning = JSONObject.quote("$\\textcolor{#E74C3C}{\\text{\\textbf{对方未创建角色！}}}$");
+        expect("Text formula in summary and standalone message", "(()=>{const raw="+warning+",el=document.createElement('div');"
+                + "el.innerHTML=ElainaRich.body({},raw,new Map());return ElainaRich.summary(raw)==='对方未创建角色！'"
+                + " && el.querySelector('.ec-tex-text b')?.textContent==='对方未创建角色！'})()");
+        expect("Currency, code and unterminated formulas stay literal", "(()=>{const raw="+warning+",el=document.createElement('div');"
+                + "const render=s=>{el.innerHTML=ElainaRich.body({},s,new Map());return el.textContent};"
+                + "const tick=String.fromCharCode(96);return render(tick+raw+tick)===raw && !!el.querySelector('code')"
+                + " && ['费用 $12.50 到 $30',raw.slice(0,-1)].every(s=>render(s)===s"
+                + " && !el.querySelector('.ec-tex-text,[data-message-latex]'))})()");
+        runner.runOnMainSync(()->sizeInDp(360,800));
+        click(row);
+        expect("Colored bold plugin text can wrap at phone width", "(()=>{const bold=[...document.querySelectorAll('.ec-log .ec-tex-text b')];"
+                + "if(bold.length!==2)return false;const box=bold[1].closest('.ec-bubble'),width=box.style.width;"
+                + "box.style.width='9em';const wraps=bold[1].getClientRects().length>=2;box.style.width=width;"
+                + "return wraps && bold[0].textContent==='对方未创建角色！' && bold[1].textContent==='请打劫指定玩家：打劫 @对方'"
+                + " && bold.every(b=>{const s=getComputedStyle(b),bubble=b.closest('.ec-bubble');"
+                + "const area=b.closest('.ec-markdown'),bounds=bubble.getBoundingClientRect();"
+                + "return s.color==='rgb(231, 76, 60)' && Number(s.fontWeight)>=600 && area.scrollWidth<=area.clientWidth+1"
+                + " && [...b.getClientRects()].every(r=>r.left>=bounds.left-1 && r.right<=bounds.right+1)"
+                + " && bubble.textContent.includes('❌') && bubble.textContent.includes('挑战精灵 财富榜 精灵菜单')"
+                + " && !bubble.textContent.includes('textcolor')})})()");
+        expect("Inline and display math fit their bubbles", "(()=>{const math=[...document.querySelectorAll('.ec-log .md-latex-rendered')];"
+                + "return math.length===2 && !math[0].classList.contains('md-latex-display') && math[1].classList.contains('md-latex-display')"
+                + " && math.every(el=>{const r=el.querySelector('svg')?.getBoundingClientRect(),b=el.closest('.ec-bubble');"
+                + "return r?.height>5 && r.width>10 && b.scrollWidth<=b.clientWidth+1})})()");
+        if (screenshots) capture("latex");
+        checkSendTypes(screenshots);
+        click(".ec-toolbar [data-act=back]");
+        runner.runOnMainSync(()->sizeInDp(360,640));
+        feed("冷曦Elaina");
+    }
+
+    private void fill(String selector, String value) throws Exception {
+        String el="document.querySelector("+JSONObject.quote(selector)+")";
+        expect("Editable "+selector,el+" && !"+el+".disabled");
+        eval("(()=>{const el="+el+";el[el.isContentEditable?'textContent':'value']="+JSONObject.quote(value)+";"
+                +"for(const event of ['input','change'])el.dispatchEvent(new Event(event,{bubbles:true}))})()");
+    }
+
+    // Require the local bubble to be reconciled with exactly one new history row.
+    private JSONObject sent(String type, int count) throws Exception {
+        expect(type+" delivery", "document.querySelectorAll('.ec-log .ec-row').length==="+count
+                +" && !document.querySelector('.ec-log [data-delivery],.ec-sheet')");
+        JSONObject body=lastSend;
+        if (body==null || !type.equals(body.optString("msg_type")) || !"G1000014".equals(body.optString("chat_id")))
+            throw new AssertionError("Wrong send payload for "+type+": "+body);
+        lastSend=null;
+        return body;
+    }
+
+    private void checkSendTypes(boolean screenshots) throws Exception {
+        final String button=".ec-tools > [data-act=format]:last-child", input=".ec-draft";
+        int count=Integer.parseInt(eval("document.querySelectorAll('.ec-log .ec-row').length"));
+        visible(button,28,24,72);
+        expect("Bottom-right type selector defaults to Markdown","document.querySelector('"+button+"').dataset.type==='markdown'"
+                +" && document.querySelector('"+button+" svg circle') && document.querySelector('"+button+" svg path')"
+                +" && !document.querySelector('"+button+"').textContent.trim() && !document.querySelector('.ec-compose-line [data-act=format]')");
+        eval("window.initialTypeIcon=document.querySelector('"+button+" svg').outerHTML");
+        if (screenshots) capture("send-toolbar");
+        eval("[...document.querySelectorAll('.ec-log .ec-bubble')].find(el=>el.textContent==='打劫 ID').click()");
+        click(".ec-sheet [data-quote]");
+        fill(input,"**已收到**");
+        click(button);
+        expect("Format opens directly","document.querySelector('.ec-sheet h3')?.textContent==='选择消息类型'"
+                +" && document.querySelector('[data-format=markdown][aria-pressed=true]')");
+        click(".ec-type-actions [data-advanced]");
+        expect("Advanced options still accessible","document.querySelector('.ec-editor [name=type]')?.value==='markdown'");
+        click(".ec-sheet [data-cancel]");
+        eval("window.savedPick=App.pickMedia;App.pickMedia=async kind=>{window.pickedKind=kind;return null}");
+        click(button);
+        click(".ec-type-actions [data-file]");
+        expect("Cancel picking a file preserves quote and draft","window.pickedKind==='file' && !document.querySelector('.ec-sheet')"
+                +" && !document.querySelector('.ec-quote').hidden && document.querySelector('"+input+"').textContent==='**已收到**'");
+        eval("App.pickMedia=savedPick");
+        click(".ec-send");
+        JSONObject md=sent("markdown",++count);
+        if (!"**已收到**".equals(md.getString("content")) || md.optString("quote_message_id").isEmpty())
+            throw new AssertionError("Markdown lost text or quote");
+        expect("Markdown and quote returned by history", "document.querySelector('.ec-log .ec-row:last-child strong')?.textContent==='已收到'"
+                +" && document.querySelector('.ec-log .ec-row:last-child blockquote')?.textContent.includes('打劫 ID')");
+
+        checkingDraft=true;
+        fill(input,"**明天见**");
+        click(button);
+        for (String type : new String[]{"markdown","text","media","ark","card"}) visible("[data-format="+type+"]",42,25,118);
+        if (screenshots) capture("send-types");
+        click("[data-format=text]");
+        expect("Switch to text preserves draft","document.querySelector('"+button+"').dataset.type==='text'"
+                +" && document.querySelector('"+button+" svg').outerHTML===initialTypeIcon"
+                +" && document.querySelector('"+button+"').getAttribute('aria-label').includes('文本')"
+                +" && document.querySelector('"+input+"').textContent==='**明天见**' && !document.querySelector('.ec-sheet')");
+        checkingDraft=false;
+        eval("document.querySelector('"+input+"').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',ctrlKey:true,bubbles:true}))");
+        if (!"**明天见**".equals(sent("text",++count).getString("content"))) throw new AssertionError("Ctrl+Enter draft mismatch");
+        expect("Explicit text stays literal", "document.querySelector('.ec-log .ec-row:last-child .ec-bubble')?.textContent==='**明天见**'");
+
+        click(button);
+        click("[data-format=ark]");
+        expect("Default link template", "document.querySelector('.ec-sheet [name=template]')?.value==='23'");
+        fill(".ec-sheet [name=template]","24");
+        fill(".ec-sheet [data-field='#TITLE#']","活动预告");
+        if (screenshots) capture("send-ark");
+        click(".ec-sheet [data-special]");
+        JSONObject ark=sent("ark",++count);
+        JSONArray kv=new JSONArray(ark.getString("content"));
+        boolean title=false;
+        for (int i=0;i<kv.length();i++) {
+            JSONObject item=kv.getJSONObject(i);
+            if ("#TITLE#".equals(item.optString("key")) && "活动预告".equals(item.optString("value"))) title=true;
+        }
+        if (!title || ark.getInt("ark_template_id")!=24) throw new AssertionError("Invalid ARK template or fields");
+        expect("Readable ARK preview", "document.querySelector('.ec-log .ec-row:last-child .ec-card-preview b')?.textContent==='活动预告'");
+        click(button);
+        click("[data-format=card]");
+        fill(".ec-sheet [data-field=title]","本周活动");
+        fill(".ec-sheet [data-field=description]","本周五晚八点，一起看星星。");
+        fill(".ec-sheet [data-field=url]","https://example.invalid/info");
+        click(".ec-sheet [data-special]");
+        JSONObject card=sent("card",++count), fields=new JSONObject(card.getString("content"));
+        if (!"tuwen".equals(card.getString("card_type")) || !"本周活动".equals(fields.getString("title"))
+                || !"https://example.invalid/info".equals(fields.getString("url"))) throw new AssertionError("Invalid card payload");
+        expect("Card preview with internal link", "document.querySelector('.ec-log .ec-row:last-child .ec-card-preview [data-act=link]')"
+                +"?.dataset.value==='https://example.invalid/info'");
+        if (screenshots) capture("sent-cards");
+
+        click(button);
+        click("[data-format=media]");
+        fill(".ec-sheet [name=media-type]","2");
+        String url="https://example.invalid/clip.mp4";
+        fill(".ec-sheet [name=media-url]",url);
+        if (screenshots) capture("send-media");
+        checkingDraft=true;
+        fill(".ec-sheet [name=media-url]","无效地址");
+        click(".ec-sheet [data-special]");
+        expect("Media input checked before send","document.querySelector('.ec-sheet [data-special]')?.disabled===false"
+                +" && document.querySelector('#toast').textContent.includes('网络地址')");
+        checkingDraft=false;
+        fill(".ec-sheet [name=media-url]",url);
+        click(".ec-sheet [data-special]");
+        JSONObject media=sent("media",++count);
+        if (media.getInt("media_file_type")!=2 || !url.equals(media.getString("content")) || media.has("file_token"))
+            throw new AssertionError("Video URL must be sent directly to the local fixture");
+        expect("URL hidden in media bubble","(()=>{const t=document.querySelector('.ec-log .ec-row:last-child').textContent;"
+                +"return t.includes('[视频]') && !t.includes('clip.mp4')})()");
+    }
+
     private void checkRecords(boolean screenshots) throws Exception {
         click("#feed .dialog-row[data-key='group.G1000013']");
         expect("Forward card replaces flattened event", "(()=>{const card=document.querySelector('.ec-record-card');"
@@ -537,19 +866,39 @@ final class WebViewSmoke {
         click(".ec-toolbar [data-act=back]");
     }
 
+    private void checkGroupManagement(boolean refreshed, boolean screenshots) throws Exception {
+        expect("Authorization rows absent from chat information",
+                "!infoScroll.querySelector('[data-group-auth]') && !infoScroll.textContent.includes('群主授权')"
+                +" && ![...infoScroll.querySelectorAll('.ec-info-pair > span:first-child')].some(el=>"
+                +"['机器人身份','主动消息','接收消息范围','移除成员','撤回他人消息','@全体成员'].includes(el.textContent))");
+        eval("infoScroll.querySelector('[data-manage-group]').scrollIntoView({block:'center'})");
+        visible("[data-manage-group]",200,32,80);
+        click("[data-manage-group]");
+        String state = refreshed ? "'机器人身份管理员','主动消息未开启','接收消息范围仅@机器人'"
+                : "'机器人身份群成员','主动消息已开启','接收消息范围全部消息'";
+        expect("Group management shows current role, scope and grants",
+                "(()=>{const sheet=document.querySelector('.ec-sheet'),rows=[...document.querySelectorAll('.ec-sheet .ec-meta > div')]"
+                +".map(el=>el.textContent.replace(/\\s+/g,''));"
+                +"return sheet?.querySelector('h3')?.textContent==='群管理' && sheet.querySelector('[data-manage-members]')"
+                +" && ["+state+",'移除成员未授权','撤回他人消息已授权','@全体成员已授权'].every(k=>rows.includes(k))})()");
+        if (screenshots) capture("group-management");
+        click(".ec-sheet [data-cancel]");
+        expect("Close management and keep group information", "infoScroll.isConnected && !document.querySelector('.ec-sheet')");
+    }
+
     private void checkGroupInfo(boolean screenshots) throws Exception {
         eval("window.infoScroll=document.querySelector('.ec-info-content');"
                 +"window.infoVal=k=>infoScroll.querySelector('[data-id-key='+k+'] .ec-id-value')?.textContent;"
-                +"window.authText=()=>infoScroll.querySelector('[data-group-auth]').textContent.replace(/\\s+/g,'')");
+                +"window.accessText=()=>infoScroll.querySelector('[data-group-profile] .ec-status')?.textContent || ''");
+        checkGroupManagement(false,screenshots);
         click("[data-group-card]");
         expect("Group and owner IDs, current bot, no invented union ID",
                 "infoVal('chat_id')==='G1000010' && infoVal('owner_openid')==='AA71234B8F11EA5D5CD47F0AD27840BE'"
                 +" && infoVal('owner_union_openid')==='BC9861FADE40711A72D960AB7453BD08'"
                 +" && infoScroll.querySelector('[data-id-key=union_group_openid]').textContent.includes('未获取')"
                 +" && infoScroll.textContent.includes('100001：冷曦Elaina')");
-        expect("Group authorization, receipt scope and access modes",
-                "['机器人身份群成员','主动消息已开启','接收消息范围全部消息','移除成员未授权','撤回他人消息已授权',"
-                +"'@全体成员已授权','全量接入','主动接入'].every(k=>authText().includes(k))");
+        expect("Access modes remain in the group profile",
+                "['全量接入','主动接入'].every(k=>accessText().includes(k))");
         visible("[data-group-refresh]",35,28,70);
         if (screenshots) capture("group-ids");
         click("[data-id-key=owner_openid] [data-copy-id]");
@@ -571,12 +920,12 @@ final class WebViewSmoke {
         expect("Copy full message ID", "document.querySelector('#toast').textContent==='ID 已复制'");
         if (!JSONObject.quote(copiedId).equals(eval("infoVal('last_msg_id')"))) throw new AssertionError("Reply copy mismatch");
         click("[data-group-refresh]");
-        expect("Explicit update changes IDs, role and switches without losing permissions",
+        expect("Explicit update changes IDs and access modes",
                 "infoVal('union_group_openid')==='CC32A14513E32D8FB4EF98A3DA51C33C'"
                 +" && infoVal('owner_openid')==='DA10EF22AA14D620B5AA8FAF4B20CD89'"
                 +" && infoVal('owner_union_openid')==='BB893DFA579C88BA54AF48EAF30E0290'"
-                +" && ['管理员','未开启','仅@机器人','标准接入','撤回他人消息已授权'].every(k=>authText().includes(k))"
-                +" && !authText().includes('主动接入')");
+                +" && accessText().includes('标准接入') && !accessText().includes('主动接入')");
+        checkGroupManagement(true,false);
         eval("infoScroll.scrollTop=0");
     }
 
@@ -596,7 +945,7 @@ final class WebViewSmoke {
         JSONObject selection=new JSONObject().put("token",MediaPicker.issue(uri)).put("preview",preview)
                 .put("mime","image/png").put("name",file.getName());
         eval("window.previousPicker=App.pickMedia;App.pickMedia=async()=>("+selection+");"
-                +"const caption=document.querySelector('.ec-chat textarea');caption.value='图片回显测试';"
+                +"const caption=document.querySelector('.ec-draft');caption.textContent='图片回显测试';"
                 +"caption.dispatchEvent(new Event('input'))");
         click(".ec-tools [data-act=image]");
         expect("Upload confirmation", "document.querySelector('.ec-sheet .ec-primary') && document.querySelector('.ec-sheet').textContent.includes('fixture.png')");
@@ -604,6 +953,8 @@ final class WebViewSmoke {
                 +"window.immediatePhoto=document.querySelector('.ec-log .ec-row:last-child .ec-photo img')?.src.startsWith('data:image/jpeg;base64,')");
         expect("Local thumbnail before response", "immediatePhoto && document.querySelector('.ec-log .ec-row:last-child .ec-photo img')?.naturalWidth>0");
         expect("Photo pending history", "document.querySelector('.ec-log [data-delivery]')?.textContent==='已发送'");
+        if (!"media".equals(lastSend.getString("msg_type")) || lastSend.getInt("media_file_type")!=1 || !lastSend.has("file_token"))
+            throw new AssertionError("Local photo lost the media attachment");
         expect("Loaded photo and delivery status above composer", "chatScroll.scrollHeight-chatScroll.clientHeight-chatScroll.scrollTop<2"
                 +" && document.querySelector('.ec-log [data-delivery]').getBoundingClientRect().bottom<=chatScroll.getBoundingClientRect().bottom+1");
         if (screenshots) capture("photo-echo");
@@ -616,12 +967,12 @@ final class WebViewSmoke {
     }
 
     private void checkSend() throws Exception {
-        eval("window.sendDemo=t=>{const el=document.querySelector('.ec-chat textarea');el.value=t;"
+        eval("window.sendDemo=t=>{const el=document.querySelector('.ec-draft');el.textContent=t;"
                 +"el.dispatchEvent(new Event('input'));document.querySelector('.ec-send').click();"
                 +"window.echoNow=document.querySelector('.ec-log .ec-row:last-child [data-delivery]')?.textContent}");
         for (int n=1;n<=2;n++) {
             eval("sendDemo('本地回显测试')");
-            expect("Bubble appears before HTTP response","echoNow==='发送中' && !document.querySelector('.ec-chat textarea').value");
+            expect("Bubble appears before HTTP response","echoNow==='发送中' && !document.querySelector('.ec-draft').textContent");
             expect("Successful send pending delayed history", "document.querySelector('.ec-log .ec-row:last-child [data-delivery]')"
                     +"?.textContent==='已发送' && (document.querySelector('.ec-log').textContent.match(/本地回显测试/g)||[]).length==="+n);
         }
@@ -629,11 +980,13 @@ final class WebViewSmoke {
                 +" && (document.querySelector('.ec-log').textContent.match(/本地回显测试/g)||[]).length===2");
         eval("sendDemo('测试发送失败')");
         expect("Failed send restores draft","document.querySelector('.ec-log [data-delivery]')?.textContent==='发送失败'"
-                +" && document.querySelector('.ec-chat textarea').value==='测试发送失败'");
+                +" && document.querySelector('.ec-draft').textContent==='测试发送失败'"
+                +" && document.querySelector('.ec-chat [data-act=format]').dataset.type==='markdown'");
+        if (!"markdown".equals(lastSend.getString("msg_type"))) throw new AssertionError("Markdown default not reset for new chat");
     }
     private void checkCosPhotos(boolean screenshots) throws Exception {
         click("#feed .dialog-row[data-key='group.G1000011']");
-        String placeholder = ".ec-log .ec-photo[data-act=load-photo][data-image-src]";
+        String placeholder = ".ec-log .ec-photo[data-act=load-photo][data-image-src]:not([data-image-src*=thumb-])";
         String first = placeholder + "[data-image-src*='on-demand.jpg']";
         String retry = placeholder + "[data-image-src$='retry.jpg']";
         String auto = ".ec-log .ec-photo[data-act=photo] img[src*='auto.jpg']";
@@ -652,7 +1005,7 @@ final class WebViewSmoke {
             throw new AssertionError("Unexpected image requests before tapping COS: " + imageRequests);
 
         eval("document.querySelector(" + JSONObject.quote(first) + ").scrollIntoView({block:'center'})");
-        visible(first,60,24,200);
+        visible(first,175,249,251);
         if (screenshots) capture("cos");
         click(first);
         String loaded = ".ec-markdown .ec-photo[data-act=photo] img[src*='on-demand.jpg']";
@@ -660,6 +1013,7 @@ final class WebViewSmoke {
                 "(()=>{const img=document.querySelector(" + JSONObject.quote(loaded) + ");"
                 + "return img?.naturalWidth>0 && img.src===" + JSONObject.quote(COS_IMAGE)
                 + " && img.alt==='示例' && img.getAttribute('width')==='176' && img.getAttribute('height')==='250'"
+                + " && img.offsetWidth===176 && img.offsetHeight===250"
                 + " && img.referrerPolicy==='no-referrer' && !document.querySelector('.ec-preview')"
                 + " && document.querySelectorAll('" + placeholder + "').length===3})()");
         if (!imageRequests.contains(COS_IMAGE)) throw new AssertionError("COS request missing after click");
@@ -677,6 +1031,25 @@ final class WebViewSmoke {
         if (Collections.frequency(imageRequests,RETRY_IMAGE)!=2
                 || imageRequests.stream().anyMatch(url -> !QQ_IMAGE.equals(url) && !COS_IMAGE.equals(url) && !RETRY_IMAGE.equals(url)))
             throw new AssertionError("Only explicitly selected COS images may load: " + imageRequests);
+        String thumb = ".ec-log .ec-photo[data-image-src*=thumb-]";
+        String inline = "(()=>{const photos=[...document.querySelectorAll('"+thumb+"')];"
+                + "if(photos.length!==4)return false;const box=photos[0].closest('.ec-bubble');"
+                + "const commands=box.querySelectorAll('[data-act=command]');"
+                + "return commands.length===4 && box.scrollWidth<=box.clientWidth+5"
+                + " && photos[2].offsetTop>photos[0].offsetTop"
+                + " && photos.every((el,i)=>{const r=el.getBoundingClientRect(),c=commands[i].getBoundingClientRect();"
+                + "return Math.abs(r.width-35)<1 && Math.abs(r.height-35)<1"
+                + " && el.offsetTop===photos[i-i%2].offsetTop && c.left>=r.right && c.top<r.bottom && c.bottom>r.top})})()";
+        eval("document.querySelector('"+thumb+"').scrollIntoView({block:'center'})");
+        expect("Two inline COS thumbnails per line before loading", inline);
+        if (screenshots) capture("inline-cos");
+        click(thumb);
+        expect("Only the selected thumbnail loads", "document.querySelector('"+thumb+" img')?.naturalWidth>0"
+                + " && document.querySelectorAll('"+thumb+" img').length===1"
+                + " && document.querySelector('"+thumb+" img').offsetWidth===35"
+                + " && document.querySelector('"+thumb+" img').offsetHeight===35");
+        expect("Thumbnail dimensions and inline commands survive loading", inline);
+        if (screenshots) capture("inline-cos-open");
         click(".ec-toolbar [data-act=back]");
         feed("冷曦Elaina");
     }
@@ -704,7 +1077,8 @@ final class WebViewSmoke {
                 + "const md=find('https://multimedia.nt.qq.com.cn/download?fileid=md&spec=0');"
                 + "return images.length===4 && images.every(img=>img.naturalWidth>0 && img.referrerPolicy==='no-referrer')"
                 + " && find(" + JSONObject.quote(QQ_DOWNLOAD) + ") && one && two && one.closest('.ec-bubble')===two.closest('.ec-bubble')"
-                + " && md?.alt==='示例' && md.getAttribute('width')==='160' && md.getAttribute('height')==='120'})()");
+                + " && md?.alt==='示例' && md.getAttribute('width')==='160' && md.getAttribute('height')==='120'"
+                + " && md.offsetWidth===160 && md.offsetHeight===120})()");
         if (!imageRequests.contains(QQ_DOWNLOAD)) throw new AssertionError("QQ download query changed");
         expect("Failed QQ media can be retried", "document.querySelector('" + retry + "')?.textContent.includes('重试')");
         click(retry);
@@ -727,7 +1101,7 @@ final class WebViewSmoke {
         feed("冷曦Elaina");
     }
 
-    private void checkRichChat() throws Exception {
+    private void checkRichChat(boolean screenshots) throws Exception {
         expect("Markdown photo", "document.querySelector('.ec-markdown .ec-photo img')?.src"
                 + ".endsWith('/api/media/0123456789abcdef0123456789abcdef.jpg')");
         expect("Rich quote and mention", "document.querySelector('.ec-markdown strong')?.textContent==='中野三玖'"
@@ -737,14 +1111,26 @@ final class WebViewSmoke {
                 + " && document.querySelector('.ec-markdown [data-act=command]')?.textContent.includes('五等分的花嫁')");
         expect("Labels remain visible without raw actions", "(()=>{const k=[...document.querySelectorAll('.ec-keyboard')]"
                 + ".find(el=>el.textContent.includes('签到'));return k && k.getBoundingClientRect().height>0"
-                + " && ['🔖签到','🎲换','✨拓展'].every(s=>k.textContent.includes(s))"
+                + " && k.children.length===1 && k.firstElementChild.children.length===5"
+                + " && new Set([...k.querySelectorAll('button')].map(b=>b.offsetTop)).size===1"
+                + " && ['🔖签到','🎲换','✨拓展','收藏','返回'].every(s=>k.textContent.includes(s))"
                 + " && !k.querySelector('[data-act=command],[data-act=link]')"
                 + " && !document.querySelector('.ec-log').textContent.includes('[keyboard]')})()");
+        expect("Label-only keyboard respects plugin rows", "(()=>{const k=[...document.querySelectorAll('.ec-keyboard')]"
+                + ".find(el=>el.textContent.includes('查看评论'));if(!k || k.children.length!==2)return false;"
+                + "const [a,b]=k.children;return a.children.length===3 && b.children.length===2"
+                + " && a.textContent==='✅按下✏️评论❌不按' && b.textContent==='📖查看评论🎀群友老婆'"
+                + " && b.offsetTop>a.offsetTop && [a,b].every(row=>row.scrollWidth<=row.clientWidth+1"
+                + " && new Set([...row.children].map(key=>key.offsetTop)).size===1)})()");
+        if (screenshots) {
+            eval("[...document.querySelectorAll('.ec-row')].find(el=>el.textContent.includes('查看评论')).scrollIntoView({block:'center'})");
+            capture("keyboard-rows");
+        }
         checkingDraft = true;
         click(".ec-markdown [data-act=command]");
-        expect("Inline command is a draft", "document.querySelector('.ec-chat textarea').value==='老婆列表'"
+        expect("Inline command is a draft", "document.querySelector('.ec-draft').textContent==='老婆列表'"
                 + " && !document.querySelector('.ec-send').disabled");
-        String clear = "(()=>{const input=document.querySelector('.ec-chat textarea');input.blur();input.value='';"
+        String clear = "(()=>{const input=document.querySelector('.ec-draft');input.blur();input.textContent='';"
                 + "input.dispatchEvent(new Event('input'))})()";
         eval(clear);
         eval("[...document.querySelectorAll('.ec-row')].find(el=>el.textContent.includes('按钮测试'))"
@@ -756,7 +1142,7 @@ final class WebViewSmoke {
                 + " && rows[1].querySelectorAll('[data-act=qq-only]').length===2})()");
         if (!fetchedRaw) throw new AssertionError("Keyboard actions should be obtained from raw_id");
         click(".ec-keyboard [data-act=command]");
-        expect("Keyboard enter action only fills a draft", "document.querySelector('.ec-chat textarea').value==='查询积分'"
+        expect("Keyboard enter action only fills a draft", "document.querySelector('.ec-draft').textContent==='查询积分'"
                 + " && !document.querySelector('.ec-send').disabled");
         eval(clear);
         checkingDraft = false;
@@ -777,12 +1163,67 @@ final class WebViewSmoke {
     private void checkMessageActions(boolean screenshots) throws Exception {
         click("#feed .dialog-row[data-key='group.G1000015']");
         expect("Moderator test conversation", "document.querySelector('.ec-log')?.textContent.includes('可以直接引用这条消息吗？')");
-        eval("window.startHold=text=>{const b=[...document.querySelectorAll('.ec-log .ec-bubble')].find(e=>e.textContent===text);"
+        eval("window.startHold=(text,avatar=false)=>{const bubble=[...document.querySelectorAll('.ec-log .ec-bubble')].find(e=>e.textContent===text);"
+                +"const b=avatar?bubble.closest('.ec-row').querySelector('.face'):bubble;"
                 +"b.scrollIntoView({block:'center'});b.closest('.ec-scroll').dispatchEvent(new Event('scroll'));const r=b.getBoundingClientRect();"
+                +"window.heldClick=()=>b.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,detail:1}));"
                 +"window.heldPointer=(type,dy=0)=>b.dispatchEvent(new PointerEvent(type,{bubbles:true,isPrimary:true,"
                 +"pointerId:21,pointerType:'touch',button:0,clientX:r.x+r.width/2,clientY:r.y+r.height/2+dy}));"
                 +"heldPointer('pointerdown')}");
         String text="可以直接引用这条消息吗？";
+        checkingDraft=true;
+        fill(".ec-draft","你好 ，收到啦");
+        String avatar="startHold('"+text+"',true);";
+        String draft="document.querySelector('.ec-draft')";
+        eval("window.box="+draft+";box.focus();getSelection().collapse(box.firstChild,3);"+avatar+"heldPointer('pointermove',25)");
+        Thread.sleep(570);
+        eval("heldPointer('pointerup')");
+        expect("Avatar swipe preserves draft",draft+".textContent==='你好 ，收到啦'");
+        eval(avatar);
+        expect("Hold inserts one indivisible nickname at caret",draft+".textContent==='你好 @江山雾笼烟雨瑶，收到啦'"
+                +" && box.querySelector('.ec-draft-mention[contenteditable=false]')?.dataset.mention==='<@U1000010>'");
+        eval("heldPointer('pointerup');heldClick()");
+        expect("Release keeps the draft ready without opening a sheet","getSelection().isCollapsed && getSelection().focusNode===box"
+                +" && box.childNodes[getSelection().focusOffset-1]?.classList?.contains('ec-draft-mention')"
+                +" && !document.querySelector('.ec-send').disabled && !document.querySelector('.ec-sheet,.ec-action-layer')");
+        if (screenshots) capture("avatar-mention");
+        for (String format : new String[]{"text","markdown"}) {
+            click(".ec-tools [data-act=format]");
+            click(".ec-sheet [data-format="+format+"]");
+            expect("Mention survives format switch to "+format, draft+".textContent==='你好 @江山雾笼烟雨瑶，收到啦'"
+                    +" && document.querySelector('.ec-tools [data-act=format][data-type="+format+"] svg circle')"
+                    +" && !document.querySelector('.ec-send').disabled && !document.querySelector('.ec-sheet')");
+        }
+        eval("box.focus();getSelection().collapse(box,2);document.execCommand('delete')");
+        expect("A single backspace removes the entire mention","box.textContent==='你好 ，收到啦' && !box.querySelector('.ec-draft-mention')");
+        eval(draft+".blur();"+avatar+"heldPointer('pointerup');heldClick()");
+        expect("Avatar tap still opens profile","document.querySelector('.ec-profile .ec-meta')?.textContent.includes('U1000010')");
+        eval("App.back()");
+        fill(".ec-draft","");
+        eval("startHold('长按消息就能看到菜单',true)");
+        Thread.sleep(570);
+        eval("heldPointer('pointerup')");
+        expect("Own avatar does not mention the recipient","!"+draft+".textContent && !document.querySelector('.ec-action-layer')");
+        eval("box.focus();getSelection().collapse(box,0);"+avatar);
+        expect("Mention alone is a single line","box.querySelector('.ec-draft-mention')");
+        eval("heldPointer('pointerup');window.lineHeight=parseFloat(getComputedStyle(box).lineHeight);window.oneLine=box.offsetHeight;"
+                +"window.enterKey=(type,more={})=>box.dispatchEvent(new KeyboardEvent(type,{key:'Enter',cancelable:true,...more}));"
+                +"window.breakInput=kind=>box.dispatchEvent(new InputEvent('beforeinput',{inputType:kind,cancelable:true}));"
+                +"enterKey('keydown',{isComposing:true});enterKey('keyup')");
+        expect("IME confirmation keeps the draft on one line","box.offsetHeight===oneLine && !box.textContent.includes('\\n')");
+        eval("enterKey('keydown');breakInput('insertParagraph');breakInput('insertLineBreak');enterKey('keyup')");
+        expect("One Enter adds exactly one visual line","box.textContent==='@江山雾笼烟雨瑶\\n' && Math.abs(box.offsetHeight-oneLine-lineHeight)<2");
+        eval("document.execCommand('insertText',false,'第二行');breakInput('insertLineBreak');document.execCommand('insertText',false,'第三行')");
+        expect("Soft keyboard adds one further line","box.textContent==='@江山雾笼烟雨瑶\\n第二行\\n第三行'"
+                +" && Math.abs(box.offsetHeight-oneLine-2*lineHeight)<2");
+        if (screenshots) capture("mention-lines");
+        checkingDraft=false;
+        lastSend=null;
+        click(".ec-send");
+        expect("Mention submitted and draft cleared","!box.textContent && !document.querySelector('.ec-log [data-delivery]')"
+                +" && document.querySelector('.ec-log').textContent.includes('第三行')");
+        if (lastSend==null || !"<@U1000010>\n第二行\n第三行".equals(lastSend.getString("content")))
+            throw new AssertionError("Mention or newline payload mismatch: "+lastSend);
         eval("startHold('"+text+"');heldPointer('pointermove',25)");
         Thread.sleep(570);
         expect("Swipe cancels hold","!document.querySelector('.ec-action-layer')");
@@ -801,7 +1242,7 @@ final class WebViewSmoke {
         holdBubble(text);
         click(".ec-action-menu [data-action=quote]");
         expect("Quote inserted, nothing sent","!document.querySelector('.ec-quote').hidden"
-                +" && document.querySelector('.ec-quote').textContent.includes('"+text+"') && !document.querySelector('.ec-compose textarea').value");
+                +" && document.querySelector('.ec-quote').textContent.includes('"+text+"') && !document.querySelector('.ec-draft').textContent");
         click("[data-act=unquote]");
         for (String protectedText : new String[]{"今天讨论一下消息回复","大家可以在群里试一下","已开启自动回复","长按消息就能看到菜单"}) {
             holdBubble(protectedText);
@@ -878,15 +1319,18 @@ final class WebViewSmoke {
             login(15200, "冷曦Elaina");
             visible(".nav",260,36,86);
             visible("#feed .dialog-row[data-do=chat]",240,46,105);
+            checkHomeTheme("QQ message theme on login");
             if (screenshots) capture("home-messages");
+            checkPinnedDialogs();
             checkDashboardTabs(screenshots);
             checkContacts(screenshots);
             checkCosPhotos(screenshots);
             checkQqPhotos(screenshots);
             checkRecords(screenshots);
+            checkLatex(screenshots);
             checkMessageActions(screenshots);
             expect("Search leads directly to conversations without helper, host row or verification icons",
-                    "document.querySelector('#feed .msg-search + .dialog-row[data-do=chat]') && "
+                    "document.querySelector('#feed .msg-search + .dialog-swipe > .dialog-row[data-do=chat]') && "
                     + "!document.querySelector('#feed [data-do=assistant],#feed .helper,#feed .host-line,#feed .v-mark,#feed .dialog-title svg')"
                     + " && !/已登录|群助手/.test(document.querySelector('#feed').textContent)");
             click(".top-plus[data-do=plus]");
@@ -895,6 +1339,7 @@ final class WebViewSmoke {
                     + "&&document.querySelector('.admin-stats').textContent.includes('316')"
                     + "&&document.querySelector('.admin-pages').textContent.includes('移动端测试页')");
             expect("Device information is accessible in management", "document.querySelector('.admin-status')?.textContent.includes('CPU 使用率')");
+            checkToolbarAtTop(".admin-center .page-title");
             expectedRoute = "custom/mobile-test";
             switchOnReturn = true;
             click(".admin-pages [data-route='custom/mobile-test']");
@@ -903,15 +1348,20 @@ final class WebViewSmoke {
             click(".admin-identity");
             click("[data-do=choose][data-idx='0']");
             feed("冷曦Elaina");
-            click("#feed .dialog-row[data-do=chat]");
+            click("#feed .dialog-row[data-key='group.G1000010']");
             expect("Group history", "document.querySelector('.ec-log') && document.querySelector('.ec-log').textContent.includes('必须要下个模拟器吗')");
             expect("Group announcement", "document.querySelector('.ec-todo:not([hidden])')");
+            expect("Conversation and toolbar keep plain QQ backgrounds",
+                    "(()=>{const chat=document.querySelector('.ec-chat');"
+                    + "return !chat.querySelector('.eyebrow') && [chat.closest('.layer'),chat,chat.querySelector('.ec-toolbar')]"
+                    + ".every(el=>el && getComputedStyle(el).backgroundImage==='none')})()");
             expect("Group title keeps receive indicator without verification icon",
                     "!document.querySelector('.ec-title .ec-gold') && document.querySelector('.ec-title [aria-label=消息接收范围]')");
+            checkToolbarAtTop(".ec-toolbar");
             visible(".ec-toolbar",260,36,86);
-            visible(".ec-chat textarea",140,26,120);
+            visible(".ec-draft",140,26,120);
             visible(".ec-send",44,26,90);
-            checkRichChat();
+            checkRichChat(screenshots);
             checkReadingPosition();
             click(".ec-toolbar [data-act=menu]");
             expect("Chat information with real member preview and announcement",
@@ -927,7 +1377,7 @@ final class WebViewSmoke {
             eval("for (let i=0;i<4;i++)App.back()");
             expect("Back to chat", "document.querySelector('.ec-log')");
             checkSend();
-            eval("(()=>{let el=document.querySelector('.ec-chat textarea');el.value='Android WebView 测试';el.dispatchEvent(new Event('input'))})()");
+            eval("(()=>{let el=document.querySelector('.ec-draft');el.textContent='Android WebView 测试';el.dispatchEvent(new Event('input'))})()");
             click(".ec-send");
             expect("Text round trip", "document.querySelector('.ec-log').textContent.includes('Android WebView 测试')"
                     +" && !document.querySelector('.ec-log .ec-row:last-child [data-delivery]')");
@@ -952,17 +1402,23 @@ final class WebViewSmoke {
             click(".friend-groups [data-do=back]");
             eval("document.querySelector('#feed').scrollTop = document.querySelector('.shortcuts').offsetHeight + 20");
             expect("Sticky tabs", "Math.abs(document.querySelector('.tabline').getBoundingClientRect().top - document.querySelector('#feed').getBoundingClientRect().top) < 2");
+            click(".tabline [data-idx='0']");
+            click(".options[data-key='group.G1000018']");
+            expect("Pin a quiet group from contacts","document.querySelector('.sheet [data-option=\"2\"]')?.textContent==='置顶'");
+            click(".sheet [data-option='2']");
             click(".tabline [data-idx='2']");
             expect("Group list", "document.querySelector('#feed .contact-main')?.textContent.includes('猫娘群友')");
             click(".top-left");
             expect("Robot switcher is accessible from contacts", "document.querySelectorAll('#pages [data-do=choose]').length===2");
             click("[data-do=choose][data-idx='1']");
             feed("伊蕾娜助手");
+            expect("No pins from another bot","!document.querySelector('.dialog-row.is-pinned')");
             click(".nav [data-idx='2']");
             contactList("全量群","G1000020,G1000021,G1000023,G1000024,G1000026,G1000027,G1000028");
             click(".top-left");
             click("[data-do=add-site]");
             login(15201, "星海Elaina");
+            expect("Same bot ID, separate site pins","!document.querySelector('.dialog-row.is-pinned')");
             click(".nav [data-idx='1']");
             expect("Second site, same bot ID", "App.bot?.appid==='100001' && document.querySelector('.message-count b')?.textContent==='3,292'");
             click(".top-left");
@@ -982,6 +1438,11 @@ final class WebViewSmoke {
             feed("伊蕾娜助手");
             click(".top-left");
             click("[data-do=choose][data-idx='0']");
+            expect("Saved pin stays accessible without messages today",
+                    "document.querySelectorAll('.dialog-row').length===12 && document.querySelector('.dialog-row').dataset.key==='group.G1000018'"
+                    +" && document.querySelector('.dialog-row.is-pinned')?.textContent.includes('周末读书会')"
+                    +" && !document.querySelector('.is-pinned .badge')");
+            click(".dialog-pin[data-key='group.G1000018']");
             feed("冷曦Elaina");
             click(".nav [data-idx='2']");
             openFriendGroups();

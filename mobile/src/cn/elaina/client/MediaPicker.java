@@ -117,6 +117,7 @@ public final class MediaPicker extends ContentProvider {
                 switch (kind) {
                     case "audio": intent.setType("audio/*"); break;
                     case "image": intent.setType("image/*"); break;
+                    case "video": intent.setType("video/*"); break;
                     case "file": intent.setType("*/*"); break;
                     default: throw new IllegalArgumentException();
                 }

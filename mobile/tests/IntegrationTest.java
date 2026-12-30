@@ -8,7 +8,7 @@ import android.util.Log;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-/** Runs in the test APK itself. No foreground windows, production package or real panel. */
+/** Runs in the test APK itself. Only the optional statusbar phase creates a visible task. */
 public final class IntegrationTest extends Instrumentation {
     private static final String FIRST = "100001";
     private static final String SECOND = "100002";
@@ -17,6 +17,7 @@ public final class IntegrationTest extends Instrumentation {
     private String phase;
     private boolean screenshots;
     private int checked;
+    private EmbeddedSmoke windowTest;
 
     @Override public void onCreate(Bundle args) {
         super.onCreate(args);
@@ -25,18 +26,30 @@ public final class IntegrationTest extends Instrumentation {
         start();
     }
 
+    @Override public void callActivityOnCreate(Activity activity, Bundle savedState) {
+        super.callActivityOnCreate(activity, savedState);
+        // Block remote avatars before the first WebView navigation can complete.
+        if (windowTest != null && activity instanceof MainActivity)
+            windowTest.bind((MainActivity)activity);
+    }
+
     @Override public void onStart() {
         Bundle result = new Bundle();
+        StringBuilder measurements = new StringBuilder();
         try {
             client = new SiteClient(getTargetContext());
             if ("login".equals(phase)) loginAndChoose();
+            else if ("statusbar".equals(phase)) {
+                windowTest = new EmbeddedSmoke(this);
+                checked = windowTest.runStatusBar(screenshots, measurements);
+            }
             else if ("embedded".equals(phase)) checked = new EmbeddedSmoke(this).run(screenshots);
             else if ("resume".equals(phase)) resumeAndRemove();
             else if ("webview".equals(phase)) checked = new WebViewSmoke(this, client).run(screenshots);
             else if ("panel".equals(phase)) checked = new PanelSmoke(this, client).run();
             else if ("links".equals(phase)) checked = new LinkSmoke(this).run(screenshots);
             else throw new AssertionError("Missing test phase");
-            result.putString("stream", "PASS " + phase + " checks=" + checked + " pid=" + android.os.Process.myPid() + "\n");
+            result.putString("stream", "PASS " + phase + " checks=" + checked + " pid=" + android.os.Process.myPid() + measurements + "\n");
             finish(Activity.RESULT_OK, result);
         } catch (Throwable t) {
             result.putString("stream", "FAIL " + phase + "\n" + Log.getStackTraceString(t));

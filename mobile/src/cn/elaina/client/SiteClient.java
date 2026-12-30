@@ -6,6 +6,7 @@ import android.net.Uri;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
+import android.util.LruCache;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -52,6 +53,10 @@ final class SiteClient {
     private static final Object LOCK = new Object();
     private final Context context;
     private final SharedPreferences prefs;
+    // Short-lived previews for the outgoing bubble, including older stations that log only [语音].
+    private final LruCache<String,byte[]> recordings = new LruCache<String,byte[]>(MAX_MEDIA) {
+        @Override protected int sizeOf(String key, byte[] value) { return value.length; }
+    };
 
     SiteClient(Context context) {
         this.context = context.getApplicationContext();
@@ -332,6 +337,15 @@ final class SiteClient {
             throw new Failure(400, "无效的会话或成员 ID");
     }
 
+    private static boolean mediaUrl(String value) {
+        try {
+            URI uri = URI.create(value);
+            return ("https".equalsIgnoreCase(uri.getScheme()) || "http".equalsIgnoreCase(uri.getScheme()))
+                    && uri.getHost() != null && uri.getRawUserInfo() == null
+                    && !uri.getRawAuthority().endsWith(":") && uri.getPort() != 0 && uri.getPort() <= 65535;
+        } catch (IllegalArgumentException invalid) { return false; }
+    }
+
     private static boolean statistics(String path, String appid) {
         Matcher parts = STATS.matcher(path);
         // The framework treats an explicit empty appid as this station's running bots.
@@ -438,8 +452,10 @@ final class SiteClient {
                 if (!body.optString("send_mode", "default").matches("default|active|passive"))
                     throw new Failure(400, "不支持的发送方式");
                 if (body.optString("msg_type", "text").matches("text|markdown|ark|card") && !body.has("file_token")) return;
-                if ("media".equals(body.optString("msg_type")) && body.has("file_token")
-                        && body.optString("media_file_type").matches("[1-4]")) return;
+                if ("media".equals(body.optString("msg_type")) && body.optString("media_file_type").matches("[1-4]")) {
+                    if (body.has("file_token") || mediaUrl(body.optString("content"))) return;
+                    throw new Failure(400, "请输入有效的 HTTP 或 HTTPS 媒体地址");
+                }
                 throw new Failure(400, "不支持的消息类型");
             default: throw new Failure(403, "不支持的请求接口");
         }
@@ -482,7 +498,8 @@ final class SiteClient {
             if (body != null) {
                 c.setRequestMethod("POST");
                 c.setDoOutput(true);
-                if (media) upload(c, body);
+                // A media URL is JSON for the station. Only a local picker token needs a file upload.
+                if (media && body.has("file_token")) upload(c, base, body);
                 else {
                     byte[] bytes = body.toString().getBytes(UTF_8);
                     c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
@@ -537,8 +554,9 @@ final class SiteClient {
         }
     }
 
-    private void upload(HttpURLConnection c, JSONObject fields) throws Exception {
-        Uri uri = MediaPicker.take(fields.getString("file_token"));
+    private void upload(HttpURLConnection c, String base, JSONObject fields) throws Exception {
+        String ticket = fields.getString("file_token");
+        Uri uri = MediaPicker.take(ticket);
         fields.remove("file_token");
         if (uri == null) throw new Failure(400, "请重新选择文件");
         String filename = MediaPicker.name(context, uri);
@@ -561,6 +579,9 @@ final class SiteClient {
             throw new Failure(400, "无法读取文件，请重新选择");
         }
         if (start == bytes.size()) throw new Failure(400, "不能发送空文件");
+        if (fields.optInt("media_file_type")==3) {
+            recordings.put(base + "/recorded/" + ticket, Arrays.copyOfRange(bytes.toByteArray(),start,bytes.size()));
+        }
         bytes.write(("\r\n--" + boundary + "--\r\n").getBytes(UTF_8));
         c.setRequestProperty("Content-Type", "multipart/form-data; boundary=" + boundary);
         c.setFixedLengthStreamingMode(bytes.size());
@@ -569,6 +590,23 @@ final class SiteClient {
 
     byte[] image(String id, String path) throws Exception {
         if (path == null || !path.matches("/api/media/[a-fA-F0-9]{32}\\.(png|jpg|jpeg|gif|webp)")) return null;
+        return stationMedia(id,path);
+    }
+
+    byte[] voice(String id, String source) throws Exception {
+        if (source.matches("/recorded/[a-f0-9-]{36}"))
+            return recordings.get(snapshot(id).getString("url") + source);
+        if (source.matches("/api/media/[a-fA-F0-9]{32}\\.(silk|slk|wav|mp3|m4a|ogg|opus|amr|aac|3gp|flac)"))
+            return stationMedia(id,source);
+        if (source.length()>8192) return null;
+        URI remote = new URI(source);
+        if (!"https".equals(remote.getScheme()) || remote.getHost()==null || remote.getUserInfo()!=null ||
+            remote.getPort()!=-1 || !MainActivity.imageHost(remote.getHost())) return null;
+        // No site credentials or redirects on a QQ attachment.
+        return readMedia(connection(remote.toASCIIString(),null,15000),null);
+    }
+
+    private byte[] stationMedia(String id, String path) throws Exception {
         JSONObject s = snapshot(id);
         HttpURLConnection c;
         try {
@@ -577,9 +615,13 @@ final class SiteClient {
             expire(s);
             return null;
         }
+        return readMedia(c,s);
+    }
+
+    private byte[] readMedia(HttpURLConnection c, JSONObject s) throws Exception {
         try {
             int status = c.getResponseCode();
-            if (status == 401) expire(s);
+            if (status == 401 && s != null) expire(s);
             if (status != 200 || c.getContentLengthLong() > MAX_MEDIA) return null;
             ByteArrayOutputStream bytes = new ByteArrayOutputStream();
             try (InputStream in = c.getInputStream()) { copy(in, bytes, MAX_MEDIA); }

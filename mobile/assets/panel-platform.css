@@ -3,7 +3,7 @@
 .platform-page .input{margin:16px 0 12px}
 .platform-page .sub{font-size:13px}
 .platform-page>.sub.pad{padding:3px 12px 12px}
-.platform-account p{font-size:14px;color:#554965;margin:17px 0}
+.platform-account p{font-size:14px;color:#55657b;margin:17px 0}
 .platform-page canvas{display:block;width:min(100%,270px);height:auto;margin:8px auto}
 .platform-page textarea{resize:vertical}
 .platform-page [data-plat=authorize]{width:100%}

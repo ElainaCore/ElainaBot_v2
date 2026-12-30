@@ -9,6 +9,10 @@ import asyncio
 import json
 import secrets
 import sys
+import subprocess
+import tempfile
+import wave
+from functools import lru_cache
 from contextlib import suppress
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -37,6 +41,21 @@ FRIENDS = ('江山雾笼烟雨瑶', '杰宝软糖喵', '爱睡觉の懒鱼', '�
 
 def ok(data=None):
     return web.json_response({'success': True, 'code': 0, 'message': '', 'data': data})
+
+
+@lru_cache(maxsize=1)
+def voice_samples():
+    # Silent test files. The framework uses the same .silk suffix for both.
+    with tempfile.TemporaryDirectory() as folder:
+        wav = Path(folder) / 'silent.wav'
+        silk = wav.with_suffix('.silk')
+        with wave.open(str(wav), 'wb') as stream:
+            stream.setparams((1, 2, 24000, 0, 'NONE', ''))
+            stream.writeframes(bytes(24000 * 2 * 2))
+        tool = DIST.parents[1] / 'core' / 'silk_converter' / 'win-x64' / 'audio-to-silk.exe'
+        subprocess.run([tool, wav, '--output', silk, '--rate', '24000', '--bitrate', '24000', '--complexity', '0'],
+                       check=True, capture_output=True, timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)
+        return wav.read_bytes(), silk.read_bytes()
 
 
 def error(message, status=400, data=None):
@@ -115,15 +134,19 @@ class Robot:
                     self.add('group', gid, f'历史记录 {n}', False, 7 + n)
                 for n, line in enumerate(('电脑上怎么玩这个？', '必须要下个模拟器吗？', '有没有PC端', '嗯', '好吧')):
                     self.add('group', gid, line, n == 3, 6 - n)
-                self.add('group', gid, '按钮测试\n[keyboard] 查积分 | 打开说明 | 确认 | 订阅', True, 1)
+                # The panel and app share the compact row separators, even without raw actions.
+                self.add('group', gid, '你会按下按钮吗？\n你可以飞，但只能离地一厘米。\n'
+                         '[keyboard] ✅按下 | ✏️评论 | ❌不按 || 📖查看评论 | 🎀群友老婆', True, 1)
+                self.messages['group', gid][-1].update(source='plugin', raw_available=False)
+                self.add('group', gid, '按钮测试\n[keyboard] 查积分 | 打开说明 || 确认 | 订阅', True, 1)
                 self.messages['group', gid][-1].update(source='plugin', raw_message=keyboard_payload())
-                # Same flattened content as _SenderLogMixin when raw payload logging is disabled.
+                # A genuine five-button row should stay on one line.
                 card = (
                     '![中野三玖 #176px #250px](/api/media/0123456789abcdef0123456789abcdef.jpg)\n\n'
                     f'> <@{self.members[0]["user_id"]}>消耗10积分，新老婆是 **中野三玖**\n'
                     "> 来源：<qqbot-cmd-input text='老婆列表' show='五等分的花嫁' />\n"
                     '> [🔗🍀聊天群](https://qm.qq.com/q/example)\n'
-                    '[keyboard] 🔖签到 | 🎲换 | ✨拓展'
+                    '[keyboard] 🔖签到 | 🎲换 | ✨拓展 | 收藏 | 返回'
                 )
                 self.add('group', gid, card, True, 1)
                 self.messages['group', gid][-1].update(source='plugin', raw_available=False)
@@ -138,6 +161,14 @@ class Robot:
                 ]
                 for j, photo in enumerate(photos):
                     self.add('group', gid, photo, j in (0, 3, 4), 8 - j)
+                thumbs = [
+                    f"{n}: ![图片 #35px #35px](https://album-123.cos.ap-shanghai.myqcloud.com/thumb-{n}.jpg)"
+                    f"  <qqbot-cmd-input text='查看 {n}' show='x1' />"
+                    for n in range(1, 5)
+                ]
+                self.add('group', gid, '📊 拥有4种图片，共4张\n\n' + '  |  '.join(thumbs[:2]) + '\n'
+                         + '  |  '.join(thumbs[2:]) + '\n[keyboard] 我的图片 | 继续查询', True, 3)
+                self.messages['group', gid][-1].update(source='plugin', raw_available=False)
             elif i == 2 and appid == '100001' and not prefix:
                 # Synthetic QQ CDN URLs, intercepted by WebViewSmoke without using a live download.
                 entries = [
@@ -167,6 +198,18 @@ class Robot:
                     dict(author=dict(member_nickname='冷曦Elaina'),timestamp='2026-12-25 23:11:00',content='我的id')
                 ]}}},ensure_ascii=False)
                 continue
+            elif i == 4 and appid == '100001' and not prefix:
+                # One group exercises both MathJax and the plugin's inline colored text.
+                self.add('group', gid, r'勾股定理 $x^2+y^2=z^2$' '\n\n' r'$$\frac{1}{2}+\frac{1}{4}=\frac{3}{4}$$', False, 13)
+                for j, (command, warning) in enumerate([
+                    ('打劫 ID', '对方未创建角色！'),
+                    ('打劫', '请打劫指定玩家：打劫 @对方'),
+                ]):
+                    self.add('group', gid, command, False, 12 - 2*j)
+                    colored = r'❌ $\textcolor{#E74C3C}{\text{\textbf{' + warning + r'}}}$'
+                    self.add('group', gid, colored + '\n挑战精灵 财富榜 精灵菜单', True, 11 - 2*j)
+                    self.messages['group', gid][-1].update(source='plugin', raw_available=False)
+                continue
             elif i == 5 and appid == '100001' and not prefix:
                 for j, (sender, text) in enumerate([
                     (2, '今天讨论一下消息回复'), (1, '大家可以在群里试一下'), (3, '已开启自动回复'),
@@ -176,6 +219,10 @@ class Robot:
                     if sender is not None:
                         uid = self.members[sender]['user_id']
                         self.messages['group', gid][-1].update(user_id=uid, nickname=self.names[uid])
+            if i == 7 and appid == '100001' and prefix:
+                self.add('group', gid, '[语音]/api/media/' + 'c'*32 + '.silk', False, 20)
+                self.add('group', gid, '手机录音\n[语音]/api/media/' + 'a'*32 + '.silk', True, 19)
+                self.add('group', gid, '[语音]/api/media/' + 'b'*32 + '.silk', True, 18)
             self.add('group', gid, preview, False, 1 + 2 * i)
             if not i:
                 self.messages['group', gid][-1]['message_id'] = 'ROBOT1.0_' + '5Fb2Q6.aZpYwE74K' * 7
@@ -287,16 +334,40 @@ class Robot:
         if body.get('msg_id') and body['msg_id'] != reply:
             return error('无效回复 ID')
         text = body.get('content', '').strip()
-        if body.get('msg_type') == 'media':
-            if not body.get('media'):
-                return error('附件数据为空')
-            text += {'1': '[图片]', '2': '[视频]', '3': '[语音]', '4': '[文件]'}.get(str(body.get('media_file_type')), '')
-            if text == '图片回显测试[图片]':
-                text = '图片回显测试\n[图片]/api/media/0123456789abcdef0123456789abcdef.jpg'
+        kind = body.get('msg_type', 'text')
+        if kind == 'media':
+            label = {'1': '[图片]', '2': '[视频]', '3': '[语音]', '4': '[文件]'}.get(str(body.get('media_file_type')))
+            if not label:
+                return error('媒体类型无效')
+            if body.get('media'):
+                if text == '图片回显测试' and label == '[图片]':
+                    label += '/api/media/0123456789abcdef0123456789abcdef.jpg'
+                if label == '[语音]':
+                    label += '/api/media/' + 'a'*32 + '.silk'
+                text = f'{text}\n{label}' if text else label
+            else:
+                # Mirror the station's logged media label. Never fetch a submitted URL.
+                url = urlsplit(text)
+                if url.scheme not in ('http', 'https') or not url.hostname:
+                    return error('附件数据为空')
+                text = f'{label} {text}'
+        elif kind in ('ark', 'card'):
+            try:
+                data = json.loads(text)
+            except ValueError:
+                return error('卡片格式错误')
+            if kind == 'ark' and isinstance(data, list):
+                text = f"[ARK:{body.get('ark_template_id', 23)}] {text[:200]}"
+            elif kind == 'card' and isinstance(data, dict):
+                text = f"[卡片:{body.get('card_type', 'tuwen')}] {text[:200]}"
+            else:
+                return error('卡片内容类型错误')
+        elif kind not in ('text', 'markdown'):
+            return error('消息类型无效')
         if not text:
             return error('消息内容为空')
         self.add(*key, text, True)
-        if text == '本地回显测试' or text.startswith('图片回显测试'):
+        if text == '本地回显测试' or text.startswith(('图片回显测试','[语音]/api/media/')):
             rows[-1]['visible_after'] = monotonic()+1.4
         if body.get('quote_message_id'):
             other = next((r for r in rows if r['message_id'] == body['quote_message_id']), None)
@@ -575,6 +646,11 @@ def site(index, starrail=None):
         if origin and urlsplit(origin).netloc.lower() != request.host.lower():
             return error('跨站请求已拒绝', 403)
         path = request.path.removeprefix('/lab').removeprefix('/api/')
+        if path.startswith('media/'):
+            if path not in ('media/' + 'a'*32 + '.silk','media/' + 'b'*32 + '.silk'):
+                raise web.HTTPNotFound()
+            samples = await asyncio.to_thread(voice_samples)
+            return web.Response(body=samples[int(path.startswith('media/b'))])
         if path == 'ext/fixture/settings':
             return web.json_response(dict(success=True, site=index))
         if path == 'ext/fixture/echo':
@@ -773,6 +849,7 @@ def site(index, starrail=None):
         app.router.add_get(prefix + '/web/{path:.*}', spa)
         app.router.add_get(prefix + '/ws/panel', panel)
         app.router.add_post(prefix + '/api/auth/login', login)
+        app.router.add_get(prefix + '/api/media/{filename}', panel)
         if starrail is not None:
             app.router.add_get(prefix + '/api/ext/starrail/settings', panel)
             app.router.add_post(prefix + '/api/ext/starrail/editor', panel)

@@ -214,6 +214,68 @@ final class PanelSmoke {
         expectOriginalLayout();
     }
 
+    private void leaveDuringWrite(String label, String selector) throws Exception {
+        expect(label+" started","typeof window.finishPending==='function'");
+        eval("window.__elainaNavigate(false)");
+        expect(label+" prompts before reload","document.querySelector('.shade [data-ok]')?.textContent==='离开'");
+        click(".shade button:first-child");
+        expect(label+" cancel keeps view","!document.querySelector('.shade') && document.querySelector("+JSONObject.quote(selector)+")");
+        eval("window.__elainaBack(false)");
+        click(".shade [data-ok]");
+        expect(label+" back works","!document.querySelector("+JSONObject.quote(selector)+")");
+        eval("window.finishPending();window.finishPending=null");
+    }
+
+    private void marketWrites() throws Exception {
+        // Accelerate the request deadline only in this isolated page.
+        eval("(()=>{const timeout=window.setTimeout,fetch=window.fetch;"
+                +"window.setTimeout=(fn,ms,...args)=>timeout(fn,ms===180000?80:ms,...args);"
+                +"window.fetch=(url,opts)=>{if(!url.endsWith('/market/install'))return fetch(url,opts);"
+                +"return new Promise((_,reject)=>opts.signal.addEventListener('abort',()=>reject(Error('test timeout'))))};"
+                +"window.restoreTimers=()=>{window.fetch=fetch;window.setTimeout=timeout}})()");
+        click("[data-install]");
+        click(".shade [data-ok]");
+        expect("Timed out install unlocks controls","document.querySelector('#notice').textContent.includes('超时') && !document.querySelector('[data-install]').disabled");
+        eval("restoreTimers();window.__elainaBack(false)");
+        eval("(()=>{const fetch=window.fetch;window.fetch=(url,opts)=>{"
+                +"if(url.endsWith('/market/local/read'))return Promise.resolve(new Response(JSON.stringify({files:[{name:'main.py',path:'system/main.py',content:'sample'}]})));"
+                +"if(url.endsWith('/market/local/save'))return new Promise(resolve=>window.finishPending=()=>resolve(new Response('{}')));"
+                +"return fetch(url,opts)}})()");
+        click("[data-act=local]");
+        click(".page:last-child [data-id='0']");
+        click(".page:last-child [data-id='0']");
+        expect("Local file opened","document.querySelector('.mk-editor textarea')?.value==='sample'");
+        eval("document.querySelector('.mk-editor textarea').value='edited'");
+        click(".mk-editor button");
+        click(".shade [data-ok]");
+        leaveDuringWrite("Local source save",".mk-editor");
+    }
+
+    private void platformWrites() throws Exception {
+        eval("(()=>{const fetch=window.fetch;window.fetch=(url,opts)=>{"
+                +"const reply=obj=>Promise.resolve(new Response(JSON.stringify(obj)));"
+                +"if(url.endsWith('/menu-panel/targets')||url.endsWith('/whitelist/batch-add'))"
+                +"return new Promise(resolve=>window.finishPending=()=>resolve(new Response('{}')));"
+                +"if(url.endsWith('/whitelist'))return reply({data:{ip_list:[]}});"
+                +"if(url.endsWith('/whitelist/delete-qr'))return reply({qrcode:'test',url:'https://q.qq.com/qrcode/check?code=test'});"
+                +"if(url.endsWith('/whitelist/check-delete-auth'))return reply({authorized:true});"
+                +"return fetch(url,opts)}})()");
+        click("[data-op=add]");
+        click(".shade [data-ok]");
+        leaveDuringWrite("Menu association","[data-existing]");
+        expect("Late association does not close panel list","document.querySelector('[data-panels]')");
+        eval("window.__elainaBack(false)");
+        click("[data-plat=whitelist]");
+        expect("Whitelist input","document.querySelector('textarea[name=ips]')");
+        eval("document.querySelector('textarea[name=ips]').value='192.0.2.1'");
+        click("[data-plat=authorize]");
+        click(".shade [data-ok]");
+        expect("Local QR fixture","document.querySelector('[data-qr]:not([hidden])')");
+        click("[data-plat=submit]");
+        click(".shade [data-ok]");
+        leaveDuringWrite("Whitelist submission","[data-qr]");
+    }
+
     private void phonePages() throws Exception {
         route("plugins", ".pm-root .pm-item");
         expect("No desktop shell", "!document.querySelector('iframe,.layout-root') && document.querySelectorAll('.pm-item').length===5");
@@ -260,6 +322,7 @@ final class PanelSmoke {
         expect("Install confirmation", "document.querySelector('[role=dialog]')?.textContent.includes('image_hosting')");
         click(".shade button:first-child");
         expect("Cancel without install", "!document.querySelector('.shade') && !document.querySelector('[data-install]').disabled");
+        marketWrites();
         route("tools", ".station-tools [data-tool=bot]");
         click("[data-tool=env]");
         expect("Environment", "document.querySelector('.station-env')?.textContent.includes('可写')");
@@ -274,6 +337,7 @@ final class PanelSmoke {
         click("[data-op=add]");
         expect("Confirm association", "document.querySelector('[role=dialog]')?.textContent.includes('sample')");
         click(".shade button:first-child");
+        platformWrites();
     }
 
     private void extensionRequests(int site) throws Exception {

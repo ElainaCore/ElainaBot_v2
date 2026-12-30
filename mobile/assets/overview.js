@@ -93,30 +93,22 @@ window.createOverview = ({api,esc,blank,bot,groupNames,changed,filters={period:'
     }
   }
 
-  function ranking(key,title,caption,label) {
+  function ranking(key,title,label) {
     const rows = stats.top?.[key];
     if (!Array.isArray(rows) || !rows.length) return '';
     const value = r=>r.count ?? r.message_count;
-    const max = Math.max(1,...rows.map(r=>Number(value(r)) || 0));
     return `<section class="overview-card ranking" data-ranking="${key}">
-      <div class="overview-title"><span data-caption="${caption}">${title}</span><span class="rank-unit">${key==='top_commands'?'调用次数':'消息数'}</span></div>
-      ${rows.map((r,i)=>`<div class="command-row">
-        <span>${i+1}</span><span class="rank-name">${esc(label(r))}</span>
-        <i><i style="width:${Math.max(0,Number(value(r))||0)*100/max}%"></i></i>
-        <b>${number(value(r))}</b></div>`).join('')}</section>`;
+      <div class="overview-title">${title}<span class="rank-unit">${key==='top_commands'?'调用次数':'消息数'}</span></div>
+      <div class="rank-grid">${rows.map((r,i)=>`<button class="command-row" data-do="rank-detail">
+        <span class="rank-index">${i+1}</span><span class="rank-name cut">${esc(label(r))}</span>
+        <b>${number(value(r))}</b></button>`).join('')}</div></section>`;
   }
   function split(left,a,right,b) {
     if (!Number.isFinite(a) || !Number.isFinite(b) || a+b<=0) return '';
     const percent = 100*a/(a+b);
-    return `<div class="split-row">
-      <svg class="split-bar" viewBox="0 0 100 100" aria-hidden="true" fill="none" stroke-width="15">
-        <circle cx="50" cy="50" r="40" stroke="var(--secondary)"/>
-        <circle cx="50" cy="50" r="40" stroke="var(--primary)" transform="rotate(-90 50 50)"
-          pathLength="100" stroke-dasharray="${percent} 100"/>
-      </svg>
-      <span>${left}</span><b>${number(a)}</b><span>${+percent.toFixed(1)}%</span>
-      <span>${right}</span><b>${number(b)}</b><span>${+(100-percent).toFixed(1)}%</span>
-    </div>`;
+    return `<div class="split-row"><span>${left} ${number(a)} · ${+percent.toFixed(1)}%</span>
+      <span>${right} ${number(b)} · ${+(100-percent).toFixed(1)}%</span></div>
+      <div class="split-bar"><i style="width:${percent}%"></i></div>`;
   }
   function figures(pairs) {
     const visible=pairs.filter(([,value])=>Number.isFinite(value));
@@ -136,29 +128,29 @@ window.createOverview = ({api,esc,blank,bot,groupNames,changed,filters={period:'
       + split('接收',summary.received_messages,'发送',summary.sent_messages);
     const names=groupNames();
     const highlights = [
-      ['msg_total','消息总量',summary.total_messages,'TOTAL MESSAGES'],['msg_sent','发送消息',summary.sent_messages,'SENT'],
-      ['active_users','活跃用户',active.active_users,'ACTIVE USERS'],['active_groups','活跃群聊',active.active_groups,'ACTIVE GROUPS']
+      ['msg_total','消息总量',summary.total_messages],['msg_sent','发送消息',summary.sent_messages],
+      ['active_users','活跃用户',active.active_users],['active_groups','活跃群聊',active.active_groups]
     ].filter(([, ,value])=>Number.isFinite(value));
     const range = switches('period',[['week','7 天'],['fortnight','14 天'],['month','30 天']]);
     return `<div class="scope-switch">${switches('scope',[['current','当前机器人'],['all','全部机器人']])}</div>
       <section class="overview-card today">
-        <div class="overview-title"><span data-caption="TODAY">今日概览</span>${panel}</div>
+        <div class="overview-title">今日概览${panel}</div>
         ${pending || !highlights.length ?
           `<div class="stat-wait">${pending?'正在汇总…':stats.busy?'正在读取…':'暂无消息统计'}</div>` :
-          `<div class="stat-highlights">${highlights.map(([key,label,value,caption])=>`
+          `<div class="stat-highlights">${highlights.map(([key,label,value])=>`
             <div class="stat-highlight ${key==='msg_total'?'message-count':''}" data-metric="${key}">
-              <span data-caption="${caption}">${label}</span>${trends.sparkline(stats.chart,key,days())}<b>${number(value)}</b>
+              <span>${label}</span>${trends.sparkline(stats.chart,key,days())}<b>${number(value)}</b>
             </div>`).join('')}</div>`}
       </section>
       ${stats.error ? reload(stats.error) : stats.pending ? '<div class="note">正在汇总部分数据，稍后自动更新</div>' : ''}
       ${trends.render(stats,days(),range)}
-      ${breakdown?`<section class="overview-card breakdown"><div class="overview-title"><span data-caption="DISTRIBUTION">今日消息构成</span></div>${breakdown}</section>`:''}
+      ${breakdown?`<section class="overview-card breakdown"><div class="overview-title">今日消息构成</div>${breakdown}</section>`:''}
       ${counts || changes ? `<section class="overview-card population">
-        ${counts?`<div class="overview-title"><span data-caption="AUDIENCE">用户与群聊</span></div>${counts}`:''}
-        ${changes?`<div class="overview-title"><span data-caption="CHANGES">今日变动</span></div>${changes}`:''}</section>`:''}
-      ${ranking('top_commands','今日热门指令','COMMANDS',r=>r.command)}
-      ${ranking('top_users','今日活跃用户','TOP USERS',r=>stats.nicknames?.[r.user_id] || r.user_id)}
-      ${ranking('top_groups','今日活跃群聊','TOP GROUPS',r=>names.get(String(r.group_id)) || r.group_id)}`;
+        ${counts?`<div class="overview-title">用户与群聊</div>${counts}`:''}
+        ${changes?`<div class="overview-title">今日变动</div>${changes}`:''}</section>`:''}
+      ${ranking('top_commands','今日热门指令',r=>r.command)}
+      ${ranking('top_users','今日活跃用户',r=>stats.nicknames?.[r.user_id] || r.user_id)}
+      ${ranking('top_groups','今日活跃群聊',r=>names.get(String(r.group_id)) || r.group_id)}`;
   }
 
   function pluginList() {
@@ -183,19 +175,19 @@ window.createOverview = ({api,esc,blank,bot,groupNames,changed,filters={period:'
         <span>启停、配置与更新</span>
         <svg class="tool-art" viewBox="0 0 250 188" aria-hidden="true">
           <defs><g id="cube" stroke="#fff" stroke-width="2" stroke-linejoin="round">
-            <path d="M5 34L60 4 115 34 60 65Z" fill="#fff8ff"/>
-            <path d="M5 34L60 65V125L5 94Z" fill="currentColor" fill-opacity=".48"/>
-            <path d="M60 65L115 34V94L60 125Z" fill="currentColor"/></g></defs>
-          <path d="M21 116L130 54 239 116 130 178Z" fill="#8860e8" fill-opacity=".12"/>
-          <use href="#cube" x="101" y="8" color="#ff79b8"/><use href="#cube" x="40" y="46" color="#9770fc"/>
-          <path d="M42 17V41M30 29H54M222 125V147M211 136H233" stroke="#a67afa" stroke-width="4" stroke-linecap="round"/>
+            <path d="M5 34L60 4 115 34 60 65Z" fill="#f9feff"/>
+            <path d="M5 34L60 65V125L5 94Z" fill="#a1e2ff"/>
+            <path d="M60 65L115 34V94L60 125Z" fill="#69bcfe"/></g></defs>
+          <path d="M21 116L130 54 239 116 130 178Z" fill="#fff" fill-opacity=".13"/>
+          <use href="#cube" x="101" y="8" opacity=".75"/><use href="#cube" x="40" y="46"/>
+          <path d="M42 17V41M30 29H54M222 125V147M211 136H233" stroke="#fff" stroke-width="4" stroke-linecap="round"/>
         </svg>
       </button>
       <div class="tool-links"><button ${web('market')}>${icon('market',44)}插件市场</button>
         <button ${web('')}>${icon('dashboard',41)}Web 面板</button></div>
       </section>
       <section class="overview-card registry">
-        <div class="overview-title"><span>Web 页面</span>${switches('kind',[['all','全部'],['plugin','插件'],['module','模块']])}</div>
+        <div class="overview-title">Web 页面${switches('kind',[['all','全部'],['plugin','插件'],['module','模块']])}</div>
         ${pluginList()}
       </section>`;
   }

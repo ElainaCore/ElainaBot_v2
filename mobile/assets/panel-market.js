@@ -3,6 +3,9 @@ window.market = async function() {
   const {api,show,back,esc,icon,confirm,go,site,toast}=Mobile;
   const category = item=>item.category || '未分类';
   const kind = item=>/^(module|mod)$/i.test(item.type)?'模块':/^(single|alone|standalone)$/i.test(item.type)?'独立插件':'插件';
+  // Work belongs to the extension, not its transient detail page.
+  const jobs=new Map();
+  const key=item=>JSON.stringify([item.type,item.name]);
   const suffix = item=>item.has_update?'可更新':item.installed?'已安装':'详情';
   const note = text=>`<div class="pad sub">${esc(text)}</div>`;
   const row = (name,desc,id,cls='')=>`<button class="row ${cls}" data-id="${id}"><span class="grow">${esc(name)}
@@ -20,29 +23,32 @@ window.market = async function() {
     <div class="card mk-list"></div>`);
   page.classList.add('mk-root');
   const list=page.querySelector('.mk-list'), search=page.querySelector('input'), select=page.querySelector('select');
-  let items=[], index=0, pending=false;
+  const refresh=page.querySelector('[data-act=refresh]');
+  let items=[], index=0, generation=0;
   function render() {
     const query=search.value.trim().toLowerCase();
     const visible=items.map((item,i)=>{
       if (select.value && select.value!==category(item)) return '';
       if (![true,kind(item)!=='模块',kind(item)==='模块',item.installed,item.has_update][index]) return '';
       if (![item.name,item.author,item.description,item.tags].join(' ').toLowerCase().includes(query)) return '';
-      return `<button class="row mk-item" data-id="${i}">${symbol(item)}
+      const job=jobs.get(key(item));
+      return `<button class="row mk-item" data-id="${i}" ${job?'disabled aria-busy="true"':''}>${symbol(item)}
         <span class="grow"><b class="cut">${esc(item.name)}</b>
         <span class="sub cut">${esc([kind(item),item.version,item.author].filter(Boolean).join(' · '))}</span>
         <span class="mk-intro">${esc(item.description)}</span></span>
-        <span class="mk-action ${item.installed&&!item.has_update?'done':''}">${suffix(item)}</span></button>`;
+        <span class="mk-action ${!job&&item.installed&&!item.has_update?'done':''}">${job || suffix(item)}</span></button>`;
     }).filter(Boolean);
     page.querySelector('.mk-meta span').textContent=visible.length+' 个扩展';
     list.innerHTML=visible.join('') || note('暂无匹配的扩展');
   }
   async function load(force=false) {
-    if (pending) return;
-    pending=true;
+    const request=++generation;
+    refresh.disabled=true;
     page.querySelector('.mk-meta span').textContent='正在读取市场…';
     try {
       if (force) await api('/api/market/refresh',{});
       const [all,cats]=await Promise.all([api('/api/market/list'),api('/api/market/categories').catch(()=>({}))]);
+      if (request!==generation) return;
       items=all.data || [];
       const previous=select.value;
       const options=[...new Set([...(cats.data || []),...items.map(category)])];
@@ -50,9 +56,10 @@ window.market = async function() {
       select.value=options.includes(previous)?previous:'';
       render();
     } catch(e) {
+      if (request!==generation) return;
       page.querySelector('.mk-meta span').textContent='市场加载失败';
       list.innerHTML=`<button data-act="refresh" class="row blue">${esc(e.message)} · 重试</button>`;
-    } finally {pending=false;}
+    } finally {if (request===generation) refresh.disabled=false;}
   }
   search.oninput=select.onchange=render;
   page.onclick=async e=>{
@@ -85,11 +92,10 @@ window.market = async function() {
       <div class="card">${fields.filter(([,v])=>v).map(([k,v])=>`<div class="row mk-pair"><span>${k}</span><span>${esc(v)}</span></div>`).join('')}</div>
       ${remove?`<div class="card"><label class="row"><input type="checkbox" checked>卸载时保留数据目录</label>
         <button class="row danger" data-remove>卸载${kind(item)}</button></div>`:''}`;
-    let running=false;
-    el.beforeBack=()=>!running;
+    const id=key(item);
     el.onclick=async e=>{
       const btn=e.target.closest('button');
-      if (!btn || running) return;
+      if (!btn || jobs.has(id)) return;
       if (btn.hasAttribute('data-read')) {
         const reader=show('使用说明',note('正在读取说明…'));
         try {
@@ -103,15 +109,26 @@ window.market = async function() {
       const verb=uninstall?'卸载':action;
       const message=uninstall?(keep?'将移除该扩展的代码，保留数据目录。':'将移除该扩展及其数据，无法撤销。')
         :'来源 '+url+'\n扩展会在站点上运行。请确认来源可信，已有文件可能被覆盖。';
-      if (!await confirm(verb+'「'+name+'」','站点 '+site+'\n'+message,verb,uninstall)) return;
-      btn.disabled=running=true; btn.textContent=verb+'中…';
+      if (!await confirm(verb+'「'+name+'」','站点 '+site+'\n'+message,verb,uninstall) || !el.isConnected) return;
+      const label=btn.textContent;
+      btn.textContent=verb+'中…';
+      jobs.set(id,btn.textContent);
+      el.querySelectorAll('button,input').forEach(control=>control.disabled=true);
+      render();
       try {
         const result=uninstall ? await api('/api/market/uninstall',{name,type,keep_data:keep})
           : await api('/api/market/install',{name,type,github:url,branch,path,alone});
-        running=false;
-        toast(result.message || verb+'完成');
-        await back(); await load();
-      } finally {btn.disabled=running=false;btn.textContent=verb;}
+        toast(name+' · '+(result.message || verb+'完成'));
+        await back(el);
+        await load();
+      } catch (err) {
+        toast(name+' · '+err.message);
+      } finally {
+        jobs.delete(id);
+        if (list.querySelector('.mk-item')) render();
+        btn.textContent=label;
+        el.querySelectorAll('button,input').forEach(control=>control.disabled=false);
+      }
     };
   }
   async function local() {
@@ -136,7 +153,7 @@ window.market = async function() {
               <textarea class="card" autocorrect="off" spellcheck="false" aria-label="文件内容"></textarea><button class="btn primary">保存修改</button></div>`);
             const field=editor.querySelector('textarea'), save=editor.querySelector('button');
             field.value=file.content;
-            editor.beforeBack=()=>!save.disabled && (field.value===file.content || confirm('放弃未保存的更改？',file.path,'放弃',true));
+            editor.beforeBack=()=>save.disabled ? Mobile.confirmLeave() : field.value===file.content || confirm('放弃未保存的更改？',file.path,'放弃',true);
             save.onclick=async ()=>{
               if (!await confirm('覆盖站点上的源文件？',site+'\n'+file.path,'保存',true)) return;
               field.readOnly=save.disabled=true;

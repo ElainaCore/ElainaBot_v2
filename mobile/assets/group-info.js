@@ -58,8 +58,7 @@ window.ElainaGroup = (() => {
         const owner=name && name!==appid ? appid+'：'+name : appid;
         const pair=([key,value])=>`<div class="ec-info-pair"><span>${esc(key)}</span><span>${esc(value)}</span></div>`;
         page.querySelector('[data-group-ids]').innerHTML = ids.map(([key,label])=>idLine(key,label,group[key])).join('')+
-            pair(['所属机器人',owner])+profile(group).map(pair).join('');
-        page.querySelector('[data-group-auth]').innerHTML = permissions(group).map(pair).join('')+
+            pair(['所属机器人',owner])+profile(group).map(pair).join('')+
             `<div class="ec-info-pair ec-status"><span>接入状态</span><span>${status(group)}</span></div>`;
     }
     function renderReply(page,id) {

@@ -33,20 +33,31 @@
       sheet.querySelector('button').focus();
     });
   }
+  function confirmLeave() {
+    return confirm('操作尚未完成，确定离开？','离开后未保存的修改会丢失。已提交的操作可能仍在站点执行，请刷新确认结果后再操作。','离开');
+  }
   async function api(path,body,method=body===undefined?'GET':'POST') {
     if (!path.startsWith('/api/')) throw Error('无效的站点接口');
     const options = {method,credentials:'same-origin',redirect:'error',cache:'no-store'};
     if (body instanceof FormData) options.body=body;
     else if (body!==undefined) {options.body=JSON.stringify(body);options.headers={'Content-Type':'application/json'};}
-    const response = await fetch(prefix+path,options).catch(()=>{throw Error('连接站点失败，请检查网络');});
-    if (response.status===401) {
-      location.replace(prefix+'/web/login');
-      throw Error('登录已过期');
-    }
-    const result = await response.json().catch(()=>null);
-    if (!response.ok || !result || result.success===false || result.ok===false)
-      throw Error(result?.message || result?.error || '站点返回异常（HTTP '+response.status+'）');
-    return result;
+    // Bound both the wait for headers and a stalled response body. Never replay a write.
+    const controller=new AbortController();
+    const deadline=setTimeout(()=>controller.abort(),180000);
+    try {
+      const response = await fetch(prefix+path,{...options,signal:controller.signal}).catch(()=>{throw Error('连接站点失败，请检查网络');});
+      if (response.status===401) {
+        location.replace(prefix+'/web/login');
+        throw Error('登录已过期');
+      }
+      const result = await response.json().catch(()=>null);
+      if (!response.ok || !result || result.success===false || result.ok===false)
+        throw Error(result?.message || result?.error || '站点返回异常（HTTP '+response.status+'）');
+      return result;
+    } catch (err) {
+      if (controller.signal.aborted) throw Error(method==='GET'?'读取超时，请刷新重试':'请求超时，站点可能仍在处理，请先刷新确认结果');
+      throw err;
+    } finally {clearTimeout(deadline);}
   }
   function show(title,html='',onOpen) {
     const prev=views.lastElementChild;
@@ -65,9 +76,11 @@
     if (onOpen) onOpen(content);
     return content;
   }
-  async function back() {
-    if (dialog) {dialog(false);return false;}
+  async function back(expected) {
+    // An async completion may dismiss only its own page, never a newer page or dialog.
     const page=views.lastElementChild;
+    if (expected && (dialog || page?.lastElementChild!==expected)) return false;
+    if (dialog) {dialog(false);return false;}
     if (locked || !page?.previousElementSibling) return false;
     locked=true;
     try {
@@ -102,7 +115,7 @@
     if (name!=='openapi') sessionStorage.setItem('elaina.handoff',appid);
     location.href=prefix+'/web/'+name;
   }
-  window.Mobile={api,esc,icon,toast,show,back,confirm,go,appid,site};
+  window.Mobile={api,esc,icon,toast,show,back,confirm,confirmLeave,go,appid,site};
 
   // Custom pages supply arbitrary HTML and scripts. Parse the document inertly first,
   // add the layout switch and the station's base path, then run it in this separate WebView.

@@ -194,7 +194,10 @@ window.pluginManager = async function () {
         const keep = !!target.querySelector('input')?.checked;
         if (!await confirm('卸载 '+name+'？',site+' · '+path+'\n'+(keep?'保留框架支持的本地数据。':'删除后无法恢复。'),'卸载',true) || !target.isConnected) return;
         const result = await api('/api/market/uninstall',{name,type:item.module?'module':'plugin',keep_data:keep});
-        if (target.isConnected) { toast(result.message || '已卸载'); await back(); await back(); }
+        if (target.isConnected) {
+          toast(result.message || '已卸载');
+          if (await back(target)) await back(el);
+        }
         if (updateParent) await updateParent();
         else await scan();
       }});
@@ -263,7 +266,7 @@ window.pluginManager = async function () {
       const verb = upload?'上传':'创建';
       if (!await confirm(verb+types.find(t=>t[0]===type)[1]+'？',site+'\n'+warning,verb,upload) || !el.isConnected) return;
       const result = await api(path,body);
-      if (el.isConnected) { toast(result.message || verb+'成功'); await back(); }
+      if (el.isConnected) { toast(result.message || verb+'成功'); await back(el); }
       await refresh();
     }
     bind(el,{type:id=>{if(type!==id){type=id;render();}},save});
@@ -336,7 +339,7 @@ window.pluginManager = async function () {
     }
     if (!el.isConnected) return;
     const format = config ? data.format : 'python';
-    const original = config ? data.raw : data.content;
+    let original = config ? data.raw : data.content;
     let parsed = data.parsed;
     // Reuse the framework's YAML parser without loading its desktop UI.
     let yaml;
@@ -349,7 +352,7 @@ window.pluginManager = async function () {
       && (format==='json' || format==='yaml' && yaml);
     let mode = visual?'form':'raw', changed = false, pending = false, current = original;
     let form;
-    el.beforeBack = async () => !pending && (!changed || await confirm('放弃更改？','尚未保存 '+file.name,'放弃',true));
+    el.beforeBack = () => pending ? Mobile.confirmLeave() : !changed || confirm('放弃更改？','尚未保存 '+file.name,'放弃',true);
     const holder = document.createElement('div');
     el.innerHTML = `<div class="card row"><span class="grow">${esc(format.toUpperCase())}${sub(site)}</span>
       ${visual?`<div class="segments">${btn('mode','表单','form','')}${btn('mode','原文','raw','')}</div>`:''}
@@ -398,9 +401,10 @@ window.pluginManager = async function () {
         const result = await api(base+'save',body);
         pending = changed = false;
         if (el.isConnected) {
-          el.beforeBack = null;
+          // The user may choose to stay if the save finishes during a leave prompt.
+          original = current = text;
           toast(result.message || '已保存');
-          await back();
+          await back(el);
         }
         await refresh();
       } finally {
@@ -454,7 +458,7 @@ window.pluginManager = async function () {
       if (mode==='inherit') delete updated[key];
       if (!el.isConnected) return;
       const result = await api('/api/plugins/bots',{plugin_bots:updated});
-      if (el.isConnected) { toast(result.message || '已保存'); await back(); }
+      if (el.isConnected) { toast(result.message || '已保存'); await back(el); }
     }});
     render();
   }

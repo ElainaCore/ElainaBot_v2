@@ -6,7 +6,9 @@
     <application android:label="Elaina integration tests" android:testOnly="true"
         android:allowBackup="false" android:usesCleartextTraffic="true">
         <activity android:name="cn.elaina.client.MainActivity" android:exported="false"
-            android:theme="@android:style/Theme.Material.Light.NoActionBar"/>
+            android:theme="@style/AppTheme" android:screenOrientation="portrait"
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|uiMode"/>
         <activity android:name="cn.elaina.client.LinkActivity" android:exported="false"
             android:theme="@android:style/Theme.Material.Light.NoActionBar"/>
         <activity android:name="cn.elaina.client.LinkActivity$Isolated" android:exported="false"

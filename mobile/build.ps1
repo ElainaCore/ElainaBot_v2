@@ -35,6 +35,10 @@ try {
     Copy-Item -Path 'assets\*' -Destination "$work\assets" -Recurse
     Copy-Item -LiteralPath '..\web\dist\favicon.png' -Destination "$work\assets\elaina.png"
     Copy-Item -LiteralPath '..\web\dist\assets\markdown.js' -Destination "$work\assets\markdown.js"
+    Copy-Item -LiteralPath '..\web\dist\assets\messageLatex.js' -Destination "$work\assets\message-latex.js"
+    Copy-Item -LiteralPath '..\web\dist\MathJax-LICENSE.txt' -Destination "$work\assets\MathJax-LICENSE.txt"
+    Copy-Item -LiteralPath '..\web\dist\assets\messageVoice.worker.js' -Destination "$work\assets\voice-worker.js"
+    Copy-Item -LiteralPath '..\web\dist\assets\silk.wasm','..\web\dist\silk-wasm-LICENSE.txt' -Destination "$work\assets"
     # The Android launcher and the local login page share the framework's original logo.
     Copy-Item -LiteralPath 'res' -Destination "$work\res" -Recurse
     New-Item -ItemType Directory -Force -Path "$work\res\drawable-nodpi" | Out-Null

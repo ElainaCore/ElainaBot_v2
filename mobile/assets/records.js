@@ -73,12 +73,13 @@ window.ElainaRecords = (() => {
             item.stamp ||= node.timestamp || node.time;
             const attachments=Array.isArray(node.attachments) ? node.attachments : [];
             attachments.forEach((a,j)=>{
-                const url=clean(a?.url);
+                const url=clean(a?.voice_wav_url || a?.url);
                 if (!url) return;
-                const kind=/^image\//i.test(a.content_type) || window.ElainaRich?.imageLink(url) ? '图片':'文件';
+                const kind=a.voice_wav_url || /^(voice$|audio\/)/i.test(a.content_type) ? '语音' :
+                    /^image\//i.test(a.content_type) || window.ElainaRich?.imageLink(url) ? '图片':'文件';
                 if (item.files[j]) {
                     item.files[j].url=url;
-                    if (kind==='图片') item.files[j].kind=kind;
+                    if (kind!=='文件' && !['语音','音频'].includes(item.files[j].kind)) item.files[j].kind=kind;
                 } else if (!item.text.includes(url)) item.files.push({kind,url});
             });
             if (!item.text && !item.files.length) item.text=clean(node.content);
@@ -114,6 +115,7 @@ window.ElainaRecords = (() => {
             const body=window.ElainaRich?.body({},item.text,names,renderPhoto) || esc(item.text);
             const media=item.files.map(file=>{
                 if (file.kind==='图片') return renderPhoto(file.url) || '<div class="ec-bubble">[图片已失效]</div>';
+                if (file.kind==='语音' || file.kind==='音频') return `<div class="ec-bubble">${ElainaVoice.render(file.url)}</div>`;
                 return `<div class="ec-bubble">[${esc(file.kind)}]</div>`;
             }).join('');
             return label+`<div class="ec-row">${face}<div class="ec-stack"><div class="ec-name"><span class="ec-nick">${esc(name)}</span></div>

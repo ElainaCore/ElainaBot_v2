@@ -1,10 +1,11 @@
 // Reuse the offline Marked lexer shipped with this framework. Never inject its
 // HTML output into the chat WebView, which also hosts the native app bridge.
 import {Z as Marked} from './markdown.js';
+import {hasTex,texExtensions,texMarkup,texSummary,typeset} from './tex.js';
 
 const parser = new Marked({breaks:true, gfm:true});
 // QQ also logs standalone image lines with escaped parentheses and URL colon.
-parser.use({extensions:[{
+parser.use({extensions:[...texExtensions,{
     name:'qqEscapedImage', level:'block',
     start(src) { return src.match(/(?:^|\n)(?=!\[[^\]\n]*\]\\\()/)?.index; },
     tokenizer(src) {
@@ -53,7 +54,7 @@ function control(label, action, value = '', style = '') {
 
 function qqText(value, names) {
     let offset = 0, body = '';
-    for (const m of value.matchAll(/<@!?([\w-]{1,128})>|<qqbot-cmd-input\b([^<>\n]{0,4096})\/?>/gi)) {
+    for (const m of value.matchAll(/<@!?([^<>\s]{1,128})>|<qqbot-cmd-input\b([^<>\n]{0,4096})\/?>/gi)) {
         body += esc(value.slice(offset,m.index));
         offset = m.index + m[0].length;
         if (m[1]) {
@@ -88,6 +89,7 @@ function markdown(text, names, renderPhoto) {
             switch (t.type) {
                 case 'space': return '';
                 case 'br': return '<br>';
+                case 'latexInline': case 'latexBlock': return texMarkup(t);
                 case 'hr': return '<hr>';
                 case 'paragraph': return `<p>${inner()}</p>`;
                 case 'heading': return `<h${t.depth}>${inner()}</h${t.depth}>`;
@@ -106,6 +108,7 @@ function markdown(text, names, renderPhoto) {
                 }
                 case 'image': return picture(t,renderPhoto);
                 case 'mediaLabel':
+                    if (t.text==='语音') return ElainaVoice.render(decode(t.href));
                     return /^(?:图片|媒体|media)$/i.test(t.text) ? renderPhoto(decode(t.href)) || '[图片]' : '['+t.text+']';
                 case 'link': {
                     const href = urlForLink(decode(t.href));
@@ -130,6 +133,7 @@ function keyButton(button) {
     const render = button?.render_data || button;
     const label = render?.label || button?.text || render?.visited_label;
     if (typeof label !== 'string') return '';
+    if (!button.action && button.type == null) return control(label,'label');
     const action = button.action || button;
     const style = Number(render.style) === 0 ? 'ec-key-neutral' : '';
     const type = Number(action.type);
@@ -156,27 +160,36 @@ function keyboard(value) {
     }).join('');
 }
 
+function keyboardPreview(labels) {
+    if (labels.startsWith('{') || labels.startsWith('[')) {
+        const structured = keyboard(labels);
+        if (structured) return structured;
+    }
+    // Match the Web panel: double pipes separate rows, single pipes separate buttons.
+    return labels.split(' || ').map(row => keyrow(row.split('|')
+        .map(label => label.trim()).filter(Boolean)
+        .map(label => control(label,'label')).join(''))).join('');
+}
+
 function body(message, text, names, renderPhoto) {
     if (!text && !message.keyboard) return '';
     let board = '', pending = false;
-    // The framework appends a single, flattened label line to the log.
-    // An actual payload, when available, takes precedence over the labels.
+    // Prefer the original actions over the log's label-only preview.
     const footer = text.match(/(?:^|\n)[ \t]*\[keyboard\][ \t]*([^\n]*)\s*$/i);
     if (footer || message.keyboard) {
         const labels = footer?.[1]?.trim() || '';
         if (footer) text = text.slice(0,footer.index).trimEnd();
-        board = keyboard(message.keyboard || message.raw_message) || keyboard(labels);
+        board = keyboard(message.keyboard || message.raw_message);
         if (!board) {
+            board = keyboardPreview(labels);
             pending = !!(message.raw_available && message.date && message.id && !message.raw_message);
-            const keys = labels.split(/\s*\|\s*/).filter(Boolean);
-            for (let i=0; i<keys.length; i+=3) board += keyrow(keys.slice(i,i+3).map(k=>control(k,'label')).join(''));
         }
     }
     let html = '';
     if (text) {
         // Keep ordinary chat and command lines as typed, including indentation.
-        const rich = board || /(?:^|\n) {0,3}(?:#{1,6}\s|>|[-+*]\s|\d+\.\s|---|~~~)|[`*_~]|\]\\?\(|<@!?[\w-]+>|<qqbot-cmd-input\b|https?:\/\/|\n\s*\|?[-:]{3,}\s*\|/i.test(text);
-        if (!rich) html = esc(text);
+        const rich = board || /(?:^|\n) {0,3}(?:#{1,6}\s|>|[-+*]\s|\d+\.\s|---|~~~)|[`*_~]|\]\\?\(|<@!?[^<>\s]+>|<qqbot-cmd-input\b|https?:\/\/|\n\s*\|?[-:]{3,}\s*\|/i.test(text);
+        if (!rich && !hasTex(text) && !text.includes('[语音]/api/media/')) html = esc(text);
         else {
             try {
                 const content = markdown(text,names,renderPhoto);
@@ -190,20 +203,23 @@ function body(message, text, names, renderPhoto) {
 
 // Chat list previews can end halfway through a Markdown image URL.
 function summary(value) {
+    const card=typeof value==='string' && value[0]==='[' && window.ElainaComposer?.preview(value);
+    if (card) return card.summary;
     const forward = typeof value==='string' && value.includes('的聊天记录]') && window.ElainaRecords?.parse(value);
     if (forward) return (forward.prefix?forward.prefix+' ':'')+'['+forward.title+']';
-    return String(value || '')
+    const content = String(value || '')
         .replace(/\r\n?/g,'\n')
         .replace(/(?:^|\n)\[keyboard\].*$/i, s=>s.startsWith('\n')?'':'[按钮]')
-        .replace(/!\[[^\]\n]*\]\\?\([^\n)]*(?:\)\\?|$)/g,'[图片]')
+        .replace(/!\[[^\]\n]*\]\\?\([^\n)]*(?:\\?\)\\?|$)/gm,'[图片]');
+    return texSummary(content)
         .replace(/\[([^\]\n]+)\]\(https?:\/\/[^\n)]*(?:\)|$)/gi,'$1')
         .replace(/(\[(?:图片|媒体|media|语音|视频|文件)\])[ \t]*(?:https?:\/\/|\/api\/media\/)[^\s<>]+/gi,'$1')
         .replace(/<?(https?:\/\/[^\s<>]+)>?/gi,(raw,url)=>imageLink(url)?'[图片]':raw)
         .replace(/<qqbot-cmd-input\b([^<>]*)\/?>/gi, (_,args) =>
             args.match(/\bshow\s*=\s*(['"])(.*?)\1/i)?.[2] || args.match(/\btext\s*=\s*(['"])(.*?)\1/i)?.[2] || '[指令]')
-        .replace(/<@!?([\w-]{1,128})>/g, (_,id)=>'@'+(id.length>12?id.slice(0,5)+'…'+id.slice(-4):id))
+        .replace(/<@!?([^<>\s]{1,128})>/g, (_,id)=>'@'+(id.length>12?id.slice(0,5)+'…'+id.slice(-4):id))
         .replace(/(^|\n)[ \t]*(?:>+[ \t]*|#{1,6}[ \t]+)/g,' ')
         .replace(/(\*\*|__|~~)(.+?)\1/g,'$2').trim();
 }
 
-window.ElainaRich = {body,keyboard,summary,qqImageHost,imageLink};
+window.ElainaRich = {body,keyboard,summary,qqImageHost,imageLink,typeset};

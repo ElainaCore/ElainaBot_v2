@@ -1,7 +1,7 @@
 /* Units follow the 873px-wide reference. Android supplies the system insets. */
 .ec-chat {
     position:absolute; inset:0; display:flex; flex-direction:column; isolation:isolate;
-    color:var(--ink); font-size:0.36rem;
+    background:#f0f0f2; color:#19191b; font-size:0.36rem;
 }
 .ec-chat [hidden], .ec-sheet [hidden] { display:none !important }
 .ec-chat button, .ec-overlay button { cursor:pointer; user-select:none; text-align:center }
@@ -9,16 +9,16 @@
 .ec-chat button:disabled { cursor:default; opacity:1 }
 .ec-toolbar {
     flex:none; display:flex; align-items:center; height:1.22rem;
-    z-index:2; padding-top:0.04rem; box-shadow:0 1px var(--edge);
+    background:#f1f1f1; z-index:2; padding-top:0.04rem;
 }
 .ec-chat .ec-title {
     flex:1; display:flex; min-width:0; align-items:center; padding-top:0.04rem;
-    text-align:left; white-space:nowrap; font-size:0.36rem; font-weight:650;
+    text-align:left; white-space:nowrap; font-size:0.36rem;
 }
 .ec-title span, .ec-todo span, .ec-nick, .ec-members span {
     overflow:hidden; white-space:nowrap; text-overflow:ellipsis;
 }
-.ec-title i { width:0.35rem; height:0.35rem; flex:none; margin-left:0.1rem; color:var(--muted) }
+.ec-title i { width:0.35rem; height:0.35rem; flex:none; margin-left:0.1rem; color:#9a9a9d }
 .ec-toolbar .ec-btn { width:0.84rem; height:100%; padding-left:0.1rem }
 .ec-toolbar .ec-btn:last-child { width:1.23rem; padding-left:0 }
 .ec-btn { display:flex; align-items:center; justify-content:center }
@@ -31,141 +31,175 @@
 }
 .ec-scroll::-webkit-scrollbar { width:0 }
 .ec-todo {
-    position:absolute; inset:0.13rem var(--gutter) auto; height:0.96rem; background:#fffcfe; border-radius:var(--card-radius); z-index:1;
-    display:flex; align-items:center; font-size:0.3rem; box-shadow:0 0.07rem 0.3rem #65336f14,inset 0 0 0 1px var(--edge);
+    position:absolute; inset:0.13rem 0.18rem auto; height:0.96rem; background:white; border-radius:0.26rem; z-index:1;
+    display:flex; align-items:center; font-size:0.3rem; box-shadow:0 0.03rem 0.3rem #00000006;
 }
 .ec-todo button { display:flex; align-items:center; height:100%; text-align:left; min-width:0 }
 .ec-todo button:first-child { flex:1; padding-left:0.26rem }
-.ec-todo button:last-child { width:0.92rem; color:var(--muted); padding-left:0.12rem }
+.ec-todo button:last-child { width:0.92rem; color:#999; padding-left:0.12rem }
 .ec-todo svg { width:0.38rem; height:0.38rem; flex:none }
-.ec-todo button:first-child svg { color:#e45191; margin-right:0.2rem }
+.ec-todo button:first-child svg { color:#daa71b; margin-right:0.2rem }
 .ec-todo:not([hidden]) + .ec-scroll { padding-top:1.05rem }
 .ec-earlier, .ec-notice, .ec-timestamp {
     display:block; padding:0.18rem 0.2rem; width:100%; text-align:center;
-    color:var(--muted); font-size:0.26rem; line-height:0.4rem; overflow-wrap:anywhere;
+    color:#8f8f95; font-size:0.26rem; line-height:0.4rem; overflow-wrap:anywhere;
 }
-.ec-chat .ec-earlier:enabled { color:var(--accent) }
+.ec-chat .ec-earlier:enabled { color:#4b7ea0 }
 .ec-log { display:flex; flex-direction:column; gap:0.38rem }
 .ec-row { display:flex; gap:0.17rem; align-items:flex-start }
 .ec-row > :first-child { flex:none }
 .ec-stack { display:flex; flex-direction:column; align-items:flex-start; min-width:0; max-width:6.12rem }
 .ec-name {
     display:flex; align-items:center; height:0.4rem; max-width:100%; margin:0 0 0.18rem;
-    gap:0.1rem; font-size:0.26rem; line-height:0.34rem; color:#706478;
+    gap:0.1rem; font-size:0.26rem; line-height:0.34rem; color:#8e8e91;
 }
 .ec-role {
-    font-size:0.21rem; font-weight:600; color:#ad376e; background:#ffdaeb; border-radius:0.17rem;
-    padding:0 0.12rem; flex:none;
+    font-size:0.21rem; font-weight:500; color:white; background:#ffc94e; border-radius:0.07rem;
+    padding:0 0.09rem; flex:none;
 }
-.ec-role.ec-admin { background:#e6ddff; color:#6742b4 }
+.ec-role.ec-admin { background:#54b6e8 }
 .ec-bubble {
-    max-width:100%; border-radius:0.29rem; background:#ffffffeb; color:var(--ink);
+    max-width:100%; border-radius:0.23rem; background:white; color:#19191e;
     font-size:0.36rem; line-height:0.5rem; padding:0.2rem; letter-spacing:0.01rem;
     overflow-wrap:anywhere; white-space:pre-wrap; user-select:text; -webkit-user-select:text;
 }
-.ec-bubble:not(.ec-body-image) { box-shadow:var(--card-shadow) }
+.ec-voice {
+    display:flex;align-items:center;gap:.16rem;color:#297fc2;min-height:.58rem;
+    font-size:.29rem;font-weight:500;line-height:1;white-space:nowrap;user-select:none
+}
+.ec-voice:not(:first-child){margin-top:.12rem}
+.ec-voice svg{width:.34rem;height:.34rem;fill:currentColor}
+.ec-voice i{display:flex;align-items:center;gap:.047rem;height:.4rem}
+.ec-voice b{width:.046rem;border-radius:.05rem;background:currentColor}
+.ec-voice span{min-width:.58rem;text-align:right}
+.ec-voice .ec-voice-stop,.ec-voice[aria-pressed=true] .ec-voice-play{display:none}
+.ec-voice[aria-pressed=true] .ec-voice-stop{display:inline}
+.ec-voice[data-state=playing] b{animation:ec-sound .55s ease-in-out infinite alternate}
+.ec-voice[data-state=playing] b:nth-child(even){animation-delay:-.28s}
+.ec-voice[data-state=playing] b:nth-child(3n){animation-delay:-.45s}
+@keyframes ec-sound{from{transform:scaleY(.45)}to{transform:scaleY(1.4)}}
+.ec-voice-missing{color:#757f8e;font-size:.29rem}
 .ec-bubble blockquote {
-    font-size:0.27rem; line-height:0.38rem; color:#685f75; margin:0 0 0.14rem;
-    border-left:0.05rem solid #bea5f3; padding-left:0.15rem;
+    font-size:0.27rem; line-height:0.38rem; color:#777a81; margin:0 0 0.14rem;
+    border-left:0.05rem solid #cbd1db; padding-left:0.15rem;
 }
 .ec-photo { display:block; margin-top:0.12rem; max-width:100% }
 .ec-photo:first-child { margin-top:0 }
-.ec-photo img { display:block; max-width:4.2rem; max-height:4.85rem; border-radius:0.26rem; object-fit:contain }
+.ec-photo img { display:block; max-width:4.2rem; max-height:4.85rem; border-radius:0.19rem; object-fit:contain }
 .ec-photo-prompt {
     display:flex; align-items:center; justify-content:center; gap:0.18rem;
-    min-height:1.04rem; padding:0.2rem 0.34rem; color:var(--accent);
-    background:#faf7ff; border:1px solid #dfd1ff; border-radius:0.28rem;
+    min-height:1.04rem; padding:0.2rem 0.34rem; color:#147eca;
+    background:#eef6ff; border:1px solid #d9ebff; border-radius:0.2rem;
     font-size:0.32rem; line-height:0.44rem; font-weight:500;
 }
 .ec-photo-prompt svg { width:0.45rem; height:0.45rem; flex:none }
-.ec-photo-prompt:active { background:#eee5ff }
+.ec-photo-prompt:active { background:#deefff }
 .ec-photo-prompt:disabled { opacity:.75 }
 .ec-body-image { background:none; padding:0 }
 .ec-mine { flex-direction:row-reverse }
 .ec-mine .ec-stack { align-items:flex-end }
 .ec-mine .ec-bubble:not(.ec-body-image) {
-    position:relative; padding:0.18rem 0.28rem; min-width:0.96rem; text-align:center;
-    border:0.02rem solid transparent; color:#40314f;
-    background:linear-gradient(125deg,#fff1f8,#efe8ff) padding-box,
-        linear-gradient(125deg,#f7bad9,#c3a8fd) border-box;
+    position:relative; padding:0.18rem 0.28rem; border-radius:0.2rem; min-width:0.96rem; text-align:center;
+    border:0.02rem solid transparent; color:#565a62;
+    background:linear-gradient(#fafbfd,#fafbfd) padding-box,
+        linear-gradient(125deg,#a5b5c6,#789dd2 15%,#d9e7ed 36%,#63809c 93%) border-box;
 }
 .ec-mine .ec-bubble:not(.ec-body-image)::before,
 .ec-mine .ec-bubble:not(.ec-body-image)::after {
-    content:'✦'; position:absolute; color:#ab89ef; font-size:0.24rem; line-height:0.26rem;
+    content:'✦'; position:absolute; color:#8badd8; font-size:0.24rem; line-height:0.26rem;
+    text-shadow:0.03rem 0.02rem 0.01rem #c5d6ff,-0.02rem -0.01rem 0.01rem #5c799d;
 }
-.ec-mine .ec-bubble:not(.ec-body-image)::before { top:-0.06rem; right:-0.03rem; color:#f28ab8 }
-.ec-mine .ec-bubble:not(.ec-body-image)::after { bottom:-0.06rem; left:-0.03rem }
+.ec-mine .ec-bubble:not(.ec-body-image)::before { top:-0.1rem; right:-0.06rem }
+.ec-mine .ec-bubble:not(.ec-body-image)::after { bottom:-0.11rem; left:-0.05rem }
 .ec-markdown, .ec-keyboard {
     white-space:normal; overflow-wrap:anywhere; letter-spacing:normal; text-align:left;
 }
-.ec-markdown { line-height:1.52; color:var(--ink); max-width:100% }
+.ec-markdown { line-height:1.52; color:#232732; max-width:100% }
 .ec-markdown :is(p,ul,ol,h1,h2,h3,h4,h5,h6,blockquote,pre,.ec-table) { margin:0 0 0.16rem }
 .ec-markdown :last-child { margin-bottom:0 }
 .ec-markdown p { white-space:pre-wrap }
-.ec-markdown ::selection { background:#e3d4ff }
+.ec-markdown ::selection { background:#cce9ff }
 .ec-markdown h1 { font-size:0.47rem }
 .ec-markdown h2 { font-size:0.42rem }
 .ec-markdown :is(h3,h4,h5,h6) { font-size:0.37rem }
 .ec-markdown strong { font-weight:700; color:#181d27 }
+.ec-tex-text { white-space:pre-wrap; overflow-wrap:anywhere }
+.ec-tex-text b { font-weight:700 }
+.ec-tex-math { display:inline-block; max-width:100%; overflow-x:auto; overflow-y:hidden; vertical-align:middle }
+.ec-tex-math svg { overflow:visible }
+.ec-markdown .md-latex-display { display:block; margin:0.45em 0; text-align:center }
+.ec-markdown .md-latex-error { white-space:pre-wrap }
 .ec-markdown :is(ul,ol) { padding-left:0.49rem }
 .ec-markdown li + li { margin-top:0.08rem }
 .ec-markdown blockquote {
-    border-left:0.055rem solid #bea5f3; padding:0.025rem 0 0.025rem 0.18rem;
-    font-size:0.325rem; line-height:1.62; color:#5f536b;
+    border-left:0.055rem solid #9ccdf2; padding:0.025rem 0 0.025rem 0.18rem;
+    font-size:0.325rem; line-height:1.62; color:#515969;
 }
-.ec-markdown code { background:#f2eef8; border-radius:0.07rem; padding:0.03rem 0.07rem; font:0.3rem/1.55 monospace }
-.ec-markdown pre { white-space:pre; background:#f2eef8; padding:0.15rem; border-radius:0.15rem }
+.ec-markdown code { background:#eaf0f7; border-radius:0.07rem; padding:0.03rem 0.07rem; font:0.3rem/1.55 monospace }
+.ec-markdown pre { white-space:pre; background:#edf1f7; padding:0.15rem; border-radius:0.15rem }
 .ec-markdown pre code { background:none; padding:0 }
 .ec-markdown :is(pre,.ec-table) { max-width:100%; overflow-x:auto }
 .ec-markdown table { border-collapse:collapse; font-size:0.3rem; text-align:left }
 .ec-markdown :is(th,td) { border:1px solid #dde3e9; padding:0.08rem 0.13rem; min-width:1.16rem }
 .ec-markdown th { background:#edf2fa }
 .ec-markdown hr { border:0; height:1px; background:#dce4ef; margin:0.17rem 0 }
-.ec-markdown .ec-photo { max-width:100%; margin:0.08rem auto 0.16rem }
-.ec-markdown .ec-photo:first-child { margin-top:0 }
-.ec-markdown .ec-photo:last-child { margin-bottom:0 }
-.ec-markdown .ec-photo.ec-inline-photo { display:inline-block; vertical-align:middle; margin:0 0.05rem }
+.ec-markdown .ec-photo { display:inline-flex; vertical-align:middle; margin:0.04rem 0 }
 .ec-markdown .ec-photo img { height:auto; max-height:7rem; max-width:100%; background:#edf1f7; font-size:0.28rem }
-.ec-chat .ec-control { color:#6740c4; text-align:inherit; line-height:inherit; max-width:100%; overflow-wrap:anywhere }
+.ec-markdown .ec-photo[data-width] {
+    position:relative; min-height:0; padding:0; overflow:hidden; border-radius:0.14rem;
+}
+.ec-markdown .ec-photo[data-width] img {
+    position:absolute; inset:0; width:100%; height:100%; max-height:none; border-radius:inherit;
+}
+.ec-photo-compact.ec-photo-prompt { gap:0 }
+.ec-photo-compact.ec-photo-prompt svg { max-width:65%; max-height:65% }
+.ec-photo-compact.ec-photo-prompt span, .ec-photo-compact.ec-photo-retry svg { display:none }
+.ec-photo-compact.ec-photo-retry::after { content:'↻'; font-size:0.43rem; line-height:1 }
+.ec-chat .ec-control { color:#147eca; text-align:inherit; line-height:inherit; max-width:100%; overflow-wrap:anywhere }
 .ec-markdown .ec-control { vertical-align:baseline; display:inline; font-weight:500 }
-.ec-markdown .ec-control[data-act=command] { color:#6037c1; background:#ebe2ff; border-radius:0.1rem; padding:0 0.075rem }
+.ec-markdown .ec-control[data-act=command] { color:#067dca; background:#e5f3ff; border-radius:0.1rem; padding:0 0.075rem }
 .ec-keyboard { width:5.48rem; max-width:100%; display:flex; flex-direction:column; gap:0.12rem }
 .ec-keyboard:empty { display:none }
 .ec-bubble > :not(.ec-keyboard) + .ec-keyboard { margin-top:0.24rem }
 .ec-keyrow { display:flex; gap:0.11rem; flex-wrap:wrap }
 .ec-keyrow .ec-control {
-    flex:1 1 1.18rem; min-height:0.78rem; min-width:0; text-align:center; padding:0.09rem 0.04rem;
-    border:1px solid #e1d4ff; border-radius:0.23rem; background:#f6f1ff; color:#6942c7;
+    /* Keep a five-button row together. Long captions wrap inside the button. */
+    flex:1 1 0.96rem; min-height:0.78rem; min-width:0; text-align:center; padding:0.09rem 0.04rem;
+    border:1px solid #b5dfff; border-radius:0.16rem; background:#edf7ff; color:#087bc9;
     font-size:0.293rem; font-weight:500; line-height:1.4;
 }
 .ec-keyrow .ec-key-neutral, .ec-keyrow [data-act=label], .ec-keyrow [data-act=qq-only] {
-    border-color:#e6e0ed; background:#faf8fd; color:#6b5f7c;
+    border-color:#d9e3ef; background:#f6f8fc; color:#526a88;
 }
-.ec-keyrow .ec-control:active { background:#eadfff; opacity:1 }
+.ec-keyrow .ec-control:active { background:#d5edff; opacity:1 }
 .ec-float {
     position:absolute; right:0.25rem; bottom:0.22rem; font-size:0.27rem; border-radius:0.46rem;
-    color:var(--accent); padding:0.18rem 0.29rem; background:white; box-shadow:0 0.03rem 0.16rem #5c33791c;
+    color:#149dec; padding:0.18rem 0.29rem; background:white; box-shadow:0 0.03rem 0.16rem #0001;
 }
-.ec-compose {
-    flex:none; background:linear-gradient(#ffffffcf,#f5f6ff); padding-top:0.13rem;
-    border-radius:var(--card-radius) var(--card-radius) 0 0; box-shadow:0 -0.05rem 0.24rem #5e39770a;
-}
+.ec-compose { flex:none; background:#f7f7f8; padding-top:0.13rem }
 .ec-compose-line { display:flex; align-items:flex-end; gap:0.25rem; padding:0 0.35rem }
-.ec-compose-line textarea {
-    flex:1; min-width:0; resize:none; line-height:0.48rem; padding:0.21rem;
-    min-height:0.9rem; height:0.9rem; max-height:2.82rem; border-radius:var(--card-radius);
-    outline:0; background:#fff; caret-color:var(--accent); box-shadow:inset 0 0 0 1px var(--edge);
+.ec-draft {
+    flex:1; min-width:0; line-height:0.48rem; padding:0.21rem;
+    min-height:0.9rem; max-height:2.82rem; border-radius:0.27rem;
+    white-space:pre-wrap; overflow-wrap:anywhere; overflow-y:auto; overscroll-behavior:contain;
+    /* Keep the editable scroller out of the toolbar's WebView drawing layer. */
+    transform:translateZ(0);
+    outline:0; background:#fff; caret-color:#0da4f1;
     user-select:text; -webkit-user-select:text;
 }
-.ec-compose-line textarea:focus { box-shadow:inset 0 0 0 1px #c9b4fa }
-.ec-chat .ec-send {
-    width:1.58rem; height:0.9rem; font-size:0.3rem; background:var(--primary);
-    color:#fff; border-radius:var(--card-radius); flex:none; font-weight:600;
+.ec-draft-mention {
+    display:inline-block; vertical-align:top; max-width:100%; white-space:nowrap;
+    overflow:hidden; text-overflow:ellipsis; padding:0 0.09rem; border-radius:0.11rem;
+    font-size:0.33rem; color:#096cae; background:#e3f3ff;
 }
-.ec-chat .ec-send:disabled { color:#836baf; background:#ece4fb }
+.ec-chat .ec-send {
+    width:1.58rem; height:0.9rem; font-size:0.3rem; background:#0ba2f6;
+    color:#fff; border-radius:0.28rem; flex:none;
+}
+.ec-chat .ec-send:disabled { color:#c3e8ff; background:#80cafb }
 .ec-tools { display:flex; height:1.02rem; padding-top:0.06rem }
-.ec-tools .ec-btn { flex:1; color:#493f55 }
-.ec-tools .ec-btn[aria-pressed=true] { color:var(--accent) }
+.ec-tools .ec-btn { flex:1; color:#19191b }
+.ec-tools .ec-btn[aria-pressed=true] { color:#0c9dee }
 .ec-extra {
     display:grid; grid-template-columns:repeat(8,1fr); padding:0.22rem;
     border-top:1px solid #e3e4e6; max-height:34vh; overflow:auto;
@@ -173,34 +207,28 @@
 .ec-extra button { min-width:0; height:0.9rem; font-size:0.47rem }
 .ec-extra.ec-faces { grid-template-columns:repeat(4,1fr) }
 .ec-extra.ec-faces button { font-size:0.3rem }
-.ec-extra.ec-attachments { grid-template-columns:repeat(4,1fr); padding:0.33rem 0 }
-.ec-extra.ec-attachments button { font-size:0.25rem; height:auto; color:#525458 }
-.ec-extra.ec-attachments svg {
-    height:1.18rem; width:1.18rem; margin:0 auto 0.13rem; color:var(--accent);
-    padding:0.26rem; background:white; border-radius:var(--card-radius); box-shadow:var(--card-shadow);
-}
 .ec-overlay { background:transparent !important }
 .ec-shade {
-    position:absolute; inset:0; background:#21143161; display:flex; flex-direction:column;
-    justify-content:flex-end; align-items:stretch; color:var(--ink);
+    position:absolute; inset:0; background:#0006; display:flex; flex-direction:column;
+    justify-content:flex-end; align-items:stretch; color:#19191b;
 }
 .ec-sheet {
-    border-radius:0.42rem 0.42rem 0 0; background:linear-gradient(135deg,#fff4fa,#f5f3fc 60%,#f5f6ff); max-height:85%;
+    border-radius:0.34rem 0.34rem 0 0; background:#f7f7fa; max-height:85%;
     overflow:auto; padding:0 0.3rem 0.26rem; font-size:0.33rem; line-height:0.48rem;
 }
 .ec-sheet h3 { margin:0.35rem 0; font-size:0.36rem; font-weight:600; text-align:center }
 .ec-sheet p { margin:0.19rem 0; overflow-wrap:anywhere; white-space:pre-wrap }
 .ec-sheet button {
-    display:block; width:100%; border-radius:0.27rem; background:white; box-shadow:var(--card-shadow);
-    color:var(--ink); padding:0.25rem; margin-top:0.2rem; font-size:0.34rem;
+    display:block; width:100%; border-radius:0.23rem; background:white;
+    color:#17171a; padding:0.25rem; margin-top:0.2rem; font-size:0.34rem;
 }
-.ec-sheet button.ec-primary { background:var(--primary); color:#fff }
+.ec-sheet button.ec-primary { background:#0da4f1; color:#fff }
 .ec-meta {
     display:flex; flex-direction:column; gap:0.15rem; padding:0.29rem; border-radius:0.25rem;
     background:white; margin-bottom:0.24rem; font-size:0.3rem;
 }
 .ec-meta > div { display:flex; justify-content:space-between; gap:0.3rem }
-.ec-meta span:first-child { flex:none; color:var(--muted) }
+.ec-meta span:first-child { flex:none; color:#85868a }
 .ec-meta span:last-child { text-align:right; overflow-wrap:anywhere; user-select:text; -webkit-user-select:text }
 .ec-sheet h3 { overflow-wrap:anywhere }
 .ec-sheet .ec-caption, .ec-result { font-size:0.28rem; color:#69748a }
@@ -217,7 +245,7 @@
     display:flex; align-items:center; gap:0.14rem; padding:0.19rem 0.25rem;
     border-radius:0.2rem; background:white; margin-top:0.17rem; font-size:0.3rem;
 }
-.ec-field input, .ec-field select { flex:1; text-align:right; min-width:0; height:0.6rem; color:var(--accent) }
+.ec-field input, .ec-field select { flex:1; text-align:right; min-width:0; height:0.6rem; color:#078ee5 }
 .ec-field select { font:inherit; border:0; background:white }
 .ec-sheet .ec-member-search, .ec-sheet .ec-message-text {
     display:block; width:100%; padding:0.2rem 0.25rem; background:white; font-size:0.32rem;
@@ -225,10 +253,9 @@
 }
 .ec-members button { display:flex; gap:0.2rem; align-items:center; padding:0.18rem 0.24rem; margin-top:0.08rem; text-align:left }
 .ec-members small { font-size:0.25rem; color:#768295 }
-.ec-quote { display:flex; align-items:center; margin:0 0.35rem 0.1rem; padding-left:0.2rem; border-left:0.05rem solid #bea5f3; color:#685f75; font-size:0.28rem }
+.ec-quote { display:flex; align-items:center; margin:0 0.35rem 0.1rem; padding-left:0.2rem; border-left:0.05rem solid #b9c4d5; color:#758195; font-size:0.28rem }
 .ec-quote .cut { flex:1 }
 .ec-quote button { width:0.72rem; height:0.68rem; padding:0.13rem }
-.ec-attachments { row-gap:0.25rem }
 .ec-preview {
     position:absolute; inset:0; background:#000; display:flex; align-items:center; justify-content:center;
 }

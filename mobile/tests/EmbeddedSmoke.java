@@ -25,7 +25,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 
-/** Exercise the real activity, native view hierarchy and both renderers offscreen. */
+/** Exercise the real activity and both renderers, normally offscreen. */
 final class EmbeddedSmoke {
     private final Instrumentation runner;
     private MainActivity activity;
@@ -50,14 +50,20 @@ final class EmbeddedSmoke {
                 (Application)ctx.getApplicationContext(),intent,info,"Embedded",null,null,null);
         activity.setTheme(info.theme);
         runner.callActivityOnCreate(activity,null);
+        bind(activity);
+        layout();
+    }
+
+    void bind(MainActivity target) {
+        activity = target;
         ViewGroup content = activity.findViewById(android.R.id.content);
         root = (FrameLayout)content.getChildAt(0);
         shell = (WebView)root.getChildAt(0);
         shell.getSettings().setBlockNetworkImage(true);
-        layout();
     }
 
     private void layout() {
+        if (root.isAttachedToWindow()) return;
         float density = root.getResources().getDisplayMetrics().density;
         int w = Math.round(360*density), h = Math.round(height*density);
         root.measure(View.MeasureSpec.makeMeasureSpec(w,View.MeasureSpec.EXACTLY),
@@ -237,6 +243,52 @@ final class EmbeddedSmoke {
             return null;
         });
     }
+    // Hold just the chosen write inside the test WebView. No real install or save is sent.
+    private void holdWrite(String endpoint) throws Exception {
+        eval(panel,"(()=>{const original=window.fetch;window.writeCount=0;window.fetch=(url,options)=>{"
+                +"if(!url.endsWith("+JSONObject.quote(endpoint)+"))return original(url,options);"
+                +"window.writeCount++;return new Promise(resolve=>{window.endWrite=success=>{"
+                +"window.endWrite=null;resolve(new Response(JSON.stringify({success,message:success?'测试完成':'测试失败'})))}})}})()");
+    }
+    private void startUpdate() throws Exception {
+        click(panel,"[data-tab='4']");
+        click(panel,".mk-item");
+        expect(panel,"Update offered","document.querySelector('[data-install]')?.textContent==='更新'");
+        click(panel,"[data-install]");
+        click(panel,".shade [data-ok]");
+        expect(panel,"Update waiting","typeof window.endWrite==='function' && document.querySelector('[data-install]').disabled");
+    }
+    private void marketExit(boolean screenshots) throws Exception {
+        mount("market");
+        expect(panel,"Market ready","document.querySelector('.mk-item')");
+        holdWrite("/api/market/install");
+        startUpdate();
+        runner.runOnMainSync(activity::onBackPressed);
+        expect(panel,"Back during update returns immediately to list","!document.querySelector('.mk-detail') && document.querySelector('.mk-root').offsetHeight");
+        expect(panel,"List shows pending update","document.querySelector('.mk-item .mk-action')?.textContent==='更新中…'");
+        if (screenshots) capture("market-updating");
+        eval(panel,"document.querySelector('.mk-item').click()");
+        expect(panel,"No duplicate update","writeCount===1 && !document.querySelector('.mk-detail') && !document.querySelector('.shade')");
+        click(panel,"[data-tab='2']");
+        click(panel,".mk-item");
+        expect(panel,"Unrelated detail","document.querySelector('.mk-name')?.textContent.includes('image_hosting')");
+        eval(panel,"endWrite(true)");
+        expect(panel,"Update completed","document.querySelector('#notice').textContent.includes('测试完成')");
+        click(panel,"[data-read]");
+        expect(panel,"Late update did not pop the detail","document.querySelector('.mk-doc')");
+        click(shell,".panel-bar [data-panel=back]");
+        expect(panel,"Reader closed","!document.querySelector('.mk-doc')");
+        click(panel,".page:last-child header button");
+        startUpdate();
+        click(shell,".panel-bar [data-panel=back]");
+        expect(panel,"Toolbar back works during update","!document.querySelector('.mk-detail')");
+        eval(panel,"endWrite(false)");
+        expect(panel,"Failure unlocks retry","document.querySelector('.mk-action')?.textContent==='可更新' && document.querySelector('#notice').textContent.includes('测试失败')");
+        startUpdate();
+        click(shell,".nav [data-idx='3']");
+        returned("document.querySelector('#feed [data-kind=module].selected')");
+    }
+
     private void editInPlace(boolean screenshots) throws Exception {
         mount("plugins");
         expect(panel,"Mobile manager","document.querySelector('.pm-root .pm-item')");
@@ -254,6 +306,27 @@ final class EmbeddedSmoke {
         click(shell,".panel-bar [data-panel=back]");
         click(panel,".shade [data-ok]");
         expect(panel,"Back only one level","!document.querySelector('.pm-editor') && document.querySelector('.pm-detail')");
+        holdWrite("/api/config-file/save");
+        click(panel,".pm-detail [data-pm=edit]");
+        click(panel,".pm-editor input[type=checkbox]");
+        click(panel,".pm-editor [data-pm=save]");
+        click(panel,".shade [data-ok]");
+        expect(panel,"Save waiting","typeof window.endWrite==='function'");
+        click(shell,".nav [data-idx='2']");
+        expect(panel,"Offer to leave during save","document.querySelector('.shade [data-ok]')?.textContent==='离开'");
+        click(panel,".shade button:first-child");
+        expect(panel,"Keep waiting for editor save","document.querySelector('.pm-editor [data-pm=save]').disabled && !document.querySelector('.shade')");
+        runner.runOnMainSync(activity::onBackPressed);
+        click(panel,".shade [data-ok]");
+        expect(panel,"Leave stalled save","!document.querySelector('.pm-editor') && document.querySelector('.pm-detail')");
+        click(panel,".pm-detail [data-pm=edit]");
+        click(panel,".pm-editor input[type=checkbox]");
+        click(shell,".panel-bar [data-panel=back]");
+        expect(panel,"New editor has its own prompt","document.querySelector('.shade [data-ok]')?.textContent==='放弃'");
+        eval(panel,"endWrite(true)");
+        expect(panel,"Late save preserves newer prompt","document.querySelector('.shade [data-ok]')?.textContent==='放弃' && document.querySelector('.pm-editor')");
+        click(panel,".shade [data-ok]");
+        expect(panel,"Second editor closed","!document.querySelector('.pm-editor')");
         click(shell,".panel-bar [data-panel=back]");
         expect(panel,"Manager list restored","!document.querySelector('.pm-detail')");
         click(shell,".panel-bar [data-panel=back]");
@@ -321,6 +394,42 @@ final class EmbeddedSmoke {
             Thread.sleep(action==MotionEvent.ACTION_DOWN ? 620 : 150);
         }
     }
+    private void swipeDialog(String key) throws Exception {
+        String selector = ".dialog-row[data-key='"+key+"']";
+        JSONArray rect = new JSONArray(eval(shell,"(()=>{const r=document.querySelector("+JSONObject.quote(selector)+").getBoundingClientRect();"
+                +"return [r.width*devicePixelRatio,(r.top+r.height/2)*devicePixelRatio]})()"));
+        long down = SystemClock.uptimeMillis();
+        for (int i=0;i<=9;i++) {
+            int action = i==0 ? MotionEvent.ACTION_DOWN : i==9 ? MotionEvent.ACTION_UP : MotionEvent.ACTION_MOVE;
+            float x = (float)(rect.getDouble(0)*(.8-.06*Math.min(i,8)));
+            ui(() -> {
+                MotionEvent event = MotionEvent.obtain(down,SystemClock.uptimeMillis(),action,x,(float)rect.getDouble(1),0);
+                event.setSource(android.view.InputDevice.SOURCE_TOUCHSCREEN);
+                try { root.dispatchTouchEvent(event); } finally { event.recycle(); }
+                return null;
+            });
+            Thread.sleep(24);
+        }
+        expect(shell,"Swipe reveals a tappable pin action without opening chat",
+                "(()=>{const b=document.querySelector("+JSONObject.quote(selector)+").nextElementSibling,r=b.getBoundingClientRect();"
+                +"return !document.querySelector('#pages .layer') && r.right<=document.documentElement.clientWidth+1"
+                +" && r.width>=48 && b===document.elementFromPoint(r.left+r.width/2,r.top+r.height/2)})()");
+    }
+    private void pinDialogs(boolean screenshots) throws Exception {
+        String first = "document.querySelector('#feed .dialog-row').dataset.key";
+        swipeDialog("group.G1000012");
+        click(shell,".dialog-pin[data-key='group.G1000012']");
+        expect(shell,"Pinned group precedes the latest chat",first+"==='group.G1000012' && document.querySelector('.is-pinned .dialog-pin-mark')");
+        swipeDialog("group.G1000013");
+        if (screenshots) capture("message-pin");
+        runner.runOnMainSync(activity::onBackPressed);
+        expect(shell,"Back closes the swipe action","[...document.querySelectorAll('.dialog-swipe')].every(el=>el.scrollLeft===0)");
+        hold(".dialog-row.is-pinned");
+        expect(shell,"Hold offers unpin without entering chat","!document.querySelector('.ec-chat')"
+                +" && document.querySelector('.sheet [data-option=\"2\"]')?.textContent==='取消置顶'");
+        click(shell,".sheet [data-option='2']");
+        expect(shell,"Unpin restores time order",first+"==='group.G1000010' && !document.querySelector('.is-pinned')");
+    }
     private void holdAvatar() throws Exception {
         // This detached WebView can have a new DOM before the native touch surface has laid it out.
         expect(shell,"Avatar is exposed at the touch point",
@@ -337,6 +446,66 @@ final class EmbeddedSmoke {
                 +"return r.bottom<=document.querySelector('#shell').getBoundingClientRect().bottom && "
                 +"b.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2))})");
     }
+    private void voiceMessages(boolean screenshots) throws Exception {
+        click(shell,"#feed .dialog-row[data-key='group.G1000017']");
+        expect(shell,"Three voice attachments, no media paths","document.querySelectorAll('.ec-log .ec-voice').length===3"
+                +" && document.querySelector('.ec-log').textContent.includes('手机录音')"
+                +" && !document.querySelector('.ec-log').textContent.includes('/api/media/')");
+        String wav=".ec-voice[data-voice*='aaaa']", silk=".ec-voice[data-voice*='bbbb']";
+        click(shell,wav);
+        expect(shell,"Android plays original recording with SILK extension","document.querySelector(\""+wav+"\").dataset.state==='playing'");
+        if (screenshots) capture("voice-playing");
+        click(shell,silk);
+        expect(shell,"Offline SILK decoding and playback","document.querySelector(\""+silk+"\").dataset.state==='playing'"
+                +" && document.querySelector(\""+wav+"\").dataset.state==='idle'");
+        click(shell,silk);
+        expect(shell,"Tap to stop","!document.querySelector('.ec-voice[aria-pressed=true]')");
+        click(shell,silk);
+        expect(shell,"Replay encoded voice","document.querySelector(\""+silk+"\").dataset.state==='playing'");
+        expect(shell,"Voice finishes by itself","document.querySelector(\""+silk+"\").dataset.state==='idle'");
+        click(shell,".ec-voice[data-voice*='cccc']");
+        expect(shell,"Expired attachment can retry","document.querySelector('.ec-voice[data-state=error]')");
+        click(shell,wav);
+        expect(shell,"Recording replays","document.querySelector(\""+wav+"\").dataset.state==='playing'");
+        eval(shell,"window.previousVoice=document.querySelector(\""+wav+"\")");
+        runner.runOnMainSync(activity::onBackPressed);
+        expect(shell,"Back stops audio","!document.querySelector('.ec-chat') && previousVoice.dataset.state==='idle'");
+        // Replace only the OS sound recorder with the silent fixture. The picker token,
+        // multipart upload, local playback, history polling and reopened chat are real.
+        SiteClient client=new SiteClient(runner.getTargetContext());
+        String site=new JSONObject(client.call("sites","{}")).getJSONObject("data").getString("active");
+        File sample=new File(activity.getCacheDir(),"recorder.wav");
+        try (FileOutputStream out=new FileOutputStream(sample)) {
+            out.write(client.voice(site,"/api/media/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.silk"));
+        }
+        String selection=new JSONObject().put("name","recorder.wav").put("mime","audio/wav")
+                .put("token",MediaPicker.issue(android.net.Uri.fromFile(sample))).toString();
+        String conversation="#feed .dialog-row[data-key='group.G1000017']";
+        click(shell,conversation);
+        expect(shell,"Recording chat ready","document.querySelectorAll('.ec-log .ec-voice').length===3");
+        eval(shell,"window.realPicker=App.pickMedia;App.pickMedia=async kind=>kind==='record'?("+selection+"):null");
+        click(shell,".ec-tools [data-act=audio]");
+        click(shell,".ec-sheet [data-source=record]");
+        click(shell,".ec-sheet .ec-primary");
+        eval(shell,"App.pickMedia=realPicker");
+        String last=".ec-log .ec-row:last-child .ec-voice";
+        expect(shell,"Recording pending history","document.querySelector('.ec-log [data-delivery]')?.textContent==='已发送'"
+                +" && document.querySelector('"+last+"')?.dataset.recording");
+        click(shell,last);
+        expect(shell,"Play recording immediately","document.querySelector('"+last+"').dataset.state==='playing'");
+        expect(shell,"History reconciled one playable message","!document.querySelector('.ec-log [data-delivery]')"
+                +" && document.querySelectorAll('.ec-log .ec-voice').length===4 && document.querySelector('"+last+"')?.dataset.voice.endsWith('.silk')");
+        runner.runOnMainSync(activity::onBackPressed);
+        expect(shell,"Close after sending","!document.querySelector('.ec-chat')");
+        click(shell,conversation);
+        expect(shell,"Reopened recording has a station source","document.querySelector('"+last+"')?.dataset.recording===''"
+                +" && document.querySelector('"+last+"')?.dataset.voice.endsWith('.silk')");
+        click(shell,last);
+        expect(shell,"Reopened recording plays","document.querySelector('"+last+"').dataset.state==='playing'");
+        runner.runOnMainSync(activity::onBackPressed);
+        expect(shell,"Recording chat closed","!document.querySelector('.ec-chat')");
+    }
+
     private void holdReceivedMessage(boolean screenshots) throws Exception {
         click(shell,".nav [data-idx='0']");
         click(shell,"#feed .dialog-row[data-key='group.G1000010']");
@@ -438,6 +607,59 @@ final class EmbeddedSmoke {
                 "App.bot?.appid==='100001' && "+page+"==='1 / 1' && "+count+"<50 && "+count+">0");
     }
 
+    // Only this optional phase uses an actual task with Android's status bar.
+    int runStatusBar(boolean screenshots, StringBuilder measurements) throws Exception {
+        try {
+            Intent intent = new Intent(runner.getTargetContext(), MainActivity.class)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS);
+            runner.startActivitySync(intent);
+            until("Attached window with system insets", () -> ui(() ->
+                    shell.isAttachedToWindow() && shell.getRootWindowInsets()!=null && shell.getWidth()>0));
+            String group = "#feed .dialog-row[data-key='group.G1000010']";
+            expect(shell,"Loopback message list", "document.querySelector("+JSONObject.quote(group)+")"
+                    +" && document.querySelector('#home .top-face .face') && document.querySelector('#feed .msg-search')");
+            int y = windowTop();
+            JSONArray geometry = new JSONArray(eval(shell,"(()=>{const top=s=>document.querySelector(s).getBoundingClientRect().top;"
+                    +"return [parseFloat(getComputedStyle(document.documentElement).fontSize),devicePixelRatio,"
+                    +"top('#home .top'),top('#home .top-face .face'),top('#feed .msg-search')]})()"));
+            double rem = geometry.getDouble(0), scale = geometry.getDouble(1);
+            double bar = geometry.getDouble(2), face = geometry.getDouble(3), search = geometry.getDouble(4);
+            // 1.10rem header, 0.76rem centered avatar and 0.24rem search margin.
+            if (Math.abs(bar)>1 || Math.abs(face-0.17*rem)>1.5 || Math.abs(search-1.34*rem)>1.5)
+                throw new AssertionError("Unexpected message geometry [rem,scale,bar,face,search] "+geometry);
+            checks++;
+            measurements.append(" statusBarPx=").append(y).append(" webViewY=").append(y)
+                    .append(" toolbarY=").append(y+Math.round(bar*scale))
+                    .append(" avatarY=").append(y+Math.round(face*scale))
+                    .append(" searchY=").append(y+Math.round(search*scale));
+            if (screenshots) capture("window-messages");
+            click(shell,group);
+            expect(shell,"Group toolbar at the content origin",
+                    "Math.abs(document.querySelector('.ec-toolbar')?.getBoundingClientRect().top)<=1");
+            double chat = Double.parseDouble(eval(shell,"document.querySelector('.ec-toolbar').getBoundingClientRect().top"));
+            measurements.append(" chatToolbarY=").append(windowTop()+Math.round(chat*scale));
+            return checks;
+        } finally {
+            if (activity!=null) {
+                runner.runOnMainSync(activity::finishAndRemoveTask);
+                runner.waitForIdleSync();
+            }
+        }
+    }
+
+    private int windowTop() throws Exception {
+        int y = ui(() -> {
+            int[] location = new int[2];
+            shell.getLocationInWindow(location);
+            int status = shell.getRootWindowInsets().getSystemWindowInsetTop();
+            if (status<=0 || location[1]!=status)
+                throw new AssertionError("Status bar="+status+"px, WebView Y="+location[1]+"px");
+            return location[1];
+        });
+        checks++;
+        return y;
+    }
+
     int run(boolean screenshots) throws Exception {
         try {
             ui(() -> {create(); return null;});
@@ -481,6 +703,7 @@ final class EmbeddedSmoke {
             returned("document.querySelector('#feed [data-kind=module].selected')");
             if (screenshots) capture("catalog");
             editInPlace(screenshots);
+            marketExit(screenshots);
             open("module-test","MODULE");
             click(shell,".nav [data-idx='0']");
             returned("document.querySelector('#feed .dialog-row') && App.bot.appid==='100001'");
@@ -488,6 +711,7 @@ final class EmbeddedSmoke {
             if (screenshots) capture("bot-picker");
             runner.runOnMainSync(activity::onBackPressed);
             expect(shell,"Dismiss picker without switching", "!document.querySelector('#pages .layer') && App.bot.appid==='100001'");
+            pinDialogs(screenshots);
             statistics(screenshots);
             click(shell,".nav [data-idx='2']");
             click(shell,".shortcuts [data-do=notices]");
@@ -499,6 +723,7 @@ final class EmbeddedSmoke {
             click(shell,"#pages .layer [data-do=back]");
             contactPages(screenshots);
             holdReceivedMessage(screenshots);
+            voiceMessages(screenshots);
             return checks;
         } finally {
             if (activity!=null) ui(() -> {runner.callActivityOnDestroy(activity);return null;});

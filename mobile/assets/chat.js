@@ -18,8 +18,7 @@
     function icon(key) {
         return `<svg aria-hidden="true" viewBox="0 0 48 48" stroke="currentColor" fill="none" stroke-linejoin="round" stroke-linecap="round" stroke-width="3.4">${art[key]}</svg>`;
     }
-    const actions = {audio:'语音', image:'相册', camera:'拍照', faces:'颜文字', emoji:'表情', plus:'更多', file:'文件'};
-    const tools = ['audio', 'image', 'camera', 'faces', 'emoji', 'plus'];
+    const actions = {audio:'语音', image:'相册', camera:'拍照', faces:'颜文字', emoji:'表情'};
     const emoji = '😀 😄 🥰 😍 🤩 😘 🤗 🤔 🤭 🫣 😊 😋 😎 😴 🥹 😭 😂 🤣 😅 😌 😮 😳 😱 😡 🤯 🥺 😉 😇 🫶 👋 👍 👏 🙏 ✌️ 💪 ✨ 🎉 🌹 ❤️ 💕 🍀 🌙 ☀️ 🐱 🐶 🐧 🦊 🎂'.split(' ');
     const faces = ['(｡･ω･｡)', '(≧▽≦)', '(*^▽^*)', '(´▽｀)', '╰(°▽°)╯', '(๑•̀ㅂ•́)و✧', '(=^･ω･^=)', '(￣▽￣)', '(´･ω･｀)', '(╥﹏╥)', '꒰ᐢ. .ᐢ꒱', 'Σ( ° △ °)', '(づ￣ ³￣)づ', '(⊙o⊙)', '( •̀ ω •́ )✧', '(-_-)zzz'];
 
@@ -39,59 +38,66 @@
     // Same exception as the Web panel. Other accelerated COS buckets still need a tap.
     const qqUpload = 'qqbot-file-upload-1251316161.cos.accelerate.myqcloud.com';
     const photoPrompt = text => `${icon('image')}<span>${text}</span>`;
-    function photoStyle(w,h) {
-        const width = Math.min(w / 45, 5.48, 7 * w / h);
-        return `width:${width.toFixed(3)}rem;aspect-ratio:auto ${w}/${h}`;
-    }
     function renderPhoto(value,label='图片',w=0,h=0) {
         const src = imageURL(value);
         if (!src) return '';
         const {esc} = App;
         const host = new URL(src).hostname;
+        // Size the button once so loading, retrying and previewing share the same footprint.
+        const size = w && h ? ` data-width="${w}" data-height="${h}" style="width:min(${w}px,5.48rem,${7*w/h}rem);aspect-ratio:${w}/${h}"` : '';
+        const cls = size && (w<112 || h<40) ? 'ec-photo ec-photo-compact' : 'ec-photo';
         if (host.endsWith('.myqcloud.com') && host!==qqUpload) {
             // No src attribute or Image object until this particular placeholder is tapped.
-            const size = w && h ? ` data-width="${w}" data-height="${h}"` : '';
-            return `<button type="button" class="ec-photo ec-photo-prompt" data-act="load-photo" data-image-src="${esc(src)}" data-alt="${esc(label)}"${size}>${photoPrompt('点击查看')}</button>`;
+            return `<button type="button" class="${cls} ec-photo-prompt" aria-label="点击查看：${esc(label)}" data-act="load-photo" data-image-src="${esc(src)}" data-alt="${esc(label)}"${size}>${photoPrompt('点击查看')}</button>`;
         }
-        const size = w && h ? ` style="${photoStyle(w,h)}" width="${w}" height="${h}"` : '';
-        const small = w && h && Math.max(w,h)<=80;
-        return `<button type="button" class="ec-photo${small?' ec-inline-photo':''}" aria-label="查看图片" data-act="photo" data-image-src="${esc(value)}"><img loading="lazy" referrerpolicy="no-referrer" src="${esc(src)}" alt="${esc(label)}"${size}></button>`;
+        const dimensions = size ? ` width="${w}" height="${h}"` : '';
+        return `<button type="button" class="${cls}" aria-label="查看图片" data-act="photo" data-image-src="${esc(value)}"${size}><img loading="lazy" referrerpolicy="no-referrer" src="${esc(src)}" alt="${esc(label)}"${dimensions}></button>`;
+    }
+    function showPhotoRetry(button) {
+        button.dataset.act = 'load-photo';
+        button.classList.add('ec-photo-prompt','ec-photo-retry');
+        button.setAttribute('aria-label','加载失败，点击重试');
+        button.innerHTML = photoPrompt('加载失败，点击重试');
+        button.disabled = false;
     }
     function loadPhoto(button) {
         const src = imageURL(button.dataset.imageSrc);
         if (!src || button.disabled) return;
         const w = Number(button.dataset.width), h = Number(button.dataset.height);
-        const caption = button.querySelector('span');
         button.disabled = true;
-        caption.textContent = '正在加载…';
+        button.classList.remove('ec-photo-retry');
+        button.setAttribute('aria-label','正在加载图片');
+        button.querySelector('span').textContent = '正在加载…';
         const img = new Image();
         img.referrerPolicy = 'no-referrer';
         img.alt = button.dataset.alt;
         if (w && h) {
             img.width = w;
             img.height = h;
-            img.style.cssText = photoStyle(w,h);
         }
         img.onload = () => {
             button.disabled = false;
             button.dataset.act = 'photo';
             button.setAttribute('aria-label','查看图片');
             button.classList.remove('ec-photo-prompt');
-            if (w && h && Math.max(w,h)<=80) button.classList.add('ec-inline-photo');
             button.replaceChildren(img);
         };
-        img.onerror = () => {
-            caption.textContent = '加载失败，点击重试';
-            button.disabled = false;
-        };
+        img.onerror = () => showPhotoRetry(button);
         img.src = src;
     }
 
     function messageBody(message, names) {
         const {esc} = App;
-        const raw = String(message.content || '').replace(/\r\n?/g,'\n');
+        let raw = String(message.content || '').replace(/\r\n?/g,'\n');
         const record = ElainaRecords.parse(raw);
         if (record) return ElainaRecords.card(record);
+        // The station stores the original recording under a .silk filename, with an optional caption.
+        const voice = raw.match(/(?:\[(?:语音|音频)\])+\s*(?:<?((?:https?:\/\/|\/api\/media\/)[^\s<>]+)>?)?\s*$/i);
+        let sound = '';
+        if (voice && (voice[1] || message.recording || message.voiceUrl || raw.trim()==='[语音]')) {
+            sound=ElainaVoice.render(voice[1] || message.voiceUrl,message.recording);
+            raw=raw.slice(0,voice.index).trimEnd();
+        }
         // Single attachments use a borderless bubble. Rich text handles inline and multiple images.
         const match = raw.match(/(?:<((?:https?:\/\/|\/api\/media\/)[^<>\s]+)>|(?:\[(?:图片|媒体|media)\])+\s*((?:https?:\/\/|\/api\/media\/)[^\s<>]+))\s*$/i);
         let text = raw, photo = '';
@@ -102,13 +108,15 @@
             photo = renderPhoto(url.replace(/&amp;/gi,'&'));
             if (photo || tagged) text = match ? raw.slice(0,match.index).trimEnd() : '';
         }
-        text = text.replace(/(\[(?:视频|语音|文件)\])\s*(?:https?:\/\/|\/api\/media\/)\S+$/i, '$1');
+        text = text.replace(/(\[(?:视频|文件)\])\s*(?:https?:\/\/|\/api\/media\/)\S+$/i, '$1');
         const ref = message.reference;
         const quote = ref && ref.text ? `<blockquote>${esc(ref.author || '引用消息')}　${esc(window.ElainaRich?.summary(ref.text) || ref.text)}</blockquote>` : '';
-        const content = window.ElainaRich ? ElainaRich.body(message,text,names,renderPhoto) : esc(text);
+        const card = message.is_self && ElainaComposer.preview(text);
+        const content = message.sendType==='text' ? esc(text) :
+            card?.html || (window.ElainaRich ? ElainaRich.body(message,text,names,renderPhoto) : esc(text));
         if (message.preview && /^[a-zA-Z0-9+/=]+$/.test(message.preview))
             photo = `<button class="ec-photo" data-act="photo" aria-label="查看图片"><img alt="图片" src="data:image/jpeg;base64,${message.preview}"></button>`;
-        const body = quote + content + (photo || (match?.[2] ? '[图片]' : ''));
+        const body = quote + content + (photo || (match?.[2] ? '[图片]' : '')) + sound;
         return `<div class="ec-bubble${photo && !text && !quote ? ' ec-body-image' : ''}">${body || '[消息]'}</div>`;
     }
 
@@ -148,7 +156,7 @@
 
     function mediaType(kind, {name, mime = ''}) {
         if (kind === 'audio' || kind === 'record' || mime.startsWith('audio/')) return 3;
-        if (mime.startsWith('video/')) return 2;
+        if (kind === 'video' || mime.startsWith('video/')) return 2;
         if (kind === 'image' || kind === 'camera' || mime.startsWith('image/')) return 1;
         if (/\.(?:wav|aac|m4a|mp3|silk|amr|ogg|opus|flac)$/i.test(name)) return 3;
         if (/\.(?:mp4|mov|mkv|webm|avi|3gp|m4v)$/i.test(name)) return 2;
@@ -186,14 +194,17 @@
                 <footer class="ec-compose">
                     <div class="ec-quote" hidden><span class="cut"></span><button data-act="unquote" aria-label="取消引用">${icon('close')}</button></div>
                     <div class="ec-compose-line">
-                        <textarea rows="1" aria-label="输入消息"></textarea>
+                        <div class="ec-draft" contenteditable="plaintext-only" role="textbox" aria-multiline="true" aria-label="输入消息"></div>
                         <button class="ec-send" data-act="send" disabled>发送</button>
                     </div>
-                    <div class="ec-tools">${tools.map(key => btn(key, actions[key])).join('')}</div>
+                    <div class="ec-tools">${Object.entries(actions).map(([key,label])=>btn(key,label)).join('')}
+                        <button type="button" class="ec-btn ec-format" data-act="format" aria-haspopup="dialog">${icon('plus')}</button>
+                    </div>
                     <div class="ec-extra" hidden></div>
                 </footer>
             </section>`, () => {
             closed = true;
+            ElainaVoice.stop();
             clearInterval(timer);
             clearTimeout(syncTimer);
             releaseHold?.();
@@ -208,28 +219,25 @@
             const img = event.target;
             if (!img.matches?.('.ec-photo[data-act="photo"] > img')) return;
             const button = img.parentElement;
-            button.dataset.act = 'load-photo';
             button.dataset.alt = img.alt;
-            if (img.hasAttribute('width')) {
-                button.dataset.width = img.getAttribute('width');
-                button.dataset.height = img.getAttribute('height');
-            }
-            button.className = 'ec-photo ec-photo-prompt';
-            button.removeAttribute('aria-label');
-            button.innerHTML = photoPrompt('加载失败，点击重试');
+            showPhotoRetry(button);
         }
         log.addEventListener('error',photoError,true);
-        const jump = find('.ec-float'), input = find('textarea'), sendButton = find('.ec-send');
+        const jump = find('.ec-float'), input = find('.ec-draft'), sendButton = find('.ec-send');
+        const formatButton = find('[data-act=format]');
         const extra = find('.ec-extra'), banner = find('.ec-todo');
         let rows = [], next = '', replyId = '', error = '', announcement = null;
         const outbox = [];
+        const sentFormats = new WeakMap();
         let localId = 0, syncTimer;
         let ready = false, loading = false, pendingRefresh = false, sending = false, selecting = false, retryOlder = false;
+        let sendType = 'markdown';
         let stickBottom = true, followTop = -1, unread = 0, panel = '', modal = 0, retryAt = 0, quote = null;
         const roles = new Map(), pendingRoles = new Set();
         const alive = () => !closed && root.isConnected && App.bot && String(App.bot.appid) === target.appid;
         const names = new Map();
         if (!group) names.set(target.chat_id, title);
+        const editor = ElainaDraft(input,names,updateInput,submit);
         let entries = new Map(), ordered = [], anchor = null, touching = false, gap = false;
         const distance = () => scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop;
         function remember() {
@@ -355,7 +363,7 @@
                 previous = stamp;
                 const role = m.is_self ? group?.bot_member_role : roles.get(m.user_id)?.role || m.member_role;
                 const same = old?.message === m && old.recalled === m.recalled;
-                const node = same ? old.node : create(rowHTML(m,group,bot,role,names));
+                const node = same ? old.node : create(rowHTML(sentFormats.get(m) || m,group,bot,role,names));
                 const label = time === old?.time ? old.label : time && create(time);
                 if (same && m.delivery && old.delivery!==m.delivery) {
                     const status=node.querySelector('[data-delivery]');
@@ -368,6 +376,7 @@
                     sender?.insertAdjacentHTML('afterbegin',roleBadge(role));
                 }
                 if (!same) {
+                    window.ElainaRich?.typeset(node);
                     // Preserve manually revealed photos if a message's metadata changes.
                     if (old && !m.recalled) {
                         const before = old.node.querySelectorAll('[data-image-src]');
@@ -399,6 +408,7 @@
                 else log.insertBefore(node,cursor);
             }
             entries = updated;
+            ElainaVoice.sync(log);
             ordered = Array.from(entries.values());
             reflow();
             for (const board of pending) {
@@ -460,7 +470,15 @@
                     }
                     return text===local.plain || text===local.display;
                 });
-                if (i>=0) outbox.splice(i,1);
+                if (i>=0) {
+                    const [local]=outbox.splice(i,1);
+                    // History may omit the format or truncate card JSON. Keep the original
+                    // rendering for a confirmed submission while this conversation is open.
+                    if (['ark','card','text'].includes(local.sendType))
+                        sentFormats.set(m,{...m,sendType:local.sendType,content:local.content});
+                    else if (local.recording || local.voiceUrl)
+                        sentFormats.set(m,{...m,recording:local.recording,voiceUrl:local.voiceUrl});
+                }
             }
         }
         function merge(messages, older, page) {
@@ -866,10 +884,6 @@
                         <div data-group-ids></div>
                     </section>
                     <section class="ec-info-block ec-info-values">
-                        <div class="ec-info-heading">群主授权</div>
-                        <div data-group-auth></div>
-                    </section>
-                    <section class="ec-info-block ec-info-values">
                         <div class="ec-info-heading">最近消息 ID<button data-reply-refresh aria-label="刷新消息 ID">${window.icon('refresh',36)}刷新</button></div>
                         <div data-last-message></div>
                     </section>
@@ -940,7 +954,7 @@
                 <button class="headbtn" data-act="back" aria-label="返回">${window.icon('back',48)}</button>
                 <span class="grow cut">${esc(record.title)}</span>
                 <button class="headbtn" data-record-more aria-label="更多">${window.icon('more',47)}</button>
-                </header><div class="scroll"></div>`,()=>{modal--;});
+                </header><div class="scroll"></div>`,()=>{modal--;ElainaVoice.stop();});
             page.classList.add('ec-record-page');
             const body = page.querySelector('.scroll');
             page.addEventListener('click',chatClick);
@@ -954,7 +968,11 @@
                 if (!present(page)) return;
                 if (raw) ElainaRecords.enrich(record,raw);
                 const html=ElainaRecords.details(record,renderPhoto,names);
-                if (!body.childElementCount) { body.innerHTML=html; return; }
+                if (!body.childElementCount) {
+                    body.innerHTML=html;
+                    window.ElainaRich?.typeset(body);
+                    return;
+                }
                 const old=body.querySelectorAll('.ec-row');
                 const anchor=[...old].find(el=>el.getBoundingClientRect().bottom>body.getBoundingClientRect().top);
                 const top=anchor?.getBoundingClientRect().top;
@@ -970,6 +988,7 @@
                 });
                 const y=body.scrollTop;
                 body.replaceChildren(fragment.content);
+                window.ElainaRich?.typeset(body);
                 if (idx>=0 && y>0) body.scrollTop+=updated[idx].getBoundingClientRect().top-top;
             }
             display(message.raw_message);
@@ -1014,12 +1033,17 @@
                 toast('消息已撤回');
             });
         }
-        function messageActions(bubble,y) {
+        function messageActions(target,y) {
             if (!alive() || modal || root.hasAttribute('aria-hidden')) return false;
-            const key=bubble.closest('[data-message]')?.dataset.message;
+            const key=target.closest('[data-message]')?.dataset.message;
             const m=entries.get(key)?.message;
             if (!m || m.recalled || m.event_type || (m.delivery && !m.content)) return false;
             const uid=m.user_id;
+            if (target.matches('.face')) {
+                if (m.is_self || !uid || /[<>\s]/.test(uid) || sending || selecting) return false;
+                insertDraft(`<@${uid}>`);
+                return true;
+            }
             function actions() {
                 const result={};
                 if (m.content) result.copy=()=>copyMessage(m);
@@ -1033,7 +1057,7 @@
                 return result;
             }
             modal++;
-            const update=ElainaActions.show(bubble,y,actions(),()=>{modal--;});
+            const update=ElainaActions.show(target,y,actions(),()=>{modal--;});
             if (group && !m.is_self && uid) {
                 // Show copy and quote immediately, then update any stale roles.
                 getRoles([uid]).then(()=>update(actions())).catch(()=>{ /* Confirmations also recheck access. */ });
@@ -1067,68 +1091,66 @@
                 if (b.hasAttribute('data-recall')) recall(message);
             };
         }
-        function specialMessage() {
-            if (!ready || sending) return toast('请稍后再试');
-            const page = sheet('高级消息',`<p class="ec-caption">接收方　${esc(title)}</p>
-                <label class="ec-field">发送方式<select name="mode"><option value="default">自动</option>
-                    <option value="active">主动</option><option value="passive">被动回复</option></select></label>
-                <label class="ec-field">消息类型<select name="type"><option value="text">文本</option>
-                    <option value="markdown">Markdown</option><option value="ark">ARK</option><option value="card">卡片</option></select></label>
-                <label class="ec-field" hidden>模板 ID<input name="template" value="23" inputmode="numeric"></label>
-                <label class="ec-field" hidden>卡片类型<input name="card" value="tuwen"></label>
-                <textarea class="ec-message-text" rows="4" placeholder="输入消息" aria-label="消息正文"></textarea>
-                <button class="ec-primary" data-special>确认发送</button>`);
-            const type = page.querySelector('[name=type]'), mode = page.querySelector('[name=mode]');
-            const template = page.querySelector('[name=template]'), card = page.querySelector('[name=card]');
-            const text = page.querySelector('textarea');
-            text.value = input.value;
-            type.onchange = () => {
-                template.parentElement.hidden = type.value!=='ark';
-                card.parentElement.hidden = type.value!=='card';
-                text.placeholder = type.value==='ark' ? '输入 ARK kv 数组（JSON）' : type.value==='card' ? '输入卡片内容对象（JSON）' : '输入消息';
-            };
-            bind(page,'[data-special]',async () => {
-                const payload = {content:text.value.trim(),send_mode:mode.value,msg_type:type.value};
-                if (!payload.content) return toast('请输入消息内容');
-                if (payload.send_mode==='passive' && !replyId) return toast('暂无可被动回复的消息');
-                if (type.value==='ark' || type.value==='card') {
-                    let parsed;
-                    try { parsed=JSON.parse(payload.content); } catch (_) { return toast('请检查 JSON 格式'); }
-                    if (type.value==='ark') {
-                        if (!Array.isArray(parsed) || !/^[1-9]\d*$/.test(template.value)) return toast('请输入正确的模板 ID 和 kv 数组');
-                        payload.ark_template_id = template.value;
-                    } else {
-                        if (!parsed || typeof parsed!=='object' || Array.isArray(parsed) || !card.value.trim()) return toast('请输入卡片类型和内容对象');
-                        payload.card_type = card.value.trim();
-                    }
-                }
-                if (await send(null,payload) && present(page)) App.back();
+        const directInput = () => sendType==='markdown' || sendType==='text';
+        function chooseFormat() {
+            if (sending || selecting) return;
+            toolsPanel('');
+            const page = sheet('选择消息类型',ElainaComposer.choices(sendType)+`
+                <div class="ec-type-actions">
+                    <button data-file>${icon('file')}发送文件</button>
+                    <button data-advanced>${icon('announcement')}高级消息</button>
+                </div>`);
+            page.querySelector('[data-file]').onclick=()=>{App.back();pick('file');};
+            page.querySelector('[data-advanced]').onclick=()=>{App.back();specialMessage();};
+            page.querySelectorAll('[data-format]').forEach(button => {
+                button.onclick = () => {
+                    sendType = button.dataset.format;
+                    App.back();
+                    updateInput();
+                    if (!directInput()) specialMessage();
+                };
             });
         }
-        function updateInput() {
-            const disabled = sending || !ready || !input.value.trim();
-            sendButton.disabled = disabled;
-            sendButton.textContent = sending ? '发送中' : '发送';
+        function specialMessage() {
+            if (!ready || sending || selecting) return toast('请稍后再试');
+            toolsPanel('');
+            ElainaComposer.edit({sheet,bind,present,title,sendType,draft:editor.value,send,
+                canReply:()=>!!replyId});
         }
-        function resizeInput() {
-            input.style.height = '0';
-            input.style.height = input.scrollHeight + 'px';
-            updateInput();
-            reflow();
+        function submit() {
+            if (directInput()) send();
+            else specialMessage();
+        }
+        function updateInput() {
+            const direct = directInput();
+            formatButton.disabled = sending || selecting;
+            if (formatButton.dataset.type!==sendType) {
+                const label = ElainaComposer.labels[sendType];
+                formatButton.dataset.type=sendType;
+                formatButton.setAttribute('aria-label',`选择消息类型，当前为${label}`);
+                input.dataset.placeholder=direct ? '' : sendType==='media' ? '本地附件配文（可选）' : '卡片内容（可选）';
+            }
+            const value = editor.value;
+            input.toggleAttribute('data-empty',!value);
+            sendButton.disabled = sending || selecting || !ready || (direct && !value.trim());
+            sendButton.textContent = sending ? '发送中' : direct ? '发送' : sendType==='media' ? '选择' : '编辑';
+        }
+        updateInput();
+        function insertDraft(value) {
+            if (!directInput()) sendType='markdown';
+            toolsPanel('');
+            editor.insert(value);
         }
         function toolsPanel(value) {
             panel = panel === value ? '' : value;
             extra.hidden = !panel;
-            for (const button of root.querySelectorAll('.ec-tools button')) {
+            for (const button of root.querySelectorAll('.ec-tools [data-act=faces],.ec-tools [data-act=emoji]')) {
                 button.setAttribute('aria-pressed', String(button.dataset.act === panel));
             }
             if (!panel) return;
             input.blur();
-            extra.className = 'ec-extra' + (panel === 'plus' ? ' ec-attachments' : panel === 'faces' ? ' ec-faces' : '');
-            extra.innerHTML = panel === 'plus' ?
-                ['image','camera','audio','file'].map(k => `<button data-act="${k}">${icon(k)}${actions[k]}</button>`).join('')
-                + `<button data-act="special">${icon('announcement')}高级消息</button>` :
-                (panel === 'faces' ? faces : emoji).map(c => `<button data-act="insert">${esc(c)}</button>`).join('');
+            extra.className = 'ec-extra' + (panel === 'faces' ? ' ec-faces' : '');
+            extra.innerHTML = (panel === 'faces' ? faces : emoji).map(c => `<button data-act="insert">${esc(c)}</button>`).join('');
         }
         function syncOutgoing(attempt=0) {
             clearTimeout(syncTimer);
@@ -1139,10 +1161,10 @@
         }
         async function send(attachment,special) {
             if (!alive() || !ready || sending) return;
-            const draft = input.value;
-            const content = special?.content || draft.trim();
+            const draft = editor.value;
+            const content = special?.content ?? draft.trim();
             if (!content && !attachment) return;
-            const payload = {...target, content, msg_id:replyId, msg_type:'text',...special};
+            const payload = {...target, content, msg_id:replyId, msg_type:sendType,...special};
             const reference = quote;
             if (reference?.reference_id) payload.message_reference_id = reference.reference_id;
             else if (reference?.message_id) payload.quote_message_id = reference.message_id;
@@ -1152,25 +1174,30 @@
                 payload.msg_type = 'media';
             }
             sending = true;
-            const media = attachment && ['','图片','视频','语音','文件'][attachment.type];
+            const media = payload.msg_type==='media' && ['','图片','视频','语音','文件'][payload.media_file_type];
             const preview = attachment?.type===1 ? attachment.preview : '';
             const plain = content.replace(/\r\n?/g,'\n');
             const tag = {ark:`[ARK:${payload.ark_template_id}] `,card:`[卡片:${payload.card_type}] `,markdown:'[Markdown] '}[payload.msg_type] || '';
             const local = {id:'local-'+(++localId),is_self:true,delivery:'发送中',plain,media,preview,
-                content:plain+(media && !preview ? (plain?'\n':'')+'['+media+']' : ''),
+                recording:media==='语音' ? attachment?.token : '',
+                voiceUrl:media==='语音' && !attachment ? content : '',
+                sendType:payload.msg_type,
+                content:media && !attachment ? '['+media+']' : plain+(media && !preview ? (plain?'\n':'')+'['+media+']' : ''),
                 display:tag+Array.from(plain).slice(0,200).join(''),
                 reference:reference && {author:reference.nickname,text:reference.content},
                 timestamp:new Date(Date.now()-new Date().getTimezoneOffset()*60000).toISOString().slice(0,19).replace('T',' ')};
+            if (payload.msg_type==='ark' || payload.msg_type==='card') local.content=tag+plain;
             // A failed attempt restores the draft. Dismiss its temporary error
             // bubble on the next submission so it can't trail a later reply.
             const failed = outbox.findIndex(m=>m.delivery==='发送失败');
             if (failed>=0) outbox.splice(failed,1);
             outbox.push(local);
-            const clearDraft = !special || draft.trim()===content;
-            if (clearDraft) input.value = '';
+            const clearDraft = !special || draft.trim()===content ||
+                (special.msg_type===sendType && !directInput() && (!media || !!attachment));
+            if (clearDraft) editor.value = '';
             if (reference) setQuote(null);
             toolsPanel('');
-            resizeInput();
+            updateInput();
             loadLabel();
             redraw();
             bottom();
@@ -1185,11 +1212,8 @@
             } catch (err) {
                 if (!alive() || !outbox.includes(local)) return;
                 local.delivery = '发送失败';
-                if (!input.value && clearDraft) {
-                    input.value = draft;
-                    if (reference && !quote) setQuote(reference);
-                    resizeInput();
-                }
+                if (reference && !quote && (!editor.value || editor.value===draft)) setQuote(reference);
+                if (!editor.value && clearDraft) editor.value = draft;
                 redraw();
                 toast(err.message || '发送失败，请稍后重试');
             } finally {
@@ -1205,7 +1229,7 @@
                 const file = await App.pickMedia(kind);
                 if (!file || !alive()) return;
                 const type = mediaType(kind,file);
-                const caption = input.value.trim();
+                const caption = editor.value.trim();
                 const name = ['','图片','视频','语音','文件'][type];
                 const confirm = sheet('发送' + name,
                     `<p>接收方　${esc(title)}</p><p>${esc(file.name || name)}</p>${caption ? `<p>附言　${esc(caption)}</p>` : ''}
@@ -1221,11 +1245,7 @@
             }
         }
 
-        input.addEventListener('input',resizeInput);
         input.addEventListener('focus', () => toolsPanel(''));
-        input.addEventListener('keydown', e => {
-            if (e.key === 'Enter' && e.ctrlKey && !e.isComposing) { e.preventDefault(); send(); }
-        });
         function chatClick(e) {
             const button = e.target.closest('[data-act]');
             if (!alive()) return;
@@ -1241,6 +1261,7 @@
             }
             const action = button.dataset.act;
             switch (action) {
+                case 'play-voice': ElainaVoice.toggle(button); break;
                 case 'back': App.back(); break;
                 case 'record': showRecord(entries.get(button.closest('[data-message]').dataset.message)?.message); break;
                 case 'older': load(error ? retryOlder : !!next); break;
@@ -1250,10 +1271,7 @@
                     const value = button.dataset.value;
                     if (!value) break;
                     if (button.closest('.ec-record-page')) App.back();
-                    toolsPanel('');
-                    input.focus({preventScroll:true});
-                    input.setRangeText(value,input.selectionStart,input.selectionEnd,'end');
-                    resizeInput();
+                    insertDraft(value);
                     break;
                 }
                 case 'link': App.openLink(button.dataset.value).catch(e=>toast(e.message)); break;
@@ -1277,8 +1295,8 @@
                     break;
                 }
                 case 'qq-only': toast(`请在 QQ 中使用${button.dataset.value}按钮`); break;
-                case 'send': send(); break;
-                case 'special': specialMessage(); break;
+                case 'format': chooseFormat(); break;
+                case 'send': submit(); break;
                 case 'unquote': setQuote(null); break;
                 case 'menu': case 'details': details(); break;
                 case 'close': banner.hidden = true; reflow(); break;
@@ -1293,7 +1311,7 @@
                     preview.onclick = () => App.back();
                     break;
                 }
-                case 'plus': case 'faces': case 'emoji': toolsPanel(action); break;
+                case 'faces': case 'emoji': toolsPanel(action); break;
                 case 'audio': {
                     if (!ready || sending || selecting) return;
                     const picker = sheet('语音','<button data-source="record">录制语音</button><button data-source="audio">选择音频文件</button>');
@@ -1302,10 +1320,9 @@
                     }
                     break;
                 }
-                case 'image': case 'camera': case 'file': pick(action); break;
+                case 'image': case 'camera': pick(action); break;
                 case 'insert':
-                    input.setRangeText(button.textContent, input.selectionStart, input.selectionEnd, 'end');
-                    resizeInput();
+                    editor.insert(button.textContent,false);
                     break;
             }
         }

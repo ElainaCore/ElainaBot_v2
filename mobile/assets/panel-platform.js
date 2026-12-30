@@ -166,8 +166,8 @@ window.platformExtras = async function () {
           <span class="sub">${esc(i.description)}</span></span></div>`).join('') || '<div class="row sub">暂无已添加地址</div>';
       } catch (err) { if (request===id) list.innerHTML=`<div class="row danger">${esc(err.message)}</div>`; }
     };
-    view.beforeBack=()=>{
-      if (writing) {toast('正在提交，请稍候');return false;}
+    view.beforeBack=async()=>{
+      if (writing && !await Mobile.confirmLeave()) return false;
       reset();
       return true;
     };
@@ -207,6 +207,7 @@ window.platformExtras = async function () {
         cancel.disabled=true;
         try {
           const {data,message}=await post('whitelist/batch-add',{appid,qrcode:current,ip_list:pending});
+          if (!view.isConnected) return;
           const failed=Array.isArray(data?.failed_ips) ? data.failed_ips : [];
           out.textContent=(message || '批量添加已完成')+(failed.length?'\n未添加的地址\n'+failed.join('\n'):'');
           input.value=failed.join('\n');

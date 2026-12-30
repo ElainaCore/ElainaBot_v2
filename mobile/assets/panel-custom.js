@@ -231,11 +231,11 @@
         right:max(14px,env(safe-area-inset-right))!important;
         bottom:clamp(max(14px,env(safe-area-inset-bottom)),var(--ec-bottom,14px),calc(100% - 58px))!important}
       button{display:flex;align-items:center;gap:6px;height:44px;padding:0 15px 0 13px;
-        border:1px solid #ffffff70;border-radius:24px;color:white;background:linear-gradient(120deg,#7247d1,#9762ee);
-        box-shadow:0 4px 12px #6332b036;font:500 14px/1 Roboto,sans-serif;white-space:nowrap;
+        border:1px solid #ffffff70;border-radius:24px;color:white;background:linear-gradient(120deg,#0588ef,#0ba6fa);
+        box-shadow:0 4px 12px #1265bc36;font:500 14px/1 Roboto,sans-serif;white-space:nowrap;
         touch-action:none;user-select:none;cursor:pointer;-webkit-tap-highlight-color:transparent}
       button:active{filter:brightness(.92)}
-      button:focus-visible{outline:2px solid #6236b0;outline-offset:2px}
+      button:focus-visible{outline:2px solid #075597;outline-offset:2px}
     </style><button type="button" aria-label="切换到适配版"><svg aria-hidden="true" width="18" height="18"
       viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
       stroke-linejoin="round"><path d="M3 7h17l-4-4m5 14H4l4 4"/></svg><span>适配版</span></button>`;

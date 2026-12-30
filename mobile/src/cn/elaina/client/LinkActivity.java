@@ -173,15 +173,15 @@ public class LinkActivity extends Activity {
     private void buildScreen() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(0xfffff2f8);
+        root.setBackgroundColor(0xffeff3ff);
         LinearLayout bar = new LinearLayout(this);
         bar.setGravity(Gravity.CENTER_VERTICAL);
         bar.addView(tool("返回",v -> onBackPressed()));
         LinearLayout captions = new LinearLayout(this);
         captions.setOrientation(LinearLayout.VERTICAL);
-        title = label(16,0xff302a34);
+        title = label(16,0xff14181f);
         title.setText("网页");
-        domain = label(12,0xff7b7486);
+        domain = label(12,0xff61728e);
         domain.setTextDirection(View.TEXT_DIRECTION_LTR);
         domain.setEllipsize(TextUtils.TruncateAt.MIDDLE);
         captions.addView(title);
@@ -193,9 +193,9 @@ public class LinkActivity extends Activity {
         FrameLayout page = new FrameLayout(this);
         page.addView(browser,-1,-1);
         error = new TextView(this);
-        error.setBackgroundColor(0xfff8f5fc);
+        error.setBackgroundColor(0xfff5f7fc);
         error.setGravity(Gravity.CENTER);
-        error.setTextColor(0xff655d70);
+        error.setTextColor(0xff51637d);
         error.setLineSpacing(dp(10),1);
         error.setVisibility(View.GONE);
         error.setOnClickListener(v -> browser.reload());
@@ -213,7 +213,7 @@ public class LinkActivity extends Activity {
                 ink.setStyle(Paint.Style.STROKE);
                 ink.setStrokeWidth(2);
                 ink.setStrokeCap(Paint.Cap.ROUND);
-                ink.setColor(isPressed() ? 0xff7950df : 0xff302a34);
+                ink.setColor(isPressed() ? 0xff009bfa : 0xff14181f);
                 c.scale(getWidth()/46f,getHeight()/46f);
                 c.translate(11,11);
                 switch (name) {

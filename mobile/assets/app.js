@@ -34,13 +34,12 @@
     p.groupVersion = 2;
   }
 
-  function insets() {
-    const [top, bottom] = Elaina.insets().split(',').map(v => Number(v) / devicePixelRatio);
-    document.documentElement.style.setProperty('--system-top', top + 'px');
+  function updateBottomInset() {
+    const bottom = Elaina.bottomInset() / devicePixelRatio;
     document.documentElement.style.setProperty('--system-bottom', bottom + 'px');
   }
-  addEventListener('resize', insets);
-  insets();
+  addEventListener('resize', updateBottomInset);
+  updateBottomInset();
 
   window.receive = (key, json) => {
     const ticket = calls.get(key);
@@ -77,6 +76,7 @@
     home.setAttribute('aria-hidden',String(!!stack.length));
   }
   function pushPage(html,close) {
+    closeDialogSwipe();
     $('#toast').hidden = true;
     document.activeElement?.blur();
     const el = document.createElement('div');
@@ -100,6 +100,7 @@
   function back() {
     if (embedded) { embedded.control('back'); return true; }
     if (!stack.length) {
+      if (closeDialogSwipe()) return true;
       if (section && model?.ready) { go(0); return true; }
       return false;
     }
@@ -165,12 +166,18 @@
   },true);
   window.App = {api,esc,avatar,toast,pushPage,back,get bot(){return model?.bot;},
     openLink:url => call('external',{url}),
+    playVoice:(ticket,source) => Elaina.playVoice(ticket,model?.site.id || '',source),
     copyId:value => call('copyId',{value}),
     copyText:value => call('copyText',{value}),
     groupChanged:(id,fields) => {
       if (!model) return;
       for (const row of [...model.groups,...model.chats,...contactRows()])
         if (row.type==='group' && String(row.chat_id)===String(id)) Object.assign(row,fields);
+      const key = 'group.'+id, pinned = model.prefs.pinned;
+      if (pinned[key]) {
+        pinned[key] = pinProfile({...pinned[key],...fields});
+        save();
+      }
       render();
     },
     pickMedia:kind => call('pick',{kind}),mediaUrl:path => location.origin + '/sites/' + model.site.id + path};
@@ -513,6 +520,7 @@
       initGroups(p);
       p.read = p.read || {};
       p.muted = p.muted || {};
+      p.pinned = p.pinned || {};
       p.groupNumbers = p.groupNumbers || {};
       scope.ready = true;
       scope.loading = !!bot;
@@ -537,9 +545,24 @@
   }
   const ref = item => item.type+'.'+item.chat_id;
   const stamp = item => item.last_date + ':' + item.last_id;
+  // Keep a pinned conversation reachable beyond today's first page without caching messages.
+  function pinProfile({type,chat_id,nickname,group_qq}) {
+    return {type,chat_id,nickname,group_qq};
+  }
+  function togglePin(item) {
+    const key = ref(item), pinned = model.prefs.pinned;
+    if (pinned[key]) delete pinned[key];
+    else pinned[key] = pinProfile(item);
+    if (section!==0 || stack.length) toast(pinned[key]?'已置顶到消息列表':'已取消置顶');
+    save();
+    render();
+    if (section===0 && pinned[key]) {
+      home.querySelector(`.dialog-row[data-key="${CSS.escape(key)}"]`)?.scrollIntoView({block:'nearest'});
+    }
+  }
   function unread(item) {
     const key = ref(item), seen = model.prefs.read[key];
-    return !!seen && seen !== stamp(item) && model.openKey !== key;
+    return !!item.last_time && !!seen && seen !== stamp(item) && model.openKey !== key;
   }
   function chatPage(scope,type,page=1,search='',pageSize=100) {
     return api('/api/message/chats',{type,appid:scope.bot.appid,search,page,page_size:pageSize})
@@ -565,16 +588,26 @@
     if (page<1 || page>previous.pages) return;
     clearTimeout(previous.retry);
     // A tap can supersede a background refresh. A late response must not undo a page change.
-    const list = scope.contactLists[type] = {...previous,loading:true,busy:!!requested,error:''};
+    const list = scope.contactLists[type] = {...previous,loading:true,busy:!!requested,slow:false};
     const current = () => scope===model && scope.contactLists[type]===list;
     const visible = () => current() && section===2 && contactTabs[tab][0]===type;
-    if (!list.loaded || list.busy) render();
+    // Fast first loads go straight to the result. Refreshes keep the current page on screen.
+    const hint = !list.loaded && setTimeout(() => {
+      list.slow = true;
+      if (visible()) render();
+    },200);
+    if (list.busy) render();
     try {
       // Each filter owns one server page. Never merge directory rows into the message feed.
       const data = await chatPage(scope,type,page,'',contactPageSize);
       if (!current()) return;
-      if (visible() && list.page!==data.page) resetContactsScroll();
-      Object.assign(list,data,{loaded:true});
+      list.error = '';
+      if (data.indexing && !data.rows.length && list.rows.length && page===list.page) {
+        list.indexing = true;
+      } else {
+        if (visible() && list.page!==data.page) resetContactsScroll();
+        Object.assign(list,data,{loaded:true});
+      }
       if (data.indexing && attempt<3) list.retry = setTimeout(() => {
         if (visible() && !document.hidden) run(loadContacts)(undefined,attempt+1);
       },1800);
@@ -582,6 +615,7 @@
       list.error = e.message;
       list.failedPage = page;
     } finally {
+      clearTimeout(hint);
       list.loading = list.busy = false;
       if (visible()) render();
     }
@@ -592,7 +626,11 @@
   }
   function mergeChats(scope,rows,replace=false) {
     const all = new Map((replace ? []:scope.chats).map(item => [ref(item),item]));
-    for (const item of rows) all.set(ref(item),item);
+    for (const item of rows) {
+      const key = ref(item);
+      all.set(key,item);
+      if (scope.prefs.pinned[key]) scope.prefs.pinned[key] = pinProfile(item);
+    }
     scope.chats = Array.from(all.values()).sort((a,b) => String(b.last_time).localeCompare(String(a.last_time)));
   }
   async function refresh() {
@@ -695,7 +733,7 @@
     return rows.map(r => ({...r,...index.get(r.chat_id)}));
   }
   function allRows() {
-    const all = new Map();
+    const all = new Map(Object.entries(model.prefs.pinned));
     for (const item of [...contacts('user'),...contacts('group'),...contactRows(),...model.chats]) all.set(ref(item),item);
     return Array.from(all.values());
   }
@@ -710,38 +748,35 @@
   const isOverview = () => section === 1 || section === 3;
   function header() {
     const {bot,error} = model;
-    const overview = isOverview();
-    const all = section===1 && model.overview.filters.scope==='all';
-    const name = [bot?.name || bot?.appid || '消息','可视统计','联系人','插件与模块'][section];
-    const eyebrow = ['MESSAGES','BOT_ANALYTICS','CONTACTS','EXTENSIONS'][section];
-    const mark = ['CHAT','STATS','LIST','APPS'][section];
-    let detail = '';
-    if (section===0 && bot) {
-      const online = !error && (bot.connected || bot.connection_type === 'Webhook');
-      const net = Elaina.network();
-      const status = error?'连接失败':online?'在线':'离线';
-      detail = `<span class="bot-receive"><span class="top-status"><i class="online-light ${online?'':'offline'}"></i>${status}${net?' · '+esc(net):''}</span>
-        <span class="cut">${online?'<i class="wheel"></i>接收中':esc(botStatus(bot))}</span></span>`;
-    } else if (bot) {
-      detail = `<span class="bot-subtitle"><span class="cut">${esc(botSubtitle(bot,all))}</span>${icon('arrow',21,5)}</span>`;
+    if (isOverview()) {
+      const name = section === 1 ? '可视统计' : '插件与模块';
+      const all = section===1 && model.overview.filters.scope==='all';
+      const sub = botSubtitle(bot,all);
+      const busy = model.overview.loading(section);
+      return `<header class="top overview-header"><button class="top-left" aria-label="切换站点或机器人，长按头像快速切换机器人" data-do="sites">
+        <span class="top-face">${avatar(bot || {name:'Elaina'},76)}</span>
+        <span class="grow"><span class="top-name">${name}${icon('arrow',24,5)}</span>
+        <span class="cut">${esc(sub)}</span></span></button>
+        <button class="top-plus" aria-label="刷新${name}" data-do="overview-refresh" ${busy?'disabled':''}>${icon('refresh',48,4.6)}</button></header>`;
     }
-    const action = overview?'overview-refresh':'plus';
-    const buttonIcon = overview?'refresh':section===2?'friend':'plus';
-    return `<header class="top ${overview?'overview-header':''}" data-mark="${mark}">
-      <button class="top-left" aria-label="切换站点或机器人，长按头像快速切换机器人" data-do="sites">
-        <span class="top-face">${avatar(bot || {name:'Elaina'},82)}</span>
-        <span class="grow"><span class="eyebrow" aria-hidden="true">${eyebrow}</span>
-          <span class="top-name">${esc(name)}</span></span>${detail}</button>
-      <button class="top-plus" aria-label="${overview?'刷新'+name:'更多操作'}" data-do="${action}"
-        ${overview && model.overview.loading(section)?'disabled':''}>${icon(buttonIcon,43,4.7)}</button></header>`;
+    const online = bot && !error && (bot.connected || bot.connection_type === 'Webhook');
+    const net = Elaina.network();
+    const status = error?'连接失败':online?'在线':'离线';
+    const title = section || !bot ? esc(labels[section]) :
+      `<span class="grow"><span class="top-name"><span class="cut">${esc(bot.name || bot.appid)}</span>
+        <span class="bot-receive">(${online?'<i class="wheel"></i>接收中':esc(botStatus(bot))})</span></span>
+        <span class="top-status"><i class="online-light ${online?'':'offline'}"></i>${status}${net?' - '+esc(net):''}</span></span>`;
+    return `<header class="top"><button class="top-left" aria-label="切换站点或机器人，长按头像快速切换机器人" data-do="sites">
+      <span class="top-face">${avatar(bot || {name:'Elaina'},76)}</span>${title}</button>
+      <button class="top-plus" aria-label="更多操作" data-do="plus">${section===2?icon('friend',45,5):icon('plus',48,4.6)}</button></header>`;
   }
   function bottomNav() {
     return `<nav class="nav">${labels.map((label,i) => {
       const selected = section===i;
       const count = i===0 ? model.chats.filter(c => unread(c) && !model.prefs.muted[ref(c)]).length : 0;
-      const glyph = selected && i===0 ? 'messageOn' : icons[i];
+      const glyph = icons[i] + (selected && (i===0 || i===2)?'On':'');
       return `<button data-do="section" data-idx="${i}" class="${selected?'current':''}" aria-current="${selected?'page':'false'}">
-        <span>${icon(glyph,44,4.6)}${count?`<b class="badge">${count>99?'99+':count}</b>`:''}</span>${label}</button>`;
+        <span>${icon(glyph,47,5.5)}${count?`<b class="badge">${count>99?'99+':count}</b>`:''}</span>${label}</button>`;
     }).join('')}</nav>`;
   }
   function timeText(timestamp) {
@@ -755,25 +790,37 @@
       .replace(/<https?:\/\/[^\s>]+>/g,'[图片]') || '[消息]';
   }
   function dialogRow(item) {
-    const muted = model.prefs.muted[ref(item)];
-    const preview = previewText(item);
+    const key = ref(item), muted = model.prefs.muted[key], pinned = model.prefs.pinned[key];
+    const name = item.nickname || item.chat_id, action = pinned?'取消置顶':'置顶';
+    const preview = item.last_time ? previewText(item) : '点击查看聊天记录';
     const mention = preview.startsWith('[@全体成员]');
-    return `<button class="dialog-row" data-do="chat" data-key="${esc(ref(item))}">
+    return `<div class="dialog-swipe">
+      <button class="dialog-row${pinned?' is-pinned':''}" data-do="chat" data-key="${esc(key)}">
       <span class="dialog-face">${avatar(item,113)}${unread(item)?`<i class="badge ${muted?'quiet':''}">1</i>`:''}</span>
       <span class="dialog-meta"><span>
-        <span class="dialog-title cut">${esc(item.nickname || item.chat_id)}</span>
+        <span class="dialog-title cut">${esc(name)}</span>
+        ${pinned?`<span class="dialog-pin-mark" role="img" aria-label="已置顶">${icon('pin',32,4.5)}</span>`:''}
         <time>${esc(timeText(item.last_time))}</time></span>
         <span><span class="cut">${mention?'<span class="mention-all">[@全体成员] </span>':''}${esc(mention?preview.substring(7):preview)}</span>
         ${muted?`<span class="muted">${icon('mute',29,3.9)}</span>`:''}</span>
-      </span></button>`;
+      </span></button>
+      <button class="dialog-pin" data-do="pin" data-key="${esc(key)}" aria-label="${action}${esc(name)}">${action}</button>
+      </div>`;
   }
   function messages() {
     const {chats,loading,more,error,indexing} = model;
-    return `<div class="scroll conversations" id="feed">
+    // Keep both sections in message time order. Live rows supersede saved profiles.
+    const missing = new Map(Object.entries(model.prefs.pinned)), pinned = [], regular = [];
+    for (const chat of chats) {
+      if (missing.delete(ref(chat))) pinned.push(chat);
+      else regular.push(chat);
+    }
+    const rows = [...pinned,...missing.values(),...regular];
+    return `<div class="scroll" id="feed">
       <button class="msg-search" data-do="search">${icon('search',34,4.5)}搜索</button>
       ${error?blank(error,'reload','重新连接','pc'):''}
-      ${chats.map(dialogRow).join('')}
-      ${!chats.length && !error ? (loading || indexing?'<div class="note">正在同步消息…</div>':blank('今天还没有消息','to-contacts','查看联系人')):''}
+      ${rows.map(dialogRow).join('')}
+      ${!rows.length && !error ? (loading || indexing?'<div class="note">正在同步消息…</div>':blank('今天还没有消息','to-contacts','查看联系人')):''}
       ${more.user || more.group?'<button class="load" data-do="more">加载更多会话</button>':''}
       </div>`;
   }
@@ -833,35 +880,70 @@
     return fields.map(([k,v]) => `<div class="setting"><span class="grow">${k}</span><span class="status">${esc(v ?? '—')}</span></div>`).join('') +
       '<button class="load" data-do="sites">管理站点</button>';
   }
-  function contactPager(list) {
-    if (!list?.loaded) return '';
-    const {page,pages,total,busy,indexing} = list;
-    return `<div class="contact-pager">
-      <span class="grow cut">${busy?'正在加载…':indexing?'正在整理会话…':`共 ${total} 个会话`}</span>
-      <button data-do="contact-page" aria-label="上一页" data-idx="${page-1}" ${busy || page<=1?'disabled':''}>${icon('back',26,6)}</button>
-      <span class="page-number" aria-live="polite">${page} / ${pages}</span>
-      <button data-do="contact-page" aria-label="下一页" data-idx="${page+1}" ${busy || page>=pages?'disabled':''}>${icon('arrow',26,6)}</button>
-    </div>`;
-  }
-  function contactBody(list) {
-    const error = list?.error ? `<button class="load" data-do="contact-page" data-idx="${list.failedPage}">${esc(list.error)} · 重试</button>` : '';
-    if (!list?.loaded) return error || '<div class="note">正在加载会话…</div>';
-    if (list.rows.length) return error + list.rows.map(contactRow).join('');
-    return error || (list.indexing ? '<div class="note">正在同步消息…</div>' : blank(contactTabs[tab][2],'','','people'));
-  }
   function addressBook() {
-    const list = model.contactLists[contactTabs[tab][0]];
     return `<div id="feed" class="scroll contacts">
       <div class="shortcuts">
-        <button class="shortcut" data-do="friends">${icon('friend',38,4.5)}<span class="grow">新朋友</span>${icon('arrow',26,4.5)}</button>
-        <button class="shortcut" data-do="notices">${icon('bell',38,4.5)}<span class="grow">群通知</span>${icon('arrow',26,4.5)}</button>
+        <button class="shortcut" data-do="friends"><span class="grow">新朋友</span>${arrow}</button>
+        <button class="shortcut" data-do="notices"><span class="grow">群通知</span>${arrow}</button>
       </div>
       <div class="contact-pages"><div class="contact-controls">
         <div class="tabline">${contactTabs.map(([,name],i) =>
-          `<button data-do="tab" data-idx="${i}" aria-pressed="${tab===i}" class="${tab===i?'selected':''}">${name}</button>`).join('')}</div>
-        ${contactPager(list)}</div>
-        <div>${contactBody(list)}</div>
+          `<button data-do="tab" data-idx="${i}">${name}</button>`).join('')}</div>
+        <div class="contact-pager">
+          <span class="grow cut"></span>
+          <button data-do="contact-page" aria-label="上一页" disabled>${icon('back',26,6)}</button>
+          <span class="page-number" aria-live="polite"></span>
+          <button data-do="contact-page" aria-label="下一页" disabled>${icon('arrow',26,6)}</button>
+        </div></div>
+        <div class="contact-status"></div><div class="contact-list"></div>
       </div></div>`;
+  }
+  function renderContacts(feed) {
+    // Keep the same scroll surface, sticky controls and loaded avatars across refreshes.
+    const list = model.contactLists[contactTabs[tab][0]] || {rows:[]};
+    const {page=1,pages=1,loaded,busy,indexing,rows,error} = list;
+    const label = busy ? '正在加载…' : indexing ? '正在整理会话…' :
+      loaded ? `共 ${list.total} 个会话` : list.slow && list.loading ? '正在加载会话…' : '';
+    const status = error ? `<button class="load" data-do="contact-page" data-idx="${list.failedPage}">${esc(error)} · 重试</button>` :
+      loaded && !rows.length && !indexing ? blank(contactTabs[tab][2],'','','people') : '';
+    const previous = feed.contactsView || {};
+    if (previous.tab!==tab) {
+      feed.querySelectorAll('.tabline button').forEach((button,i) => {
+        button.classList.toggle('selected',i===tab);
+        button.setAttribute('aria-pressed',String(i===tab));
+      });
+    }
+    if (previous.label!==label) feed.querySelector('.contact-pager .grow').textContent = label;
+    const number = loaded ? `${page} / ${pages}` : '';
+    if (previous.number!==number || previous.busy!==busy) {
+      feed.querySelector('.page-number').textContent = number;
+      const [prev,next] = feed.querySelectorAll('.contact-pager button');
+      prev.dataset.idx = page-1;
+      next.dataset.idx = page+1;
+      prev.disabled = !loaded || busy || page<=1;
+      next.disabled = !loaded || busy || page>=pages;
+    }
+    if (previous.status!==status) feed.querySelector('.contact-status').innerHTML = status;
+    const body = feed.querySelector('.contact-list');
+    const entries = new Map();
+    for (const item of rows) {
+      const key = ref(item), html = contactRow(item), old = previous.entries?.get(key);
+      if (old?.html===html) entries.set(key,old);
+      else {
+        const template = document.createElement('template');
+        template.innerHTML = html;
+        entries.set(key,{html,node:template.content.firstElementChild});
+      }
+    }
+    for (const [key,old] of previous.entries || []) {
+      if (entries.get(key)!==old) old.node.remove();
+    }
+    let cursor = body.firstElementChild;
+    for (const {node} of entries.values()) {
+      if (cursor===node) cursor = node.nextElementSibling;
+      else body.insertBefore(node,cursor);
+    }
+    feed.contactsView = {tab,label,number,busy,status,entries};
   }
   const groupEvents = new Map([
     ['group_member_add','进群'],['member_add','进群'],
@@ -936,12 +1018,15 @@
     const content = isOverview() ? model.overview.html(section) :
       !model.bot ? `<div class="scroll">${centerLink()}${blank('此站点没有运行中的机器人','config','打开框架配置','bot')}</div>` :
       section === 0 ? messages() : addressBook();
-    const html = header()+`<div class="home-content">${content}</div>`+bottomNav();
+    const html = header()+`<div class="home-content">${content}</div>`;
+    const nav = bottomNav();
     if (model.rendered !== html) {
-      home.innerHTML = html;
+      openSwipe = null;
+      home.innerHTML = html+nav;
       model.rendered = html;
       const feed = $('#feed');
       if (feed) {
+        if (section===2) renderContacts(feed);
         feed.scrollTop = previous;
         if (section === 2) {
           const shortcuts = feed.querySelector('.shortcuts');
@@ -949,7 +1034,11 @@
           feed.onscroll();
         }
       }
+    } else {
+      if (model.nav!==nav) home.querySelector('.nav').outerHTML = nav;
+      if (section===2 && old) renderContacts(old);
     }
+    model.nav = nav;
   }
   function go(index) {
     if (!model?.ready) return;
@@ -1057,6 +1146,7 @@
         else prefs.assign[id] = i;
         save(); render(); toast('已移至'+name);
       }]),['新建分组并移入',()=>editGroups(-1,item)]])]);
+    choices.push([prefs.pinned[key]?'取消置顶':'置顶',() => togglePin(item)]);
     choices.push([prefs.muted[key]?'取消消息免打扰':'消息免打扰',() => {
       prefs.muted[key] = !prefs.muted[key]; save(); render();
       toast(prefs.muted[key]?'已关闭此会话的角标提醒':'已开启此会话的角标提醒');
@@ -1088,6 +1178,15 @@
       case 'overview-refresh': await model.overview.load(section,true); break;
       case 'trend-jump': $('#feed .'+btn.dataset.target)?.scrollIntoView({block:'start'}); break;
       case 'overview-filter': await model.overview.select(section,btn.dataset); break;
+      case 'rank-detail': {
+        const name = btn.querySelector('.rank-name').textContent;
+        const unit = btn.closest('.ranking').querySelector('.rank-unit').textContent;
+        const rank = btn.querySelector('.rank-index').textContent;
+        sheet(`${name}　·　第 ${rank} 名　·　${unit} ${btn.querySelector('b').textContent}`,[
+          ['复制名称',async()=>{await App.copyText(name);toast('已复制');}]
+        ]);
+        break;
+      }
       case 'config': await openPanel('config'); break;
       case 'retry': await enter(model.site); break;
       case 'reload': await enter(model.site); break;
@@ -1119,10 +1218,13 @@
       case 'friends': await notifications('user'); break;
       case 'notices': await notifications('group'); break;
       case 'search': search(); break;
-      case 'options': case 'chat': case 'event-chat': {
+      case 'pin': case 'options': case 'chat': case 'event-chat': {
         const key = btn.dataset.key || btn.dataset.idx;
         const item = allRows().find(c => ref(c)===key);
-        if (btn.dataset.do==='options') options(item); else onChat(item);
+        if (!item) break;
+        if (btn.dataset.do==='pin') togglePin(item);
+        else if (btn.dataset.do==='options') options(item);
+        else onChat(item);
         break;
       }
     }
@@ -1154,8 +1256,30 @@
     if (e.target.closest('.top-face')) e.preventDefault();
   });
   home.addEventListener('touchend',e => {
-    if (e.cancelable && pages.querySelector('.bot-picker')) e.preventDefault();
+    if (e.cancelable && pages.querySelector('.bot-picker,.sheet-wrap')) e.preventDefault();
   },{passive:false});
+
+  // Native horizontal scrolling handles direction locking and cancels taps during a swipe.
+  let openSwipe;
+  function closeDialogSwipe() {
+    if (!openSwipe) return false;
+    openSwipe.scrollLeft = 0;
+    openSwipe = null;
+    return true;
+  }
+  home.addEventListener('scroll',e => {
+    const row = e.target;
+    if (row.id==='feed') closeDialogSwipe();
+    if (!row.classList.contains('dialog-swipe')) return;
+    if (row.scrollLeft>0) {
+      if (row!==openSwipe) closeDialogSwipe();
+      openSwipe = row;
+    } else if (row===openSwipe) openSwipe = null;
+  },true);
+  home.addEventListener('click',e => {
+    if (e.target.closest('.dialog-pin')) return;
+    if (closeDialogSwipe() && e.target.closest('.dialog-row')) e.stopPropagation();
+  });
 
   let touch;
   home.addEventListener('touchstart',e => {

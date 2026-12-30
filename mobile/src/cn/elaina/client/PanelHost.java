@@ -47,7 +47,8 @@ final class PanelHost {
     private final String entry;
     private WebView popup;
     private AlertDialog prompt;
-    private boolean ready, checkingBack, leaving, notified, paused;
+    private boolean ready, leaving, notified, paused;
+    private Runnable backTimeout;
     private volatile boolean destroyed;
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -60,7 +61,7 @@ final class PanelHost {
         entry = session.routeUrl(route);
 
         browser = new WebView(activity);
-        browser.setBackgroundColor(0xfffff2f8);
+        browser.setBackgroundColor(0xffeff3ff);
         browser.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
         WebSettings web = browser.getSettings();
         web.setJavaScriptEnabled(true);
@@ -251,11 +252,24 @@ final class PanelHost {
     }
 
     void requestExit(boolean close) {
-        if (!active() || checkingBack) return;
+        if (!active() || backTimeout != null) return;
         if (!ready || !session.allows(browser.getUrl())) { leave(); return; }
-        checkingBack = true;
+        // Only wait for the synchronous navigation check, never for a save or a user prompt.
+        // A WebView that loses the callback must not permanently swallow every later back.
+        Runnable timeout = () -> {
+            backTimeout = null;
+            if (!active() || paused || !container.isAttachedToWindow() || (prompt != null && prompt.isShowing())) return;
+            prompt = new AlertDialog.Builder(activity).setTitle("页面暂未响应")
+                    .setMessage("关闭页面可能丢失未保存的修改。已提交的操作请稍后刷新确认结果。")
+                    .setNegativeButton("继续等待", null)
+                    .setPositiveButton("关闭页面", (dialog, which) -> leave()).show();
+        };
+        backTimeout = timeout;
+        ui.postDelayed(timeout, 2500);
         browser.evaluateJavascript("typeof window.__elainaBack==='function' && window.__elainaBack("+close+")",result -> {
-            checkingBack = false;
+            if (backTimeout != timeout) return;
+            ui.removeCallbacks(timeout);
+            backTimeout = null;
             if (!active() || "true".equals(result)) return;
             if (close || !previousDocument()) leave();
         });

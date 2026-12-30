@@ -9,7 +9,7 @@ window.ElainaActions = (() => {
         mute:'<path fill-rule="evenodd" d="M12 2C6.2 2 2 5.8 2 11c0 3 1.4 5.5 4 7l-.8 4 5.5-2.2C17 20.5 22 16.6 22 11c0-5.2-4.2-9-10-9ZM6 12l-1.3-1.3 14-5 1.3 1.4Z"/><path d="m3 3 18 18" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/>',
         more:'<circle cx="4" cy="12" r="2.3"/><circle cx="12" cy="12" r="2.3"/><circle cx="20" cy="12" r="2.3"/>'
     };
-    const selector='.ec-bubble,.ec-record-card';
+    const selector='.ec-bubble,.ec-record-card,.ec-row:not(.ec-mine) > .face';
     function listen(log,open) {
         let hold, consumed=false;
         const cancel=()=>{ clearTimeout(hold?.timer); hold=null; };
@@ -17,13 +17,13 @@ window.ElainaActions = (() => {
             cancel();
             if (!e.isPrimary || e.button!==0) return;
             consumed=false;
-            const bubble=e.target.closest(selector);
-            if (!bubble || !log.contains(bubble)) return;
+            const target=e.target.closest(selector);
+            if (!target || !log.contains(target)) return;
             const scroll=log.parentElement, top=scroll.scrollTop;
             hold={x:e.clientX,y:e.clientY,timer:setTimeout(()=>{
                 hold=null;
-                if (document.hidden || !bubble.isConnected || Math.abs(scroll.scrollTop-top)>5) return;
-                consumed=open(bubble,e.clientY);
+                if (document.hidden || !target.isConnected || Math.abs(scroll.scrollTop-top)>5) return;
+                consumed=open(target,e.clientY);
             },460)};
         };
         const move=e=>{

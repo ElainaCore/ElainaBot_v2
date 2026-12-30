@@ -1,0 +1,51 @@
+.ec-tools .ec-format:active { color:#0c9dee }
+.ec-draft[data-empty]::before { content:attr(data-placeholder); color:#929aa6; font-size:0.3rem; pointer-events:none; position:absolute }
+.ec-type-actions { display:flex; gap:.18rem }
+.ec-type-actions button {
+    display:flex; align-items:center; justify-content:center; gap:.13rem; flex:1; font-size:.3rem;
+}
+.ec-type-actions svg { width:.36rem; height:.36rem; color:#078ddd }
+.ec-type-list, .ec-card-fields { background:white; overflow:hidden; border-radius:0.29rem }
+.ec-type-list button {
+    display:flex; align-items:center; gap:0.24rem; text-align:left; position:relative;
+    margin:0; border-radius:0; min-height:1.27rem; padding:0.18rem 0.29rem;
+}
+.ec-type-list button+button::before, .ec-card-fields label::before {
+    content:""; position:absolute; top:0; left:1.36rem; right:0; height:1px; background:#eff1f6;
+}
+.ec-type-list button[aria-pressed=true] { color:#038ae0; font-weight:500 }
+.ec-type-list small { display:block; color:#7e8897; font-size:0.245rem; font-weight:400; line-height:1.55 }
+.ec-kind {
+    display:flex; justify-content:center; align-items:center; width:0.82rem; height:0.82rem;
+    border-radius:0.25rem; color:#128fe4; background:#e7f5ff; font-size:0.29rem; font-weight:700;
+}
+[data-format=text] .ec-kind { color:#159678; background:#dff7ee; font-size:0.4rem }
+[data-format=media] .ec-kind { color:#d88a19; background:#fff4dc }
+[data-format=ark] .ec-kind { color:#7465eb; background:#f0ecff }
+[data-format=card] .ec-kind { color:#e76277; background:#ffedf0 }
+.ec-editor { color:#242a36 }
+.ec-recipient { text-align:center; color:#737f90; font-size:0.275rem; margin:-0.22rem 0 0.29rem }
+.ec-editor-head { display:flex; gap:0.16rem }
+.ec-editor-head label {
+    flex:1; min-width:0; background:white; padding:0.11rem 0.24rem 0.15rem;
+    font-size:0.25rem; color:#738098; border-radius:0.23rem;
+}
+.ec-editor select { font:inherit; border:0; outline:0; background:white; min-height:0.55rem }
+.ec-editor-head select { display:block; width:100%; color:#078cdb; font-size:0.31rem; margin-left:-0.06rem }
+.ec-card-fields { margin:0.18rem 0 0; border-radius:0.22rem }
+.ec-card-fields .ec-field { margin:0; position:relative; border-radius:0; padding-top:0.14rem; padding-bottom:0.14rem }
+.ec-card-fields label::before { left:0.25rem }
+.ec-card-fields input { color:#232c3c }
+.ec-editor input::placeholder,.ec-editor textarea::placeholder { color:#9aa3b0 }
+.ec-editor button[data-pick] { display:flex; align-items:center; justify-content:center; color:#078cdb; gap:0.13rem }
+.ec-editor button[data-clear-file] { color:#dd4a4a; font-size:0.28rem; padding:0.15rem }
+.ec-editor .ec-primary { font-weight:500 }
+.ec-editor button:disabled { opacity:0.6 }
+.ec-card-preview {
+    display:flex; flex-direction:column; align-items:stretch; gap:0.08rem;
+    min-width:3.7rem; text-align:left; white-space:normal; letter-spacing:normal;
+}
+.ec-card-preview small { color:#76879a; font-size:0.24rem }
+.ec-card-preview b { color:#172237; font-size:0.34rem; font-weight:600 }
+.ec-card-preview span, .ec-card-preview button { font-size:0.29rem }
+.ec-card-preview .ec-control { border-top:1px solid #e1e9f0; margin-top:0.06rem; padding-top:0.13rem }

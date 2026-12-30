@@ -1,5 +1,5 @@
 #Requires -Version 5.1
-# Headless native and WebView tests in an isolated test package. Run from any directory.
+# Isolated tests run offscreen unless -StatusBar is requested for the window check.
 param(
     [string]$Adb = 'D:\leidian\LDPlayer14\adb.exe',
     [string]$Serial = 'emulator-5554',
@@ -9,7 +9,8 @@ param(
     [string]$PlatformJar,
     [string]$BuildTools,
     [switch]$Screenshots,
-    [switch]$StarRail
+    [switch]$StarRail,
+    [switch]$StatusBar
 )
 $ErrorActionPreference = 'Stop'
 $local = Join-Path $env:USERPROFILE 'tools\android'
@@ -51,7 +52,14 @@ try {
     Copy-Item -Path "$PSScriptRoot\..\assets\*" -Destination "$work\assets" -Recurse
     Copy-Item -LiteralPath "$PSScriptRoot\..\..\web\dist\favicon.png" -Destination "$work\assets\elaina.png"
     Copy-Item -LiteralPath "$PSScriptRoot\..\..\web\dist\assets\markdown.js" -Destination "$work\assets\markdown.js"
-    Invoke-CheckedTool "$BuildTools\aapt2.exe" link -I $PlatformJar --manifest "$PSScriptRoot\AndroidManifest.xml" -A "$work\assets" -o "$work\base.apk"
+    Copy-Item -LiteralPath "$PSScriptRoot\..\..\web\dist\assets\messageLatex.js" -Destination "$work\assets\message-latex.js"
+    Copy-Item -LiteralPath "$PSScriptRoot\..\..\web\dist\MathJax-LICENSE.txt" -Destination "$work\assets\MathJax-LICENSE.txt"
+    Copy-Item -LiteralPath "$PSScriptRoot\..\..\web\dist\assets\messageVoice.worker.js" -Destination "$work\assets\voice-worker.js"
+    Copy-Item -LiteralPath "$PSScriptRoot\..\..\web\dist\assets\silk.wasm","$PSScriptRoot\..\..\web\dist\silk-wasm-LICENSE.txt" -Destination "$work\assets"
+    New-Item -ItemType Directory -Path "$work\res\values" -Force | Out-Null
+    Copy-Item -LiteralPath "$PSScriptRoot\..\res\values\styles.xml" -Destination "$work\res\values\styles.xml"
+    Invoke-CheckedTool "$BuildTools\aapt2.exe" compile --dir "$work\res" -o "$work\res.zip"
+    Invoke-CheckedTool "$BuildTools\aapt2.exe" link -I $PlatformJar --manifest "$PSScriptRoot\AndroidManifest.xml" -A "$work\assets" -o "$work\base.apk" "$work\res.zip"
     $javaSources = (Get-ChildItem -LiteralPath $sources,$PSScriptRoot -Filter '*.java').FullName
     Invoke-CheckedTool "$Jdk\bin\javac.exe" -encoding UTF-8 --release 8 -classpath $PlatformJar -d "$work\classes" @javaSources
     Invoke-CheckedTool "$Jdk\bin\jar.exe" cf "$work\test.jar" -C "$work\classes" .
@@ -85,7 +93,10 @@ try {
     $install = (Invoke-TestAdb install --streaming -R -t "$work\test.apk") -join ' '
     if ($install -notmatch 'Success') { throw "Test APK installation failed: $install" }
     $installed = $true
-    foreach ($phase in @('links', 'login', 'embedded', 'resume', 'webview', 'panel')) {
+    $phases = @('links', 'login')
+    if ($StatusBar) { $phases += 'statusbar' }
+    $phases += @('embedded', 'resume', 'webview', 'panel')
+    foreach ($phase in $phases) {
         $capture = if ($Screenshots) { 'yes' } else { 'no' }
         $result = (Invoke-TestAdb shell am instrument -w -e phase $phase -e screenshots $capture "$package/cn.elaina.client.IntegrationTest") -join " `n"
         Write-Output $result
@@ -93,9 +104,12 @@ try {
         if ($Screenshots -and $phase -eq 'links') {
             Invoke-TestAdb pull "/sdcard/Android/data/$package/files/link-viewer.png" "$PSScriptRoot\build\link-viewer.png"
         }
+        if ($Screenshots -and $phase -eq 'statusbar') {
+            Invoke-TestAdb pull "/sdcard/Android/data/$package/files/window-messages.png" "$PSScriptRoot\build\window-messages.png"
+        }
         if ($Screenshots -and $phase -eq 'webview') {
-            foreach ($page in @('home-login','home-messages','home-contacts','home-analytics','home-extensions',
-                    'cos','cos-open','qq-images','record-card','record-details','chat-info','photo-echo','group-ids','group-access','message-actions','message-center','message-mute')) {
+            foreach ($page in @('home-login','home-messages','home-contacts','contact-remark','home-analytics','home-extensions','ranks-phone','ranks-wide','latex','send-toolbar','send-types','send-ark','sent-cards','send-media',
+                    'cos','cos-open','inline-cos','inline-cos-open','qq-images','record-card','record-details','keyboard-rows','chat-info','photo-echo','group-ids','group-access','group-management','avatar-mention','mention-lines','message-actions','message-center','message-mute')) {
                 Invoke-TestAdb pull "/sdcard/Android/data/$package/files/$page.png" "$PSScriptRoot\build\$page.png"
             }
         }
@@ -105,8 +119,8 @@ try {
                     Invoke-TestAdb pull "/sdcard/Android/data/$package/files/$page.png" "$PSScriptRoot\build\$page.png"
                 }
             }
-            foreach ($page in @('catalog','module-original','module','manager','bot-picker','notices','contacts','remarks','groups','private','contacts-page2','contacts-scrolled','message-member',
-                    'messages','statistics','stats-messages','stats-scenes','stats-active','stats-groups','stats-friends','stats-hourly','stats-recent')) {
+            foreach ($page in @('catalog','module-original','module','manager','market-updating','voice-playing','bot-picker','notices','contacts','remarks','groups','private','contacts-page2','contacts-scrolled','message-member',
+                    'messages','message-pin','statistics','stats-messages','stats-scenes','stats-active','stats-groups','stats-friends','stats-hourly','stats-recent')) {
                 Invoke-TestAdb pull "/sdcard/Android/data/$package/files/$page.png" "$PSScriptRoot\build\$page.png"
             }
         }

@@ -1,18 +1,16 @@
 'use strict';
 // Keep the two time axes independent. Daily charts share the selected date.
 window.createTrends = ({esc,number}) => {
-  const blue = '#169ee5', teal = '#0db498', violet = '#8b5cf6', orange = '#f39a34', rose = '#fc6999';
+  const blue = '#128ff1', teal = '#0eb298', violet = '#8b6be3', orange = '#f09636', rose = '#eb607f';
   const metrics = {
-    msg_total:['消息总量','条',violet], msg_received:['接收消息','条',blue], msg_sent:['发送消息','条',rose],
-    msg_group:['群聊消息','条',violet], msg_private:['私聊消息','条',orange],
-    active_users:['活跃用户','人',teal], active_groups:['活跃群聊','个',blue],
+    msg_total:['消息总量','条',blue], msg_received:['接收消息','条',teal], msg_sent:['发送消息','条',violet],
+    msg_group:['群聊消息','条',blue], msg_private:['私聊消息','条',orange],
+    active_users:['活跃用户','人',teal], active_groups:['活跃群聊','个',violet],
     ev_group_join:['进群','次',blue], ev_group_leave:['退群','次',rose],
     ev_friend_add:['加好友','次',teal], ev_friend_remove:['删好友','次',orange],
-    today_hourly_distribution:['今日','条',violet], yesterday_hourly_distribution:['昨日','条',rose],
-    recent:['消息量','条',violet]
+    today_hourly_distribution:['今日','条',blue], yesterday_hourly_distribution:['昨日','条',violet],
+    recent:['消息量','条',blue]
   };
-  const captions = {messages:'TREND',scenes:'CHATS',active:'ACTIVITY',groups:'GROUPS',
-    friends:'FRIENDS',hourly:'HOURLY',recent:'RECENT'};
   const daily = [
     ['messages','消息趋势',['msg_total','msg_received','msg_sent']],
     ['scenes','群聊与私聊',['msg_group','msg_private']],
@@ -29,22 +27,11 @@ window.createTrends = ({esc,number}) => {
   // Break both stroke and fill at missing observations. A single known day is still a dot.
   function curve(values,x,y,base,color,fill,selected,mini=false) {
     let path = '', start, result = '', dots = '';
-    // Monotone cubic tangents keep smoothed counts within each adjacent pair of samples.
-    function tangent(i) {
-      const a = valid(values[i-1]) ? y(values[i])-y(values[i-1]) : 0;
-      const b = valid(values[i+1]) ? y(values[i+1])-y(values[i]) : 0;
-      return a*b>0 ? 2*a*b/(a+b) : 0;
-    }
     values.forEach((value,i) => {
       if (!valid(value)) return;
       const cx = x(i), cy = y(value);
-      if (!path) {
-        start = cx;
-        path = `M${cx} ${cy}`;
-      } else {
-        const dx = (cx-x(i-1))/3;
-        path += ` C${x(i-1)+dx} ${y(values[i-1])+tangent(i-1)/3} ${cx-dx} ${cy-tangent(i)/3} ${cx} ${cy}`;
-      }
+      if (!path) start = cx;
+      path += `${path?' L':'M'}${cx} ${cy}`;
       if (!valid(values[i+1])) {
         if (fill) result += `<path d="${path}V${base}H${start}Z" fill="${fill}"/>`;
         result += `<path d="${path}" stroke="${color}" stroke-width="${mini?3:5}" stroke-linecap="round" stroke-linejoin="round" fill="none"/>`;
@@ -52,8 +39,8 @@ window.createTrends = ({esc,number}) => {
       }
       const selectedHere = selected===i;
       if (!mini && selectedHere) dots += `<circle cx="${cx}" cy="${cy}" r="18" fill="${color}" opacity=".15"/>`;
-      if (selectedHere || !mini || (!valid(values[i-1]) && !valid(values[i+1])))
-        dots += `<circle cx="${cx}" cy="${cy}" r="${mini?3:selectedHere?9:5}" fill="${selectedHere?'white':color}" stroke="${color}" stroke-width="${selectedHere?4:0}"/>`;
+      if (selectedHere || (!mini && values.length<=14) || (!valid(values[i-1]) && !valid(values[i+1])))
+        dots += `<circle cx="${cx}" cy="${cy}" r="${mini?3:selectedHere?9:5}" fill="white" stroke="${color}" stroke-width="${mini?2.5:4}"/>`;
     });
     return result+dots;
   }
@@ -104,7 +91,7 @@ window.createTrends = ({esc,number}) => {
     const step = Math.max(1,Math.ceil(highest/(order*3)))*order;
     const gap = 600 / Math.max(1,labels.length-1);
     const x = i => 96 + i*gap, y = n => 264 - n/(3*step)*238;
-    const grid = [0,1,2,3].map(i => `<path stroke="#8d7c9d" stroke-opacity=".18" stroke-width="1.5" d="M96 ${y(i*step)}H696"/>
+    const grid = [0,1,2,3].map(i => `<path stroke="#e1e8f2" stroke-width="2" stroke-dasharray="7 6" d="M96 ${y(i*step)}H696"/>
       <text x="77" y="${y(i*step)+8}" text-anchor="end">${tick(i*step)}</text>`).join('');
     // With 12 samples, seven ticks can put two adjacent hour labels against one another.
     const steps = Math.min(labels.length-1,mode==='recent'?5:6);
@@ -127,13 +114,13 @@ window.createTrends = ({esc,number}) => {
         <span>${s.label}</span><b>${read(s.values[selected],s.unit)}</b></button>`;
     }).join('');
     return `<section class="overview-card trends" data-chart="${id}">
-      <div class="overview-title"><span data-caption="${captions[id]}">${title}</span><span class="chart-date" aria-live="polite">${esc(labels[selected])}</span></div>
+      <div class="overview-title">${title}<span class="chart-date" aria-live="polite">${esc(labels[selected])}</span></div>
       <div class="trend-legend">${legend}</div>
       <div class="trend-chart"><svg viewBox="0 0 744 336" aria-hidden="true" text-anchor="middle">
         <defs><linearGradient id="fill-${id}" x1="0" y1="0" x2="0" y2="1">
-          <stop stop-color="${visible[0].color}" stop-opacity=".24"/><stop offset="1" stop-color="${visible[0].color}" stop-opacity=".02"/>
+          <stop stop-color="${visible[0].color}" stop-opacity=".16"/><stop offset="1" stop-color="${visible[0].color}" stop-opacity=".01"/>
         </linearGradient></defs>${grid}
-        <path d="M${x(selected)} 18V264" stroke="#a19aac" stroke-width="2" stroke-dasharray="6 5"/>
+        <path d="M${x(selected)} 18V264" stroke="#9eb1c9" stroke-width="2" stroke-dasharray="6 5"/>
         ${curves}${ticks}</svg>${hit}</div>
       ${summary(id,visible[0],labels)}</section>`;
   }

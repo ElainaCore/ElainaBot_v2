@@ -34,12 +34,13 @@ public final class MainActivity extends Activity {
     private final ExecutorService workers = Executors.newFixedThreadPool(5);
     private WebView view;
     private SiteClient client;
+    private VoicePlayer voice;
     private int picking = -1;
     private FrameLayout screen, panelArea;
     private PanelHost panel;
     private int panelSeq = -1;
     private boolean paused;
-    private volatile int topInset, bottomInset;
+    private volatile int bottomInset;
     private final MediaPicker.Picker picker = new MediaPicker.Picker();
 
     @Override @SuppressLint("SetJavaScriptEnabled")
@@ -47,7 +48,8 @@ public final class MainActivity extends Activity {
         super.onCreate(savedState);
         client = new SiteClient(getApplicationContext());
         view = new WebView(this);
-        view.setBackgroundColor(0xfffff2f8);
+        voice = new VoicePlayer(view,client,workers);
+        view.setBackgroundColor(0xffeff3ff);
         view.setOverScrollMode(View.OVER_SCROLL_NEVER);
         view.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
         WebSettings web = view.getSettings();
@@ -58,6 +60,9 @@ public final class MainActivity extends Activity {
         web.setAllowContentAccess(false);
         web.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         web.setJavaScriptCanOpenWindowsAutomatically(false);
+        // SILK decoding finishes asynchronously after tapping a voice bubble.
+        // The shell policy permits only local blob playback.
+        web.setMediaPlaybackRequiresUserGesture(false);
         CookieManager.getInstance().setAcceptCookie(false);
         view.setWebViewClient(new Assets());
         view.addJavascriptInterface(new Bridge(), "Elaina");
@@ -66,10 +71,7 @@ public final class MainActivity extends Activity {
         setContentView(screen);
         view.setOnApplyWindowInsetsListener((v, bars) -> {
             WindowInsets root = v.getRootWindowInsets();
-            if (root != null) {
-                topInset = root.getStableInsetTop();
-                bottomInset = root.getStableInsetBottom();
-            }
+            if (root != null) bottomInset = root.getStableInsetBottom();
             return v.onApplyWindowInsets(bars);
         });
         view.loadUrl("https://" + HOST + "/index.html");
@@ -100,6 +102,14 @@ public final class MainActivity extends Activity {
                 return blocked();
             }
             try {
+                if (path.equals("/web/assets/silk.wasm"))
+                    return new WebResourceResponse("application/wasm",null,getAssets().open("silk.wasm"));
+                if (path.startsWith("/voice/")) {
+                    byte[] bytes = voice.decoderInput(path);
+                    if (bytes==null) return blocked();
+                    return new WebResourceResponse("application/octet-stream",null,200,"OK",
+                            Collections.singletonMap("Cache-Control","no-store"),new ByteArrayInputStream(bytes));
+                }
                 if (path.matches("/[a-z0-9-]+\\.(html|js|css|png|svg)")) {
                     String kind = path.substring(path.lastIndexOf('.') + 1);
                     String mime = kind.equals("png") ? "image/png" : kind.equals("svg") ? "image/svg+xml" :
@@ -221,6 +231,13 @@ public final class MainActivity extends Activity {
         }
     }
     private final class Bridge {
+        @JavascriptInterface public void playVoice(int ticket, String site, String source) {
+            runOnUiThread(() -> {
+                if (isDestroyed() || isFinishing()) return;
+                if (ticket==0) voice.stop();
+                else if (!paused && panel==null) voice.play(ticket,site,source);
+            });
+        }
         @JavascriptInterface public void panelControl(int seq, String action, String args) {
             runOnUiThread(() -> panelCommand(seq,action,args));
         }
@@ -260,7 +277,7 @@ public final class MainActivity extends Activity {
                 });
             }
         }
-        @JavascriptInterface public String insets() { return topInset + "," + bottomInset; }
+        @JavascriptInterface public int bottomInset() { return bottomInset; }
         @JavascriptInterface public String network() {
             ConnectivityManager mgr = (ConnectivityManager)getSystemService(Context.CONNECTIVITY_SERVICE);
             NetworkCapabilities nc = mgr.getNetworkCapabilities(mgr.getActiveNetwork());
@@ -272,8 +289,8 @@ public final class MainActivity extends Activity {
         }
         @JavascriptInterface public void bars(boolean chat) {
             runOnUiThread(() -> {
-                getWindow().setStatusBarColor(Color.parseColor(chat ? "#ffedf5" : "#fff2f8"));
-                getWindow().setNavigationBarColor(Color.parseColor(chat ? "#faf8ff" : "#f5f6ff"));
+                getWindow().setStatusBarColor(Color.parseColor(chat ? "#f1f1f1" : "#eff3ff"));
+                getWindow().setNavigationBarColor(Color.parseColor(chat ? "#f7f7f7" : "#f4f5f9"));
             });
         }
     }
@@ -307,11 +324,14 @@ public final class MainActivity extends Activity {
     }
     @Override protected void onPause() {
         paused = true;
+        voice.stop();
+        view.evaluateJavascript("window.ElainaVoice && ElainaVoice.stop()",null);
         if (panel != null) panel.pause();
         view.onPause();
         super.onPause();
     }
     @Override protected void onDestroy() {
+        voice.stop();
         removePanel();
         workers.shutdownNow();
         view.removeJavascriptInterface("Elaina");
