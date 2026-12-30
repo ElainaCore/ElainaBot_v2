@@ -52,15 +52,18 @@ function control(label, action, value = '', style = '') {
     return `<button type="button" class="ec-control ${style}" data-act="${action}" data-value="${esc(value)}">${esc(label)}</button>`;
 }
 
+function mentionLabel(id, names) {
+    const name = names?.get(id);
+    return '@'+(name && name !== id ? name : id.length > 12 ? id.slice(0,5)+'…'+id.slice(-4) : id);
+}
+
 function qqText(value, names) {
     let offset = 0, body = '';
     for (const m of value.matchAll(/<@!?([^<>\s]{1,128})>|<qqbot-cmd-input\b([^<>\n]{0,4096})\/?>/gi)) {
         body += esc(value.slice(offset,m.index));
         offset = m.index + m[0].length;
         if (m[1]) {
-            const id = m[1], name = names.get(id);
-            const label = name && name !== id ? name : id.length > 12 ? id.slice(0,5)+'…'+id.slice(-4) : id;
-            body += control('@'+label,'mention',id);
+            body += control(mentionLabel(m[1],names),'mention',m[1]);
         } else {
             const fields = {};
             for (const attr of m[2].matchAll(/\b(text|show)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)) {
@@ -127,6 +130,22 @@ function markdown(text, names, renderPhoto) {
 function parse(value) {
     if (typeof value !== 'string') return value;
     try { return JSON.parse(value); } catch (_) { return null; }
+}
+
+// Some QQ group events put a virtual ID in the text and a different ID in mentions.
+function botMentions(raw, content, groupId) {
+    const payload = parse(raw), data = payload?.d || payload;
+    const group = data?.group_openid || data?.group_id;
+    if (group && String(group) !== groupId) return [];
+    const mentions = data?.mentions;
+    if (!Array.isArray(mentions)) return [];
+    const mine = mentions.filter(m => m?.is_you === true && m.scope !== 'all');
+    if (!mine.length) return [];
+    const ids = new Set(Array.from(content.matchAll(/<@!?([^<>\s]{1,128})>/g), m => m[1]));
+    if (ids.size === 1 && mine.length === mentions.length) return [...ids];
+    // In a mixed mention, never infer the target from position or the bot flag.
+    return mine.flatMap(m => [m.id,m.member_openid,m.union_openid,m.user_openid])
+        .filter(Boolean).map(String).filter(id => ids.has(id));
 }
 
 function keyButton(button) {
@@ -202,7 +221,7 @@ function body(message, text, names, renderPhoto) {
 }
 
 // Chat list previews can end halfway through a Markdown image URL.
-function summary(value) {
+function summary(value, names = App.botNames) {
     const card=typeof value==='string' && value[0]==='[' && window.ElainaComposer?.preview(value);
     if (card) return card.summary;
     const forward = typeof value==='string' && value.includes('的聊天记录]') && window.ElainaRecords?.parse(value);
@@ -217,9 +236,9 @@ function summary(value) {
         .replace(/<?(https?:\/\/[^\s<>]+)>?/gi,(raw,url)=>imageLink(url)?'[图片]':raw)
         .replace(/<qqbot-cmd-input\b([^<>]*)\/?>/gi, (_,args) =>
             args.match(/\bshow\s*=\s*(['"])(.*?)\1/i)?.[2] || args.match(/\btext\s*=\s*(['"])(.*?)\1/i)?.[2] || '[指令]')
-        .replace(/<@!?([^<>\s]{1,128})>/g, (_,id)=>'@'+(id.length>12?id.slice(0,5)+'…'+id.slice(-4):id))
+        .replace(/<@!?([^<>\s]{1,128})>/g, (_,id)=>mentionLabel(id,names))
         .replace(/(^|\n)[ \t]*(?:>+[ \t]*|#{1,6}[ \t]+)/g,' ')
         .replace(/(\*\*|__|~~)(.+?)\1/g,'$2').trim();
 }
 
-window.ElainaRich = {body,keyboard,summary,qqImageHost,imageLink,typeset};
+window.ElainaRich = {body,keyboard,summary,botMentions,qqImageHost,imageLink,typeset};

@@ -220,6 +220,24 @@ class Robot:
                     if sender is not None:
                         uid = self.members[sender]['user_id']
                         self.messages['group', gid][-1].update(user_id=uid, nickname=self.names[uid])
+            elif i == 6 and appid == '100001' and not prefix:
+                self.payload.update(bot_id='PROFILE100001', union_openid='UNION100001', bot_openids=['GROUP100001'])
+                self.add('group', gid, '<@LATE100001> 菜单', False, 19)
+                self.messages['group', gid][-1]['raw_available'] = False
+                self.add('group', gid, '<@PROFILE100001> 签到', False, 18)
+                self.add('group', gid, '<@!UNION100001> 帮助', False, 17)
+                self.add('group', gid, '<@OTHERBOT> <@!MEMBER100001> <@U1000010>', False, 16)
+                self.messages['group', gid][-1]['raw_message'] = json.dumps({'group_openid': gid, 'mentions': [
+                    {'bot': True, 'id': 'OTHERBOT'}, {'is_you': True, 'member_openid': 'MEMBER100001'}, {'id': 'U1000010'}]})
+                self.add('group', gid, '<@16BD900000000000000000000000C68F> 余额', False, 15)
+                self.messages['group', gid][-1]['raw_available'] = False
+                self.add('group', gid, '<@!16BD900000000000000000000000C68F> 领取利息', False, 14)
+                self.messages['group', gid][-1]['raw_message'] = json.dumps({'t': 'GROUP_MESSAGE_CREATE', 'd': {
+                    'group_openid': gid, 'mentions': [{'is_you': True, 'id': 'REAL100001'}]}})
+                self.add('group', gid, '<@GROUP100001> 查询积分', False, 13)
+                self.messages['group', gid][-1].update(raw_available=False, reference={
+                    'author': '江山雾笼烟雨瑶', 'text': '<@16BD900000000000000000000000C68F> 余额'})
+                continue
             if i == 7 and appid == '100001' and prefix:
                 self.add('group', gid, '[语音]/api/media/' + 'c'*32 + '.silk', False, 20)
                 self.add('group', gid, '手机录音\n[语音]/api/media/' + 'a'*32 + '.silk', True, 19)
@@ -330,8 +348,13 @@ class Robot:
             page = rows[start:end]
             if body.get('include_raw') is False:
                 page = [dict(row, raw_message='') for row in page]
-            return ok(dict(messages=page, last_msg_id='' if cursor else reply,
-                           oldest_date=page[0]['date'] if page else '', has_more=start > 0, next_cursor=str(start) if start else ''))
+            result = dict(messages=page, last_msg_id='' if cursor else reply,
+                          oldest_date=page[0]['date'] if page else '', has_more=start > 0, next_cursor=str(start) if start else '')
+            if key == ('group', 'G1000016') and not self.prefix:
+                # The first page predates the server learning this alias. No message changes on refresh.
+                result['bot_openids'] = getattr(self, 'known_ids', [])
+                self.known_ids = ['LATE100001']
+            return ok(result)
         if body.get('msg_id') and body['msg_id'] != reply:
             return error('无效回复 ID')
         text = body.get('content', '').strip()

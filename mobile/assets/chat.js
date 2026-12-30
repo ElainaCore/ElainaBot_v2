@@ -86,6 +86,9 @@
         img.src = src;
     }
 
+    function referenceText(ref,names) {
+        return (ref.author || '引用消息')+'　'+(window.ElainaRich?.summary(ref.text,names) || ref.text);
+    }
     function messageBody(message, names) {
         const {esc} = App;
         let raw = String(message.content || '').replace(/\r\n?/g,'\n');
@@ -110,7 +113,7 @@
         }
         text = text.replace(/(\[(?:视频|文件)\])\s*(?:https?:\/\/|\/api\/media\/)\S+$/i, '$1');
         const ref = message.reference;
-        const quote = ref && ref.text ? `<blockquote>${esc(ref.author || '引用消息')}　${esc(window.ElainaRich?.summary(ref.text) || ref.text)}</blockquote>` : '';
+        const quote = ref?.text ? `<blockquote>${esc(referenceText(ref,names))}</blockquote>` : '';
         const card = message.is_self && ElainaComposer.preview(text);
         const content = message.sendType==='text' ? esc(text) :
             card?.html || (window.ElainaRich ? ElainaRich.body(message,text,names,renderPhoto) : esc(text));
@@ -175,7 +178,7 @@
         const heading = () => `<span>${esc(title)}${count()}</span>
             ${group?.recv_msg_setting || group?.is_full_access ? `<i aria-label="消息接收范围">${icon('ear')}</i>` : ''}`;
         const btn = (key, name) => `<button type="button" class="ec-btn" data-act="${key}" aria-label="${name}">${icon(key)}</button>`;
-        let closed = false, timer, resizeObserver, keyObserver, releaseHold;
+        let closed = false, timer, resizeObserver, rawObserver, releaseHold;
         const root = App.pushPage(`
             <section class="ec-chat">
                 <header class="ec-toolbar">
@@ -210,7 +213,7 @@
             releaseHold?.();
             document.removeEventListener('visibilitychange', refresh);
             if (resizeObserver) resizeObserver.disconnect();
-            keyObserver?.disconnect();
+            rawObserver?.disconnect();
         });
         const find = key => root.querySelector(key);
         const scroller = find('.ec-scroll'), earlier = find('.ec-earlier'), log = find('.ec-log');
@@ -235,7 +238,7 @@
         let stickBottom = true, followTop = -1, unread = 0, panel = '', modal = 0, retryAt = 0, quote = null;
         const roles = new Map(), pendingRoles = new Set();
         const alive = () => !closed && root.isConnected && App.bot && String(App.bot.appid) === target.appid;
-        const names = new Map();
+        const botNames = App.botNames, names = new Map(botNames);
         if (!group) names.set(target.chat_id, title);
         const editor = ElainaDraft(input,names,updateInput,submit);
         let entries = new Map(), ordered = [], anchor = null, touching = false, gap = false;
@@ -305,45 +308,80 @@
         log.addEventListener('load',reflow,true);
         log.addEventListener('error',reflow,true);
 
-        // Only request the raw record for keyboards near the viewport. Keep
-        // the button markup, never the rest of the raw payload, in memory.
-        let activeKeys = 0;
-        const keyQueue = new Set();
-        function queueKeys(node) {
-            if (!node?.hasAttribute('data-pending')) return;
-            keyObserver?.unobserve(node);
-            keyQueue.add(node);
-            drainKeys();
+        function rememberBotIds(ids) {
+            if (!group || !bot.name || !Array.isArray(ids)) return false;
+            let changed = false;
+            for (const id of ids) {
+                if (!id || botNames.has(id)) continue;
+                botNames.set(id,bot.name);
+                names.set(id,bot.name);
+                changed = true;
+            }
+            return changed;
         }
-        async function drainKeys() {
-            if (!alive() || activeKeys >= 2 || !keyQueue.size) return;
-            const node = keyQueue.values().next().value;
-            keyQueue.delete(node);
+        function learnMentions(m,raw) {
+            if (!group || m.is_self || !m.content?.includes('<@')) return false;
+            return rememberBotIds(ElainaRich.botMentions(raw,m.content,target.chat_id));
+        }
+        function missingMention(row) {
+            return [...row.querySelectorAll('[data-act=mention]')].some(el=>!names.has(el.dataset.value));
+        }
+        function refreshMentions() {
+            for (const el of log.querySelectorAll('[data-act=mention]')) {
+                const name = names.get(el.dataset.value);
+                if (name && name !== el.dataset.value && el.textContent !== '@'+name) el.textContent = '@'+name;
+            }
+            for (const {message,node} of entries.values()) {
+                const ref = message.reference;
+                if (!ref?.text?.includes('<@')) continue;
+                const block = node.querySelector('.ec-bubble > blockquote');
+                if (block) block.textContent = referenceText(ref,names);
+            }
+            if (quote) renderQuote();
+            reflow();
+        }
+
+        // Share the bounded, near-viewport raw lookup for keyboards and unknown
+        // mentions on older stations. Keep only the rendered controls and names.
+        let activeRaw = 0;
+        const rawQueue = new Set();
+        function queueRaw(node) {
+            if (!node?.hasAttribute('data-pending')) return;
+            rawObserver?.unobserve(node);
+            rawQueue.add(node);
+            drainRaw();
+        }
+        async function drainRaw() {
+            if (!alive() || activeRaw >= 2 || !rawQueue.size) return;
+            const node = rawQueue.values().next().value;
+            rawQueue.delete(node);
             const item = entries.get(node.closest('[data-message]')?.dataset.message);
-            if (!item || !node.isConnected) return drainKeys();
-            const m = item.message;
-            activeKeys++;
             node.removeAttribute('data-pending');
+            const keyboard = node.matches('.ec-keyboard');
+            if (!item || !node.isConnected || (!keyboard && !missingMention(node))) return drainRaw();
+            const m = item.message;
+            activeRaw++;
             node.setAttribute('aria-busy','true');
             try {
                 const data = await api('/api/message/history',{...target,date:m.date,raw_id:m.id});
                 if (!alive() || !node.isConnected || m.recalled) return;
-                const board = ElainaRich.keyboard(data.raw_message);
+                if (learnMentions(m,data.raw_message)) refreshMentions();
+                const board = keyboard && ElainaRich.keyboard(data.raw_message);
                 if (board) {
                     node.innerHTML = board;
                     reflow();
                 }
             } catch (_) {
-                if (alive() && node.isConnected) node.setAttribute('data-retry','');
+                if (keyboard && alive() && node.isConnected) node.setAttribute('data-retry','');
             } finally {
                 node.removeAttribute('aria-busy');
-                activeKeys--;
-                drainKeys();
+                activeRaw--;
+                drainRaw();
             }
         }
         if (window.IntersectionObserver) {
-            keyObserver = new IntersectionObserver(batch => {
-                for (const entry of batch) if (entry.isIntersecting) queueKeys(entry.target);
+            rawObserver = new IntersectionObserver(batch => {
+                for (const entry of batch) if (entry.isIntersecting) queueRaw(entry.target);
             }, {root:scroller, rootMargin:'500px 0px'});
         }
 
@@ -354,7 +392,6 @@
         }
         function redraw() {
             const updated = new Map(), parts = [], pending = [];
-            for (const m of rows) if (!m.is_self && m.user_id && m.nickname) names.set(String(m.user_id),m.nickname);
             let previous = '';
             for (const m of rows.concat(outbox)) {
                 const key = keyOf(m), old = entries.get(key);
@@ -386,6 +423,11 @@
                     }
                     const board = node.querySelector('.ec-keyboard[data-pending]');
                     if (board) pending.push(board);
+                    else if (group && !m.is_self && m.raw_available && !m.raw_message && m.date && m.id &&
+                        m.content?.includes('<@') && missingMention(node)) {
+                        node.setAttribute('data-pending','');
+                        pending.push(node);
+                    }
                 }
                 if (label) parts.push(label);
                 parts.push(node);
@@ -396,8 +438,9 @@
             for (const [key,old] of entries) {
                 const item = updated.get(key);
                 if (old.node !== item?.node) {
-                    const board = old.node.querySelector('.ec-keyboard');
-                    if (board) { keyObserver?.unobserve(board); keyQueue.delete(board); }
+                    const source = old.node.querySelector('.ec-keyboard[data-pending]') || old.node;
+                    rawObserver?.unobserve(source);
+                    rawQueue.delete(source);
                     old.node.remove();
                 }
                 if (old.label && old.label !== item?.label) old.label.remove();
@@ -411,15 +454,15 @@
             ElainaVoice.sync(log);
             ordered = Array.from(entries.values());
             reflow();
-            for (const board of pending) {
-                if (keyObserver) keyObserver.observe(board);
-                else queueKeys(board);
+            for (const node of pending) {
+                if (rawObserver) rawObserver.observe(node);
+                else queueRaw(node);
             }
-            // Prime visible keys even in a WebView awaiting its first compositor frame.
+            // Prime visible rows even in a WebView awaiting its first compositor frame.
             const bounds = scroller.getBoundingClientRect();
-            for (const board of pending) {
-                const rect = board.getBoundingClientRect();
-                if (rect.bottom >= bounds.top-500 && rect.top <= bounds.bottom+500) queueKeys(board);
+            for (const node of pending) {
+                const rect = node.getBoundingClientRect();
+                if (rect.bottom >= bounds.top-500 && rect.top <= bounds.bottom+500) queueRaw(node);
             }
         }
         let botAdmin=false;
@@ -511,10 +554,26 @@
             }
             ready = true;
             if (groupPage && !older) readUnionId(groupPage);
-            if (!dirty) return;
+            // The server may learn another mention ID after the initial bot list was loaded.
+            let namesChanged = rememberBotIds(page.bot_openids);
+            if (!dirty) {
+                if (namesChanged) refreshMentions();
+                return;
+            }
+            for (const m of incoming) {
+                if (m.is_self || m.recalled) continue;
+                for (const id of [m.user_id,m.raw_user_id]) {
+                    if (id && m.nickname && !botNames.has(String(id)) && names.get(String(id)) !== m.nickname) {
+                        names.set(String(id),m.nickname);
+                        namesChanged = true;
+                    }
+                }
+                if (m.raw_message && learnMentions(m,m.raw_message)) namesChanged = true;
+            }
             if (!older && !reset && (!stickBottom || touching)) unread += added.length;
             loadLabel();
             redraw();
+            if (namesChanged && !reset) refreshMentions();
             if (group) senderRoles(incoming);
             if (quote && rows.find(m=>keyOf(m)===keyOf(quote))?.recalled) setQuote(null);
             if (touching) updateJump();
@@ -997,12 +1056,15 @@
                     .then(data=>{if (data?.raw_message) display(data.raw_message);})
                     .catch(()=>{}); // Keep the parsed text if the station no longer retains raw events.
         }
-        function setQuote(message) {
-            quote = message;
+        function renderQuote() {
             const line = find('.ec-quote');
             line.hidden = !quote;
-            const preview = quote && (window.ElainaRich?.summary(quote.content) || quote.content);
+            const preview = quote && (window.ElainaRich?.summary(quote.content,names) || quote.content);
             line.querySelector('span').textContent = quote ? `${quote.nickname || quote.user_id}　${preview || '[消息]'}` : '';
+        }
+        function setQuote(message) {
+            quote = message;
+            renderQuote();
             if (quote) input.focus();
             reflow();
         }
@@ -1017,7 +1079,7 @@
         }
         function recall(message) {
             const who=message.is_self?bot.name:message.nickname || message.user_id;
-            const excerpt=String(window.ElainaRich?.summary(message.content) || message.content || '[消息]').slice(0,180);
+            const excerpt=String(window.ElainaRich?.summary(message.content,names) || message.content || '[消息]').slice(0,180);
             confirmAction('撤回',`从「${title}」撤回这条消息？\n${who || '发送者'}：${excerpt}`,async confirm=>{
                 if (!message.is_self) await getRoles(message.user_id?[message.user_id]:[]);
                 if (!present(confirm)) return;
@@ -1284,12 +1346,12 @@
                 case 'label': {
                     const board = button.closest('.ec-keyboard');
                     if (board?.matches('[data-pending],[aria-busy]')) {
-                        queueKeys(board);
+                        queueRaw(board);
                         toast('正在读取按钮');
                     } else if (board?.hasAttribute('data-retry')) {
                         board.removeAttribute('data-retry');
                         board.setAttribute('data-pending','');
-                        queueKeys(board);
+                        queueRaw(board);
                         toast('正在重新读取按钮');
                     } else toast('该消息只记录了按钮名称');
                     break;

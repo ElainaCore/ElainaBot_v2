@@ -1109,6 +1109,27 @@ final class WebViewSmoke {
         feed("冷曦Elaina");
     }
 
+    private void checkBotMentions(boolean screenshots) throws Exception {
+        String chat = "#feed .dialog-row[data-key='group.G1000016']";
+        expect("Group preview uses the active bot name", "document.querySelector("+JSONObject.quote(chat)+")?.textContent.includes('@冷曦Elaina 查询积分')");
+        click(chat);
+        expect("Profile, union, cached group and old virtual mentions", "(()=>{"
+                + "const labels=[...document.querySelectorAll('.ec-log [data-act=mention]')];"
+                + "return labels.slice(1).map(el=>el.textContent).join(',')==='@冷曦Elaina,@冷曦Elaina,@OTHERBOT,@冷曦Elaina,@江山雾笼烟雨瑶,@冷曦Elaina,@冷曦Elaina,@冷曦Elaina'"
+                + " && labels[7].dataset.value==='16BD900000000000000000000000C68F'"
+                + " && document.querySelector('.ec-bubble > blockquote')?.textContent.includes('@冷曦Elaina 余额')})()");
+        eval("Object.defineProperty(document,'hidden',{value:false,configurable:true});"
+                + "document.dispatchEvent(new Event('visibilitychange'));delete document.hidden");
+        expect("A newly learned alias updates an unchanged row",
+                "document.querySelector('[data-value=LATE100001]')?.textContent==='@冷曦Elaina'");
+        expect("No guess for ambiguous, malformed or unrelated events",
+                "(()=>{const check=(mentions,group_id='G')=>ElainaRich.botMentions({mentions,group_id},'<@other> <@user>','G').length===0;"
+                + "return check([{is_you:true}]) && check([{bot:true,id:'other'}]) && check([{is_you:'true',id:'other'}])"
+                + " && check([{is_you:true,id:'other'}],'other-group') && !ElainaRich.botMentions('{','<@other>','G').length})()");
+        if (screenshots) capture("bot-mention");
+        click(".ec-toolbar [data-act=back]");
+    }
+
     private void checkRichChat(boolean screenshots) throws Exception {
         expect("Markdown photo", "document.querySelector('.ec-markdown .ec-photo img')?.src"
                 + ".endsWith('/api/media/0123456789abcdef0123456789abcdef.jpg')");
@@ -1336,6 +1357,7 @@ final class WebViewSmoke {
             checkQqPhotos(screenshots);
             checkRecords(screenshots);
             checkLatex(screenshots);
+            checkBotMentions(screenshots);
             checkMessageActions(screenshots);
             expect("Search leads directly to conversations without helper, host row or verification icons",
                     "document.querySelector('#feed .msg-search + .dialog-swipe > .dialog-row[data-do=chat]') && "
@@ -1421,6 +1443,7 @@ final class WebViewSmoke {
             click("[data-do=choose][data-idx='1']");
             feed("伊蕾娜助手");
             expect("No pins from another bot","!document.querySelector('.dialog-row.is-pinned')");
+            expect("No mention names from another bot", "ElainaRich.summary('<@GROUP100001> <@MEMBER100001>')==='@GROUP100001 @MEMBER100001'");
             click(".nav [data-idx='2']");
             contactList("全量群","G1000020,G1000021,G1000023,G1000024,G1000026,G1000027,G1000028");
             click(".top-left");

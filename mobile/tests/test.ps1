@@ -105,7 +105,7 @@ try {
         }
         if ($Screenshots -and $phase -eq 'webview') {
             foreach ($page in @('home-login','home-messages','home-contacts','contact-remark','home-analytics','home-extensions','ranks-phone','ranks-wide','latex','send-toolbar','send-types','send-ark','sent-cards','send-media',
-                    'cos','cos-open','inline-cos','inline-cos-open','qq-images','record-card','record-details','keyboard-rows','chat-info','photo-echo','group-ids','group-access','group-management','avatar-mention','mention-lines','message-actions','message-center','message-mute')) {
+                    'cos','cos-open','inline-cos','inline-cos-open','qq-images','record-card','record-details','keyboard-rows','chat-info','photo-echo','group-ids','group-access','group-management','avatar-mention','bot-mention','mention-lines','message-actions','message-center','message-mute')) {
                 Invoke-TestAdb pull "/sdcard/Android/data/$package/files/$page.png" "$PSScriptRoot\build\$page.png"
             }
         }

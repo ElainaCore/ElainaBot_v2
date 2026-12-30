@@ -165,6 +165,7 @@
     if (e.target.matches?.('.face img')) e.target.remove();
   },true);
   window.App = {api,esc,avatar,toast,pushPage,back,get bot(){return model?.bot;},
+    get botNames(){return model?.botNames;},
     openLink:url => call('external',{url}),
     playVoice:(ticket,source) => Elaina.playVoice(ticket,model?.site.id || '',source),
     copyId:value => call('copyId',{value}),
@@ -193,6 +194,14 @@
   const arrow = icon('arrow',34,3.8);
   const readyBot = b => b.enabled !== false && b.connection_type !== '-';
   const botStatus = b => !readyBot(b) ? '未启动' : b.connection_status || (b.connected?'已连接':'未连接');
+  function botNames(bot) {
+    const names = new Map();
+    const ids = Array.isArray(bot.bot_openids) ? bot.bot_openids : [];
+    for (const id of [bot.bot_id,bot.union_openid,bot.robot_qq,bot.appid,...ids]) {
+      if (id && bot.name) names.set(String(id),bot.name);
+    }
+    return names;
+  }
   async function fetchBots() {
     const data = await api('/api/bots');
     if (!Array.isArray(data?.bots)) throw new Error('站点没有返回机器人列表');
@@ -391,7 +400,10 @@
       scope.bots = bots;
       const active = scope.bots.find(b=>b.appid===scope.bot?.appid && readyBot(b));
       if (active || (!scope.bot && !scope.bots.some(readyBot))) {
-        if (active) Object.assign(scope.bot,active);
+        if (active) {
+          Object.assign(scope.bot,active);
+          scope.botNames = botNames(active);
+        }
         if (section===3 && (route==='plugins' || route==='market')) run(scope.overview.load)(section,true);
         return;
       }
@@ -509,6 +521,7 @@
         if (site.appid !== bot.appid) scope.site = await call('choose',{id:site.id,appid:bot.appid});
         if (scope !== model) return;
         scope.bot = bot;
+        scope.botNames = botNames(bot);
         scope.prefKey = 'prefs.'+site.id+'.'+bot.appid;
         try { scope.prefs = JSON.parse(localStorage.getItem(scope.prefKey)) || {}; } catch (_) {}
       }
