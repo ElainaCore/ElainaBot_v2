@@ -37,11 +37,22 @@ window.ElainaGroup = (() => {
         }
         return rows;
     }
-    function status(group) {
+    function access(group) {
         const left = flag(group.in_group)===false;
         const full = flag(group.is_full_access) ?? (group.recv_msg_setting ? group.recv_msg_setting==='all' : null);
+        return {left,full:!left && full,active:!left && flag(group.allow_proactive_msg)};
+    }
+    function avatarStatus(group) {
+        const {full,active} = access(group);
+        const dot = (kind,label,value) => {
+            const text = label+'：'+(value==null?'未获取':value?'已开启':'未开启');
+            return `<span class="${kind}-dot${value?' enabled':''}" role="img" aria-label="${text}" title="${text}"></span>`;
+        };
+        return `<span class="group-status">${dot('full-access','全量接入',full)}${dot('proactive','主动消息',active)}</span>`;
+    }
+    function status(group) {
+        const {left,full,active} = access(group);
         const text = left?(group.removed?'群已不存在':'已退群'):full==null?'未获取':full?'全量接入':'标准接入';
-        const active = !left && flag(group.allow_proactive_msg);
         return `<span class="ec-access${left || full==null?' inactive':''}">${text}</span>`+
             (active?'<span class="ec-access proactive">主动接入</span>':'');
     }
@@ -91,5 +102,5 @@ window.ElainaGroup = (() => {
         return flag(group.in_group)!==false && !list(group.admin_permissions)
             .some(p=>p?.permission==='recall_others_message' && flag(p.group_authorized)===false);
     }
-    return {profile,permissions,render,renderReply,refreshed,mayRecallOthers};
+    return {profile,permissions,avatarStatus,render,renderReply,refreshed,mayRecallOthers};
 })();

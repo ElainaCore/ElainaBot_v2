@@ -31,7 +31,7 @@ final class EmbeddedSmoke {
     private MainActivity activity;
     private FrameLayout root;
     private WebView shell, panel;
-    private int checks, height = 390;
+    private int checks, width = 360, height = 390;
 
     EmbeddedSmoke(Instrumentation runner) { this.runner = runner; }
 
@@ -65,7 +65,7 @@ final class EmbeddedSmoke {
     private void layout() {
         if (root.isAttachedToWindow()) return;
         float density = root.getResources().getDisplayMetrics().density;
-        int w = Math.round(360*density), h = Math.round(height*density);
+        int w = Math.round(width*density), h = Math.round(height*density);
         root.measure(View.MeasureSpec.makeMeasureSpec(w,View.MeasureSpec.EXACTLY),
                 View.MeasureSpec.makeMeasureSpec(h,View.MeasureSpec.EXACTLY));
         root.layout(0,0,w,h);
@@ -548,6 +548,87 @@ final class EmbeddedSmoke {
                 +"return r.bottom<=document.querySelector('#shell').getBoundingClientRect().bottom && "
                 +"b.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2))})");
     }
+    private void pickerEdges(int w, int h) throws Exception {
+        width=w;
+        height=h;
+        expect(shell,"Picker and backdrop cover the entire "+w+"x"+h+" content area",
+                "(()=>{const {clientWidth:w,clientHeight:h}=document.documentElement,"
+                +"layer=document.querySelector('.sheet-wrap'),picker=layer?.querySelector('.bot-picker');"
+                +"if (!picker || Math.abs(w-"+w+")>1 || Math.abs(h-"+h+")>1) return false;"
+                +"return [layer,picker].every(el=>{const r=el.getBoundingClientRect();"
+                +"return Math.abs(r.left)<1 && Math.abs(r.right-w)<1 && Math.abs(r.bottom-h)<1})"
+                +" && [1,w-2].every(x=>document.elementFromPoint(x,1)===layer"
+                +" && picker.contains(document.elementFromPoint(x,h-2)))})()");
+    }
+
+    private void videoMessages(boolean screenshots) throws Exception {
+        String chat="#feed .dialog-row[data-key='group.G1000016']";
+        click(shell,chat);
+        expect(shell,"Video cards keep the quote and captions without loading media",
+                "document.querySelectorAll('.ec-log [data-act=play-video]').length===4 && !document.querySelector('video')"
+                +" && document.querySelector('.ec-log blockquote').textContent==='星海　[视频]'"
+                +" && document.querySelector('.ec-log').textContent.includes('之前拍的')"
+                +" && document.querySelector('.ec-log').textContent.includes('刚刚拍的小视频')"
+                +" && !document.querySelector('.ec-log').textContent.includes('/api/media/')");
+        click(shell,".ec-log .ec-row:not(.ec-mine) [data-video*='/api/media/dddd']");
+        eval(shell,"window.clip=document.querySelector('.ec-player video')");
+        expect(shell,"Station MP4 plays with real decoded frames and controls",
+                "clip?.controls && clip.videoWidth===160 && clip.currentTime>0 && !clip.paused");
+        eval(shell,"ElainaVideo.pause();clip.currentTime=3");
+        expect(shell,"Paused seek","clip.paused && !clip.seeking && Math.abs(clip.currentTime-3)<.1");
+        runner.runOnMainSync(activity::onBackPressed);
+        expect(shell,"Back releases the source and keeps the chat",
+                "!document.querySelector('video') && !clip.hasAttribute('src') && document.querySelector('.ec-chat')");
+        expect(shell,"Only the played video has a poster and duration",
+                "document.querySelectorAll('.ec-log .ec-video canvas').length===1"
+                +" && document.querySelector('.ec-video canvas~span').textContent==='0:06'");
+        if (screenshots) capture("video-message");
+        click(shell,".ec-log [data-video='']");
+        expect(shell,"Resolve legacy video from original attachment","document.querySelector('.ec-player video')?.currentTime>0");
+        click(shell,".ec-video-close");
+        click(shell,".ec-log [data-video*='/api/media/eeee']");
+        expect(shell,"Expired video can retry","document.querySelector('.ec-player [role=status] button')?.hidden===false");
+        click(shell,".ec-player [role=status] button");
+        expect(shell,"Retry finishes on failure","document.querySelector('.ec-player [role=status] button')?.hidden===false");
+        click(shell,".ec-video-close");
+
+        SiteClient client=new SiteClient(runner.getTargetContext());
+        String site=new JSONObject(client.call("sites","{}")).getJSONObject("data").getString("active");
+        String path="/api/media/dddddddddddddddddddddddddddddddd.mp4";
+        android.webkit.WebResourceResponse part=client.video(site,path,"bytes=4-7");
+        try (java.io.InputStream in=part.getData()) {
+            if (part.getStatusCode()!=206 || !"4".equals(part.getResponseHeaders().get("Content-Length"))
+                    || in.read()!='f' || in.read()!='t' || in.read()!='y' || in.read()!='p' || in.read()!=-1)
+                throw new AssertionError("Incorrect MP4 byte range");
+        }
+        if (client.video(site,path,"bytes=1-2,3-4")!=null || client.video(site,"/api/auth/check",null)!=null)
+            throw new AssertionError("Video route accepted an invalid request");
+        File file=new File(activity.getCacheDir(),"sample.mp4");
+        try (java.io.InputStream in=client.video(site,path,null).getData(); FileOutputStream out=new FileOutputStream(file)) {
+            byte[] buf=new byte[4096];
+            int n;
+            while ((n=in.read(buf))!=-1) out.write(buf,0,n);
+        }
+        String selection=new JSONObject().put("name",file.getName()).put("mime","video/mp4")
+                .put("token",MediaPicker.issue(android.net.Uri.fromFile(file))).toString();
+        eval(shell,"window.originalPick=App.pickMedia;App.pickMedia=async kind=>kind==='gallery'?("+selection+"):null");
+        click(shell,".ec-tools [data-act=image]");
+        expect(shell,"Gallery recognizes video","document.querySelector('.ec-sheet h3')?.textContent==='发送视频'");
+        click(shell,".ec-sheet .ec-primary");
+        eval(shell,"App.pickMedia=originalPick");
+        String last=".ec-log .ec-row:last-child .ec-video";
+        expect(shell,"Local video preview","document.querySelector('.ec-log [data-delivery]')?.textContent==='已发送'"
+                +" && document.querySelector('"+last+"')?.dataset.video.includes('/video/')");
+        click(shell,last);
+        expect(shell,"Play upload before history arrives","document.querySelector('.ec-player video')?.currentTime>0");
+        click(shell,".ec-video-close");
+        expect(shell,"Reconcile one video using its permanent station path",
+                "!document.querySelector('.ec-log [data-delivery]') && document.querySelectorAll('.ec-log .ec-video').length===5"
+                +" && document.querySelector('"+last+"')?.dataset.video.endsWith('"+path+"')");
+        runner.runOnMainSync(activity::onBackPressed);
+        expect(shell,"Video chat closed","!document.querySelector('.ec-chat')");
+    }
+
     private void voiceMessages(boolean screenshots) throws Exception {
         click(shell,"#feed .dialog-row[data-key='group.G1000017']");
         expect(shell,"Three voice attachments, no media paths","document.querySelectorAll('.ec-log .ec-voice').length===3"
@@ -844,10 +925,17 @@ final class EmbeddedSmoke {
             open("module-test","MODULE");
             click(shell,".nav [data-idx='0']");
             returned("document.querySelector('#feed .dialog-row') && App.bot.appid==='100001'");
+            int normalBar=ui(()->activity.getWindow().getStatusBarColor());
             holdAvatar();
+            pickerEdges(360,640);
+            until("Picker dims the Android status bar",()->ui(()->activity.getWindow().getStatusBarColor()!=normalBar));
             if (screenshots) capture("bot-picker");
+            pickerEdges(600,1040);
+            if (screenshots) capture("bot-picker-wide");
+            pickerEdges(360,640);
             runner.runOnMainSync(activity::onBackPressed);
             expect(shell,"Dismiss picker without switching", "!document.querySelector('#pages .layer') && App.bot.appid==='100001'");
+            until("Closing picker restores the Android status bar",()->ui(()->activity.getWindow().getStatusBarColor()==normalBar));
             pinDialogs(screenshots);
             swipeBackFromChat(screenshots);
             statistics(screenshots);
@@ -862,6 +950,7 @@ final class EmbeddedSmoke {
             contactPages(screenshots);
             holdReceivedMessage(screenshots);
             voiceMessages(screenshots);
+            videoMessages(screenshots);
             return checks;
         } finally {
             if (activity!=null) ui(() -> {runner.callActivityOnDestroy(activity);return null;});

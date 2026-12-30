@@ -36,6 +36,7 @@ public final class MainActivity extends Activity {
     private WebView view;
     private SiteClient client;
     private VoicePlayer voice;
+    private MessageStream messages;
     private int picking = -1;
     private BackSwipeLayout screen;
     private FrameLayout panelArea;
@@ -63,11 +64,12 @@ public final class MainActivity extends Activity {
         web.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         web.setJavaScriptCanOpenWindowsAutomatically(false);
         // SILK decoding finishes asynchronously after tapping a voice bubble.
-        // The shell policy permits only local blob playback.
+        // Video playback is also started explicitly by the chat play button.
         web.setMediaPlaybackRequiresUserGesture(false);
         CookieManager.getInstance().setAcceptCookie(false);
         view.setWebViewClient(new Assets());
         view.addJavascriptInterface(new Bridge(), "Elaina");
+        messages = new MessageStream(view,client,workers);
         screen = new BackSwipeLayout(this);
         screen.addView(view,new FrameLayout.LayoutParams(-1,-1));
         setContentView(screen);
@@ -84,7 +86,7 @@ public final class MainActivity extends Activity {
                 || host.matches("[A-Za-z0-9.-]+\\.(qq\\.com|qpic\\.cn|qlogo\\.cn|myqcloud\\.com|gtimg\\.cn)");
     }
 
-    // Only bundled code can reach the native bridge. Remote content is limited to images.
+    // Only bundled code can reach the native bridge. Remote content is limited to media.
     private final class Assets extends WebViewClient {
         private WebResourceResponse blocked() {
             return new WebResourceResponse("text/plain","utf-8",403,"Forbidden",
@@ -118,6 +120,16 @@ public final class MainActivity extends Activity {
                             kind.equals("js") ? "application/javascript" : "text/" + kind;
                     return new WebResourceResponse(mime, kind.equals("png") ? null : "utf-8",
                             getAssets().open(path.substring(1)));
+                }
+                if (!request.isForMainFrame() && uri.getQuery()==null &&
+                        path.matches("/sites/[A-Za-z0-9_-]+/(api/media/[^/]+\\.mp4|video/[^/]+)")) {
+                    int split = path.indexOf('/',7);
+                    String range = null;
+                    for (String key : request.getRequestHeaders().keySet()) {
+                        if ("Range".equalsIgnoreCase(key)) range = request.getRequestHeaders().get(key);
+                    }
+                    WebResourceResponse video = client.video(path.substring(7,split),path.substring(split),range);
+                    return video != null ? video : blocked();
                 }
                 if (path.matches("/sites/[A-Za-z0-9_-]+/api/media/[0-9a-fA-F]{32}\\.(jpg|jpeg|png|gif|webp)")) {
                     int begin = path.indexOf("/api/");
@@ -306,14 +318,22 @@ public final class MainActivity extends Activity {
             if (nc.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) return "以太网";
             return "网络";
         }
-        @JavascriptInterface public void bars(boolean chat, boolean root) {
+        @JavascriptInterface public void bars(boolean chat, boolean root, String surface) {
             runOnUiThread(() -> {
                 // The shell animates its own stack. Only the root and web documents
                 // need native edge navigation, using the normal Android back path.
                 rootPage = root;
                 if (panelArea == null) screen.setBackAction(root ? MainActivity.this::onBackPressed : null);
-                getWindow().setStatusBarColor(Color.parseColor(chat ? "#f1f1f1" : "#eff3ff"));
-                getWindow().setNavigationBarColor(Color.parseColor(chat ? "#f7f7f7" : "#f4f5f9"));
+                boolean media = "media".equals(surface);
+                int status = chat ? 0xfff1f1f1 : 0xffeff3ff;
+                // Continue the sheet's #1320394f scrim through the native status bar.
+                if ("sheet".equals(surface)) status = chat ? 0xffacb0b8 : 0xffabb2c2;
+                getWindow().setStatusBarColor(media ? Color.BLACK : status);
+                getWindow().setNavigationBarColor(media ? Color.BLACK : chat ? 0xfff7f7f7 : 0xfff4f5f9);
+                View decor = getWindow().getDecorView();
+                int light = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                int flags = decor.getSystemUiVisibility();
+                decor.setSystemUiVisibility(media ? flags & ~light : flags | light);
             });
         }
     }
@@ -347,18 +367,21 @@ public final class MainActivity extends Activity {
         super.onResume();
         screen.revealDestination();
         paused = false;
+        messages.resume();
         view.onResume();
         if (panel != null) panel.resume();
     }
     @Override protected void onPause() {
         paused = true;
+        messages.pause();
         voice.stop();
-        view.evaluateJavascript("window.ElainaVoice && ElainaVoice.stop()",null);
+        view.evaluateJavascript("window.ElainaVideo && ElainaVideo.pause();window.ElainaVoice && ElainaVoice.stop()",null);
         if (panel != null) panel.pause();
         view.onPause();
         super.onPause();
     }
     @Override protected void onDestroy() {
+        messages.close();
         voice.stop();
         removePanel();
         workers.shutdownNow();

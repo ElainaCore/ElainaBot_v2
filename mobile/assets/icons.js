@@ -32,6 +32,7 @@
     hide:'<path d="M5 23C14 47 46 47 55 23M16 37L10 45M44 37L50 45M30 41V50"/>',
     folder:'<path d="M5 19Q5 10 12 10H23L31 18H49Q55 18 55 25V45Q55 51 49 51H11Q5 51 5 45ZM6 25H54"/>',
     people:'<circle cx="23" cy="18" r="12"/><path d="M5 52C5 29 41 29 41 52ZM40 10Q55 20 40 28M44 35Q56 39 55 51H49"/>',
+    groupAvatar:'<g transform="scale(2.5)"><circle cx="9" cy="8" r="3.2"/><path d="M3.5 19.5c0-3 2.5-5 5.5-5s5.5 2 5.5 5"/><circle cx="16.5" cy="9" r="2.4"/><path d="M16.5 14.5c2.6 0 4.5 1.8 4.5 4.2"/><path d="M19.5 3l.4 1 1 .4-1 .4-.4 1-.4-1-1-.4 1-.4z" fill="currentColor" stroke="none"/></g>',
     mute:'<path d="M7 7L53 54M10 36L6 44H42M15 26V34M18 14Q38 2 45 23V31L51 39M26 50Q31 56 36 50M30 6V10"/>',
     pin:'<g transform="rotate(40 30 30)"><path d="M16 8H44M20 8V24L12 33V37H48V33L40 24V8M30 37V55"/></g>',
     bot:'<rect x="6" y="15" width="48" height="37" rx="15"/><path d="M30 7V14M21 29V33M39 29V33M25 42Q30 45 35 42"/>',

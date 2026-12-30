@@ -71,11 +71,14 @@
   }
   function barStyle() {
     const chat = !!pages.querySelector('.ec-chat');
+    const top = pages.lastElementChild?.firstElementChild;
+    const surface = top?.matches('.sheet,.bot-picker,.ec-shade') ? 'sheet' :
+      top?.matches('.ec-preview,.ec-player') ? 'media' : 'page';
     document.body.classList.toggle('talking',chat);
-    Elaina.bars(chat,!stack.length && section===0);
+    Elaina.bars(chat,!stack.length && section===0,surface);
     home.setAttribute('aria-hidden',String(!!stack.length));
   }
-  function pushPage(html,close) {
+  function pushPage(html,close,chat) {
     resetSwipe();
     closeDialogSwipe();
     $('#toast').hidden = true;
@@ -85,7 +88,7 @@
     el.innerHTML = html;
     if (stack.length) stack[stack.length-1].el.setAttribute('aria-hidden','true');
     pages.append(el);
-    stack.push({el,close});
+    stack.push({el,close,chatKey:chat && ref(chat)});
     barStyle();
     return el;
   }
@@ -99,6 +102,14 @@
     barStyle();
   }
   function clearPages() { while (stack.length) pop(); }
+  // A private conversation can sit above a group and its member list.
+  function openChatKey(end=stack.length) {
+    while (end>0) {
+      const key = stack[--end].chatKey;
+      if (key) return key;
+    }
+    return '';
+  }
   function back() {
     if (embedded) { embedded.control('back'); return true; }
     if (!stack.length) {
@@ -106,13 +117,11 @@
       if (section && model?.ready) { go(0); return true; }
       return false;
     }
-    const current = stack[stack.length-1].el;
-    if (current.dismissOverlay?.()) return true;
-    const wasChat = current.querySelector('.ec-chat');
+    const {el,chatKey} = stack[stack.length-1];
+    if (el.dismissOverlay?.()) return true;
     pop();
-    if (wasChat && model?.bot) {
-      model.justRead = model.openKey;
-      model.openKey = '';
+    if (chatKey && model?.bot) {
+      model.justRead.add(chatKey);
       run(refresh)();
       if (section===2) run(loadContacts)();
     }
@@ -162,14 +171,14 @@
       feed.scrollTop = model.positions[0];
       s.under = preview;
     } else if (s.page===s.layer && !s.layer.matches('.sheet-wrap,.ec-overlay,.ec-action-layer')) {
-      s.under = s.chat ? home : s.layer.previousElementSibling || home;
+      s.under = s.toHome ? home : s.layer.previousElementSibling || home;
     }
     s.under?.classList.add('slide-under');
     s.shade = document.createElement('div');
     s.shade.className = 'chat-shade';
     s.shell.append(s.shade);
     s.shell.classList.add('chat-sliding');
-    if (s.chat) s.shell.classList.add('return-home');
+    if (s.toHome) s.shell.classList.add('return-home');
     s.layer.classList.add('slide-front');
   }
   function slide(s,x) {
@@ -202,7 +211,7 @@
           barStyle();
         } else {
           back();
-          if (s.chat) clearPages(); // A chat opened via search still goes directly home.
+          if (s.toHome) clearPages(); // A chat opened via search still goes directly home.
         }
       } finally {
         releaseSwipe(s);
@@ -227,9 +236,9 @@
     if (embedded || !e.isPrimary || e.button!==0 || (e.pointerType && e.pointerType!=='touch')) return;
     const page = pages.lastElementChild || (section && model?.ready ? home : null);
     const layer = page?.querySelector('.ec-at-picker') || page;
-    if (!layer?.contains(e.target) || e.target.closest('input,textarea,select,[contenteditable],.ec-compose,pre,.ec-table,.ec-tex-math,.ec-preview.zoomed,.dialog-swipe')) return;
+    if (!layer?.contains(e.target) || e.target.closest('input,textarea,select,video,[contenteditable],.ec-compose,pre,.ec-table,.ec-tex-math,.ec-preview.zoomed,.dialog-swipe')) return;
     swipe = {id:e.pointerId,layer,page,shell:pages.parentElement,x:e.clientX,y:e.clientY,
-      chat:!!layer.querySelector('.ec-chat'),tab:layer===home?section:0,
+      toHome:!!layer.querySelector('.ec-chat') && !openChatKey(stack.length-1),tab:layer===home?section:0,
       start:e.timeStamp,last:e.timeStamp,dx:0,speed:0};
   },true);
   document.addEventListener('pointermove',e => {
@@ -294,7 +303,7 @@
       throw error;
     }
   }
-  function avatar(item,size=88) {
+  function avatar(item,size=88,actionLabel='') {
     const id = String(item.chat_id || item.appid || ''), name = item.nickname || item.name || id;
     let src = '';
     if (item.type === 'user' && model?.bot && id)
@@ -308,14 +317,24 @@
     else if (item.robot_qq && /^\d+$/.test(item.robot_qq))
       src = `https://q1.qlogo.cn/g?b=qq&nk=${item.robot_qq}&s=100`;
     else if (!item.type) src = 'elaina.png';
+    const box = `width:${size/100}rem;height:${size/100}rem`;
+    const image = src ? `<img loading="lazy" src="${esc(src)}" alt="">` : '';
+    if (item.type === 'group') {
+      const tone = Array.from(String(name)).reduce((sum,c) => sum + c.codePointAt(0),0) % 5;
+      return `<span class="face group-face" data-tone="${tone}" style="${box}">${icon('groupAvatar',size*.48,1.6)}${image}${ElainaGroup.avatarStatus(item)}</span>`;
+    }
     const color = Array.from(id).reduce((n,c) => (n * 31 + c.charCodeAt(0)) % 7,0);
-    const fallback = item.type === 'group' ? icon('people',size*.54,4.3) : esc(Array.from(String(name))[0] || '');
-    return `<span class="face" data-c="${color}" style="width:${size/100}rem;height:${size/100}rem;font-size:${size*.0042}rem">${fallback}${src ? `<img loading="lazy" src="${esc(src)}" alt="">` : ''}</span>`;
+    const fallback = esc(Array.from(String(name))[0] || '');
+    const tag = actionLabel ? 'button' : 'span';
+    const action = actionLabel ? ' type="button" aria-label="'+esc(actionLabel)+'"' : '';
+    return `<${tag}${action} class="face" data-c="${color}" style="${box};font-size:${size*.0042}rem">${fallback}${image}</${tag}>`;
   }
   document.addEventListener('error',e => {
     if (e.target.matches?.('.face img')) e.target.remove();
   },true);
   window.App = {api,esc,avatar,toast,pushPage,back,get bot(){return model?.bot;},
+    openPrivateChat:(id,nickname) => onChat({type:'user',chat_id:id,nickname}),
+    watchMessages:(chat,callback) => model.watchMessages(ref(chat),callback),
     get botNames(){return model?.botNames;},
     openLink:url => call('external',{url}),
     playVoice:(ticket,source) => Elaina.playVoice(ticket,model?.site.id || '',source),
@@ -363,6 +382,7 @@
   const current = () => model?.site?.id;
 
   function showLogin(site,warning='',overlay=false) {
+    if (!overlay) ElainaLive.stop();
     const html = `<div class="page-title">${overlay ? `<button class="headbtn" aria-label="返回" data-do="back">${icon('back')}</button>`:''}</div>
       <div class="scroll"><div class="login-art"><span>✦</span><span>✦</span><img src="elaina.png" alt=""></div>
       <h1>Elaina</h1><p class="lead">${site?'重新登录 '+esc(site.name):'登录你的机器人站点'}</p>
@@ -658,6 +678,7 @@
   }
 
   async function enter(site,preferred,filters,quickBots) {
+    ElainaLive.stop();
     clearPages();
     // Keep the active dashboard when changing bots, but never reuse another bot's data.
     if (!quickBots) {
@@ -667,7 +688,7 @@
     home.className = '';
     barStyle();
     const scope = model = {site,bots:[],chats:[],friends:[],groups:[],expanded:new Set(),
-      contactLists:{},
+      contactLists:{},justRead:new Set(),
       more:{},dirReady:{},dirError:{},positions:[0,0,0,0],prefs:{},ready:false};
     home.innerHTML = `<div class="centered grow"><span class="wheel"></span>正在连接站点…</div>`;
     try {
@@ -698,6 +719,7 @@
       if (isOverview()) run(scope.overview.load)(section);
       if (section===2) run(loadContacts)();
       if (bot) {
+        scope.watchMessages = ElainaLive.start(scope.site,bot,livePreviews);
         run(refresh)();
         api('/api/system/info').then(info => { scope.info = info; render(); }).catch(() => {});
       }
@@ -716,8 +738,8 @@
   const ref = item => item.type+'.'+item.chat_id;
   const stamp = item => item.last_date + ':' + item.last_id;
   // Keep a pinned conversation reachable beyond today's first page without caching messages.
-  function pinProfile({type,chat_id,nickname,group_qq}) {
-    return {type,chat_id,nickname,group_qq};
+  function pinProfile({type,chat_id,nickname,group_qq,in_group,is_full_access,recv_msg_setting,allow_proactive_msg}) {
+    return {type,chat_id,nickname,group_qq,in_group,is_full_access,recv_msg_setting,allow_proactive_msg};
   }
   function togglePin(item) {
     const key = ref(item), pinned = model.prefs.pinned;
@@ -755,7 +777,7 @@
   }
   function unread(item) {
     const key = ref(item), seen = model.prefs.read[key];
-    return !!item.last_time && !!seen && seen !== stamp(item) && model.openKey !== key;
+    return !!item.last_time && !!seen && seen !== stamp(item) && openChatKey() !== key;
   }
   function chatPage(scope,type,page=1,search='',pageSize=100) {
     return api('/api/message/chats',{type,appid:scope.bot.appid,search,page,page_size:pageSize})
@@ -817,10 +839,44 @@
     const feed = $('#feed.contacts');
     if (feed) feed.scrollTop = Math.min(feed.scrollTop,feed.querySelector('.shortcuts').offsetHeight);
   }
+  function livePreviews(batch) {
+    const scope = model, {read,pinned} = scope.prefs;
+    const latest = new Map(), all = new Map(scope.chats.map(item=>[ref(item),item]));
+    for (const m of batch) {
+      const key = ref(m), old = latest.get(key) || all.get(key) || pinned[key];
+      if (old?.last_time>m.timestamp) continue;
+      const row = {...old,appid:m.appid,type:m.type,chat_id:m.chat_id,
+        nickname:old?.nickname || (m.type==='user' && !m.is_self && m.nickname) || m.chat_id,
+        last_id:m.id,last_date:m.timestamp.slice(0,10),last_time:m.timestamp,last_content:m.content.slice(0,240),
+        liveUntil:m.received+30000};
+      // Move the most recent notification first even when timestamps share a second.
+      latest.delete(key);
+      latest.set(key,row);
+      delete scope.prefs.deleted[key];
+      if (key===openChatKey()) read[key]=stamp(row);
+      else read[key] ||= 'new';
+    }
+    scope.chats = [...Array.from(latest.values()).reverse(),...scope.chats.filter(row=>!latest.has(ref(row)))]
+      .sort((a,b)=>String(b.last_time).localeCompare(String(a.last_time)));
+    if (!stack.length && !scope.panelOpen && !openSwipe && !swipe) render();
+  }
   function mergeChats(scope,rows,replace=false) {
-    const all = new Map((replace ? []:scope.chats).map(item => [ref(item),item]));
-    for (const item of rows) {
+    const now = Date.now();
+    const all = new Map(scope.chats.filter(c=>!replace || c.liveUntil>now).map(item => [ref(item),item]));
+    for (let item of rows) {
       const key = ref(item);
+      const live = all.get(key);
+      if (live?.liveUntil) {
+        // A poll started before the push must not roll back its preview or unread state.
+        const same = live.last_time===item.last_time && live.last_content===item.last_content;
+        if (!same && live.liveUntil>now && item.last_time<=live.last_time) {
+          const {last_id,last_date,last_time,last_content,liveUntil} = live;
+          item = {...item,last_id,last_date,last_time,last_content,liveUntil};
+        } else if (same) {
+          for (const marks of [scope.prefs.read,scope.prefs.deleted])
+            if (marks[key]===stamp(live)) marks[key]=stamp(item);
+        }
+      }
       all.set(key,item);
       if (item.last_time && scope.prefs.deleted[key]!==stamp(item)) delete scope.prefs.deleted[key];
       if (scope.prefs.pinned[key]) scope.prefs.pinned[key] = pinProfile(item);
@@ -838,10 +894,10 @@
       const read = scope.prefs.read;
       for (const chat of scope.chats) {
         const key = ref(chat);
-        if (key === scope.justRead || !read[key] && !scope.baseline) read[key] = stamp(chat);
+        if (scope.justRead.has(key) || !read[key] && !scope.baseline) read[key] = stamp(chat);
         else if (!read[key]) read[key] = 'new';
       }
-      scope.justRead = '';
+      scope.justRead.clear();
       scope.baseline = true;
       save();
       if (!scope.paged) scope.more = {user:users.hasMore?2:0,group:groups.hasMore?2:0};
@@ -933,10 +989,10 @@
   }
   function onChat(item) {
     if (!item || !model.bot) return;
-    model.openKey = ref(item);
-    delete model.prefs.deleted[model.openKey];
-    const latest = model.chats.find(c => ref(c)===ref(item));
-    if (latest) { model.prefs.read[ref(item)] = stamp(latest); save(); }
+    const key = ref(item);
+    delete model.prefs.deleted[key];
+    const latest = model.chats.find(c => ref(c)===key);
+    if (latest) { model.prefs.read[key] = stamp(latest); save(); }
     window.openChat({...item,...latest});
   }
 
@@ -1022,6 +1078,10 @@
       ${more.user || more.group?'<button class="load" data-do="more">加载更多会话</button>':''}
       </div>`;
   }
+  function renderMessages(feed,rows) {
+    feed.dialogs = syncRows(feed,feed.dialogs,rows,dialogRow);
+    if (openSwipe && !openSwipe.isConnected) openSwipe = null;
+  }
   function contactRow(item) {
     const key = esc(ref(item));
     const count = item.type==='group' && item.group_member_num ? ' ('+Number(item.group_member_num)+')':'';
@@ -1036,10 +1096,6 @@
       </button>
       <button class="options" aria-label="联系人选项" data-do="options" data-key="${key}">${icon('more',44)}</button>
       </div>`;
-  }
-  function renderMessages(feed,rows) {
-    feed.dialogs = syncRows(feed,feed.dialogs,rows,dialogRow);
-    if (openSwipe && !openSwipe.isConnected) openSwipe = null;
   }
   function category(item) {
     const i = model.prefs.assign['u'+item.chat_id];
@@ -1519,7 +1575,9 @@
     if (section === 2) run(loadContacts)();
     if (section === 1) run(model.overview.load)(section);
   }
-  setInterval(poll,12000);
+  let pollTick=0;
+  setInterval(()=>{ if (++pollTick%4===0 || (section===0 && !ElainaLive.connected)) poll(); },3000);
   document.addEventListener('visibilitychange',poll);
-  run(async () => restore(await call('sites')))();
+  // A warm session may return before the deferred group and chat renderers load.
+  document.addEventListener('DOMContentLoaded',run(async () => restore(await call('sites'))),{once:true});
 })();

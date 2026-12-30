@@ -17,7 +17,7 @@ parser.use({extensions:[...texExtensions,{
     name:'mediaLabel', level:'inline',
     start(src) { return src.search(/\[(?:图片|媒体|media|语音|视频|文件)\]/i); },
     tokenizer(src) {
-        const m = src.match(/^\[(图片|媒体|media|语音|视频|文件)\](?:\[\1\])*[ \t]*((?:https?:\/\/|\/api\/media\/)[^<>\s]+)/i);
+        const m = src.match(/^\[(图片|媒体|media|语音|视频|文件)\](?:[ \t]*\[\1\])*[ \t]*<?((?:https?:\/\/|\/api\/media\/)[^<>\s]+)>?/i);
         if (m) return {type:'mediaLabel',raw:m[0],text:m[1],href:m[2]};
     }
 }]});
@@ -36,6 +36,8 @@ function urlForLink(value) {
 
 // QQ download links have no filename extension. Check the parsed host, not URL parameters.
 const qqImageHost = host => ['multimedia.nt.qq.com.cn','qqbot.ugcimg.cn','gchat.qpic.cn'].includes(host);
+const mediaHost = host => qqImageHost(host) || host==='t.lala.fan' ||
+    /\.(?:qq\.com|qpic\.cn|qlogo\.cn|myqcloud\.com|gtimg\.cn)$/i.test(host);
 function imageLink(value) {
     if (!value || value.length>8192) return false;
     try {
@@ -112,6 +114,7 @@ function markdown(text, names, renderPhoto) {
                 case 'image': return picture(t,renderPhoto);
                 case 'mediaLabel':
                     if (t.text==='语音') return ElainaVoice.render(decode(t.href));
+                    if (t.text==='视频') return ElainaVideo.render(t.href);
                     return /^(?:图片|媒体|media)$/i.test(t.text) ? renderPhoto(decode(t.href)) || '[图片]' : '['+t.text+']';
                 case 'link': {
                     const href = urlForLink(decode(t.href));
@@ -208,7 +211,7 @@ function body(message, text, names, renderPhoto) {
     if (text) {
         // Keep ordinary chat and command lines as typed, including indentation.
         const rich = board || /(?:^|\n) {0,3}(?:#{1,6}\s|>|[-+*]\s|\d+\.\s|---|~~~)|[`*_~]|\]\\?\(|<@!?[^<>\s]+>|<qqbot-cmd-input\b|https?:\/\/|\n\s*\|?[-:]{3,}\s*\|/i.test(text);
-        if (!rich && !hasTex(text) && !text.includes('[语音]/api/media/')) html = esc(text);
+        if (!rich && !hasTex(text) && !/\[(?:语音|视频)\][ \t]*<?\/api\/media\//.test(text)) html = esc(text);
         else {
             try {
                 const content = markdown(text,names,renderPhoto);
@@ -231,6 +234,7 @@ function summary(value, names = App.botNames) {
         .replace(/(?:^|\n)\[keyboard\].*$/i, s=>s.startsWith('\n')?'':'[按钮]')
         .replace(/!\[[^\]\n]*\]\\?\([^\n)]*(?:\\?\)\\?|$)/gm,'[图片]');
     return texSummary(content)
+        .replace(/\[视频\](?:[ \t]*\[视频\])*\s*<?(?:https?:\/\/|\/api\/media\/)[^\s<>]*>?/gi,'[视频]')
         .replace(/\[([^\]\n]+)\]\(https?:\/\/[^\n)]*(?:\)|$)/gi,'$1')
         .replace(/(\[(?:图片|媒体|media|语音|视频|文件)\])[ \t]*(?:https?:\/\/|\/api\/media\/)[^\s<>]+/gi,'$1')
         .replace(/<?(https?:\/\/[^\s<>]+)>?/gi,(raw,url)=>imageLink(url)?'[图片]':raw)
@@ -241,4 +245,4 @@ function summary(value, names = App.botNames) {
         .replace(/(\*\*|__|~~)(.+?)\1/g,'$2').trim();
 }
 
-window.ElainaRich = {body,keyboard,summary,botMentions,qqImageHost,imageLink,typeset};
+window.ElainaRich = {body,keyboard,summary,botMentions,qqImageHost,mediaHost,imageLink,typeset};

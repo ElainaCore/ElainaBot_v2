@@ -125,6 +125,7 @@ class Robot:
         self.names = {f'U{appid}{i}': prefix + nickname for i, nickname in enumerate(FRIENDS)}
         self.removed = set()
         self.muted = set()
+        self.blacklisted = set()
         self.members = [dict(user_id=uid, allow_proactive_msg=1) for uid in self.names]
         self.groups = []
         for i, (label, preview) in enumerate(GROUPS):
@@ -137,6 +138,9 @@ class Robot:
                     self.add('group', gid, f'历史记录 {n}', False, 7 + n)
                 for n, line in enumerate(('电脑上怎么玩这个？', '必须要下个模拟器吗？', '有没有PC端', '嗯', '好吧')):
                     self.add('group', gid, line, n == 3, 6 - n)
+                    if n == 3:
+                        rows = self.messages['group', gid]
+                        rows[-1]['reference'] = dict(id=rows[0]['message_id'], author='', text='')
                 # The panel and app share the compact row separators, even without raw actions.
                 self.add('group', gid, '你会按下按钮吗？\n你可以飞，但只能离地一厘米。\n'
                          '[keyboard] ✅按下 | ✏️评论 | ❌不按 || 📖查看评论 | 🎀群友老婆', True, 1)
@@ -210,9 +214,11 @@ class Robot:
                     ('打劫', '请打劫指定玩家：打劫 @对方'),
                 ]):
                     self.add('group', gid, command, False, 12 - 2*j)
+                    self.messages['group', gid][-1]['reference_id'] = f'REFIDX_command{j}'
                     colored = r'❌ $\textcolor{#E74C3C}{\text{\textbf{' + warning + r'}}}$'
                     self.add('group', gid, colored + '\n挑战精灵 财富榜 精灵菜单', True, 11 - 2*j)
                     self.messages['group', gid][-1].update(source='plugin', raw_available=False)
+                self.messages['group', gid][-1]['reference'] = dict(id='REFIDX_command1', author='', text='')
                 continue
             elif i == 5 and appid == '100001' and not prefix:
                 for j, (sender, text) in enumerate([
@@ -241,6 +247,15 @@ class Robot:
                 self.messages['group', gid][-1].update(raw_available=False, reference={
                     'author': '江山雾笼烟雨瑶', 'text': '<@16BD900000000000000000000000C68F> 余额'})
                 continue
+            if i == 6 and appid == '100001' and prefix:
+                video = '/api/media/' + 'd'*32 + '.mp4'
+                self.add('group', gid, '[视频]/api/media/' + 'e'*32 + '.mp4', False, 23)
+                self.add('group', gid, '[视频]', False, 22)
+                self.messages['group', gid][-1]['raw_message'] = json.dumps({
+                    'd': {'attachments': [{'content_type': 'video/mp4', 'url': video}]}})
+                self.add('group', gid, f'[视频]{video}\n之前拍的', True, 21)
+                self.add('group', gid, '刚刚拍的小视频\n\n[视频]' + video, False, 20)
+                self.messages['group', gid][-1]['reference'] = dict(author='星海', text='[视频]' + video)
             if i == 7 and appid == '100001' and prefix:
                 self.add('group', gid, '[语音]/api/media/' + 'c'*32 + '.silk', False, 20)
                 self.add('group', gid, '手机录音\n[语音]/api/media/' + 'a'*32 + '.silk', True, 19)
@@ -374,6 +389,8 @@ class Robot:
                     label += '/api/media/0123456789abcdef0123456789abcdef.jpg'
                 if label == '[语音]':
                     label += '/api/media/' + 'a'*32 + '.silk'
+                if label == '[视频]':
+                    label += '/api/media/' + 'd'*32 + '.mp4'
                 text = f'{text}\n{label}' if text else label
             else:
                 # Mirror the station's logged media label. Never fetch a submitted URL.
@@ -397,12 +414,14 @@ class Robot:
         if not text:
             return error('消息内容为空')
         self.add(*key, text, True)
-        if text == '本地回显测试' or text.startswith(('图片回显测试','[语音]/api/media/')):
+        if text == '本地回显测试' or text.startswith(('图片回显测试','[语音]/api/media/','[视频]/api/media/')):
             rows[-1]['visible_after'] = monotonic()+1.4
-        if body.get('quote_message_id'):
-            other = next((r for r in rows if r['message_id'] == body['quote_message_id']), None)
-            if other:
-                rows[-1]['reference'] = dict(author=other['nickname'], text=other['content'])
+        # Outbound message_reference in compact history carries only the target ID.
+        ref = body.get('message_reference_id') or body.get('quote_message_id')
+        if ref and key == ('group', 'G1000015'):
+            rows[-1]['raw_available'] = False
+        elif ref:
+            rows[-1]['reference'] = dict(id=ref, author='', text='')
         return web.json_response({'success': True, 'message': '发送成功'})
 
 
@@ -579,6 +598,8 @@ def site(index, starrail=None):
         robots['100003'].add_paged_contacts(remarks)
     cookie = 'elaina_session_' + secrets.token_hex(16)
     sessions = {}
+    message_feeds = {}
+    pending_messages = []
     failures = 0
     # Read-only views used by the real SPA. Deliberately leave server-changing routes unregistered.
     pages = [
@@ -677,6 +698,9 @@ def site(index, starrail=None):
             return error('跨站请求已拒绝', 403)
         path = request.path.removeprefix('/lab').removeprefix('/api/')
         if path.startswith('media/'):
+            if path == 'media/' + 'd'*32 + '.mp4':
+                # Six seconds of generated blue frames with a white stripe, H.264, no audio.
+                return web.FileResponse(Path(__file__).with_name('sample.mp4'))
             if path not in ('media/' + 'a'*32 + '.silk','media/' + 'b'*32 + '.silk'):
                 raise web.HTTPNotFound()
             samples = await asyncio.to_thread(voice_samples)
@@ -707,12 +731,21 @@ def site(index, starrail=None):
                 return ws
             stream = web.StreamResponse(headers={'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store'})
             await stream.prepare(request)
-            with suppress(ConnectionError):
+            feed = asyncio.Queue()
+            message_feeds.setdefault(token, set()).add(feed)
+            try:
                 for packet in packets:
                     await stream.write(f'data: {json.dumps(packet)}\n\n'.encode())
                 while token in sessions and request.transport and not request.transport.is_closing():
-                    await asyncio.sleep(1)
-                    await stream.write(b': heartbeat\n\n')
+                    try:
+                        packet = await asyncio.wait_for(feed.get(), 1)
+                        await stream.write(f'data: {json.dumps(packet, ensure_ascii=False)}\n\n'.encode())
+                    except TimeoutError:
+                        await stream.write(b': heartbeat\n\n')
+            except ConnectionError:
+                pass
+            finally:
+                message_feeds[token].discard(feed)
             return stream
         if path in readonly:
             return web.json_response(readonly[path])
@@ -849,6 +882,11 @@ def site(index, starrail=None):
                     'owner_openid': 'DA10EF22AA14D620B5AA8FAF4B20CD89',
                     'owner_union_openid': 'BB893DFA579C88BA54AF48EAF30E0290',
                 }, bot_state=dict(member_role='admin', recv_msg_setting='only_mention', allow_proactive_msg=False)))
+            if path == 'message/group-blacklist':
+                if not group['is_admin']:
+                    return error('机器人不是该群管理员', 403)
+                users = [dict(user_id=key, nickname=bot.names[key]) for group_id, key in bot.blacklisted if group_id == gid]
+                return ok(dict(users=users, next_cursor=''))
             if path == 'message/group-roles' or path.startswith('message/group-member/'):
                 roles = {k: dict(role={1: 'admin', 2: 'owner'}.get(i, 'member'), is_bot=i == 3)
                          for i, k in enumerate(bot.names) if (gid, k) not in bot.removed}
@@ -860,9 +898,19 @@ def site(index, starrail=None):
                     if gid == 'G1000011':
                         return web.json_response({'success': True, 'data': data, 'bot_is_admin': admin})
                     return web.json_response({'success': True, 'data': data, 'bot_is_admin': admin,
-                                              'bot_can_unmute': admin, 'bot_can_remove': can_remove})
+                                              'bot_can_unmute': admin, 'bot_can_remove': can_remove, 'bot_can_blacklist': admin})
+                if path.endswith('/unblacklist'):
+                    if not admin or (gid, uid) not in bot.blacklisted:
+                        return error('解除拉黑目标或权限错误', 403)
+                    bot.blacklisted.remove((gid, uid))
+                    return ok({})
                 if not admin or roles.get(uid) != {'role': 'member', 'is_bot': False}:
                     return error('无权管理此成员', 403)
+                if path.endswith('/blacklist'):
+                    if set(body) != {'appid', 'group_id', 'user_id'} or (gid, uid) in bot.blacklisted:
+                        return error('拉黑参数错误或重复提交')
+                    bot.blacklisted.add((gid, uid))
+                    return ok({})
                 if path.endswith('/unmute'):
                     if (gid, uid) not in bot.muted or 'minutes' in body:
                         return error('解禁目标或参数错误')
@@ -882,9 +930,39 @@ def site(index, starrail=None):
             if ('group', body.get('group_id')) not in bot.contacts:
                 return error('无效群聊')
             if path == 'message/group-members':
-                return ok({'members': [dict(user_id=uid, nickname=nickname, appid=bot.appid)
-                                       for uid, nickname in bot.names.items() if (gid, uid) not in bot.removed]})
+                members = [dict(user_id=uid, nickname=nickname, appid=bot.appid)
+                           for uid, nickname in bot.names.items() if (gid, uid) not in bot.removed]
+                if gid == 'G1000015':
+                    # Put the owner and admin beyond the first 50 rows.
+                    members[1:1] = [dict(user_id=f'visitor{i}', nickname=f'群友{i}', appid=bot.appid, member_role='member')
+                                    for i in range(55)]
+                return ok({'members': members})
             return ok({'announces': [{'type': 'notice', 'content': '已取消注册门禁，无需 QQ 进群即可进行交流。'}], 'next_cursor': ''})
+        # Control the log flush independently from SSE, including a duplicate delivery.
+        if path == 'message/send' and body.get('content') in ('实时预览测试', '实时聊天测试', '提交推送记录'):
+            key = ('group', body['chat_id'])
+            if body['content'] == '提交推送记录':
+                bot.messages[key].extend(pending_messages)
+                pending_messages.clear()
+                return ok()
+            bot.add(*key, body['content'], False)
+            row = bot.messages[key].pop()
+            pending_messages.append(row)
+            data = dict(log_type='message', appid=bot.appid, group_id=key[1], direction='receive',
+                        user_id=row['user_id'], message_id=row['message_id'], timestamp=row['timestamp'], content=row['content'])
+            events = [dict(data, appid='999999', content='其他机器人推送'), data, data]
+            if body['content'] == '实时预览测试':
+                bot.add(*key, '自动引用回复', True)
+                reply = bot.messages[key].pop()
+                reply.update(source='', reference=dict(id=row['message_id'], author='', text=''))
+                pending_messages.append(reply)
+                events.append(dict(data, is_bot=True, direction='send', user_id='', message_id=reply['message_id'],
+                                   content=reply['content'], timestamp=reply['timestamp'],
+                                   raw_message=json.dumps({'message_reference': {'message_id': row['message_id']}})))
+            for feed in message_feeds.get(token, ()):
+                for item in events:
+                    feed.put_nowait(dict(type='new_log', data=item))
+            return ok()
         if path == 'message/send' and body.get('content') in ('本地回显测试', '图片回显测试'):
             await asyncio.sleep(0.35)
         if path=='message/send' and body.get('content')=='测试发送失败':
@@ -913,6 +991,7 @@ def site(index, starrail=None):
                      'plugins/config-files','config-file/read','market/detail','market/preview',
                      'message/nickname', 'message/recall', 'message/group-roles', 'message/group-member/mute',
                      'message/group-member/unmute', 'message/group-member/remove',
+                     'message/group-member/blacklist', 'message/group-member/unblacklist', 'message/group-blacklist',
                      'message/user-groups', 'message/remarks', 'message/remarks/delete', 'message/group-info/refresh',
                      'message/group-info/auto-refresh', 'ext/fixture/echo', 'ext/fixture/image'):
             app.router.add_post(prefix + '/api/' + path, panel)

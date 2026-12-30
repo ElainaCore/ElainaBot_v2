@@ -32,12 +32,15 @@
 .dialog-action { box-shadow:inset 0 1px 0 #ffffff52 }
 #shell { --nav-height:1.22rem }
 #shell .nav {
-    position:absolute; bottom:.06rem; left:.24rem; right:.24rem; border:0;
+    position:absolute; bottom:calc(var(--bottom) + .06rem); left:.24rem; right:.24rem; border:0;
     border-radius:1rem; padding:.08rem; gap:.04rem; background:var(--glass),#f1f6ff91;
     box-shadow:var(--rim),0 .12rem .55rem #24447924,0 .02rem .08rem #24447910;
 }
-#shell.embedded .nav { bottom:0 }
-.home-content>.scroll { padding-bottom:calc(var(--nav-height) + .3rem); scroll-padding-bottom:calc(var(--nav-height) + .3rem) }
+#shell.embedded .nav { bottom:var(--bottom) }
+.home-content>.scroll {
+    --clearance:calc(var(--nav-height) + var(--bottom) + .3rem);
+    padding-bottom:var(--clearance); scroll-padding-bottom:var(--clearance);
+}
 #shell .nav button {
     padding:0; gap:.04rem; border-radius:1rem; color:#37445a;
     transition:transform .2s cubic-bezier(.2,.9,.2,1.45),color .16s;

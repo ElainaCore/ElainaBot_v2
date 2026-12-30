@@ -106,7 +106,7 @@ try {
         }
         if ($Screenshots -and $phase -eq 'webview') {
             foreach ($page in @('mention-picker','mention-filter','mention-selected','home-login','home-messages','home-contacts','contact-remark','home-analytics','home-extensions','ranks-phone','ranks-wide','latex','send-toolbar','send-types','send-ark','sent-cards','send-media',
-                    'cos','cos-open','inline-cos','inline-cos-open','qq-images','record-card','record-details','keyboard-rows','chat-info','photo-echo','group-ids','group-access','group-management','avatar-mention','bot-mention','mention-lines','message-actions','message-center','message-mute','message-remove')) {
+                    'cos','cos-open','inline-cos','inline-cos-open','qq-images','record-card','record-details','keyboard-rows','chat-info','photo-echo','group-ids','group-access','group-management','avatar-mention','avatar-private','bot-mention','mention-lines','message-actions','message-center','message-mute','message-remove','member-order','member-blacklist')) {
                 Invoke-TestAdb pull "/sdcard/Android/data/$package/files/$page.png" "$PSScriptRoot\build\$page.png"
             }
         }
@@ -116,7 +116,7 @@ try {
                     Invoke-TestAdb pull "/sdcard/Android/data/$package/files/$page.png" "$PSScriptRoot\build\$page.png"
                 }
             }
-            foreach ($page in @('catalog','module-original','module','manager','market-updating','voice-playing','bot-picker','notices','contacts','remarks','groups','private','contacts-page2','contacts-scrolled','message-member',
+            foreach ($page in @('catalog','module-original','module','manager','market-updating','voice-playing','video-message','bot-picker','bot-picker-wide','notices','contacts','remarks','groups','private','contacts-page2','contacts-scrolled','message-member',
                     'messages','message-pin','chat-swipe','photo-zoom','statistics','stats-messages','stats-scenes','stats-active','stats-groups','stats-friends','stats-hourly','stats-recent')) {
                 Invoke-TestAdb pull "/sdcard/Android/data/$package/files/$page.png" "$PSScriptRoot\build\$page.png"
             }

@@ -7,6 +7,7 @@ import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
 import android.util.LruCache;
+import android.webkit.WebResourceResponse;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -53,8 +54,8 @@ final class SiteClient {
     private static final Object LOCK = new Object();
     private final Context context;
     private final SharedPreferences prefs;
-    // Short-lived previews for the outgoing bubble, including older stations that log only [语音].
-    private final LruCache<String,byte[]> recordings = new LruCache<String,byte[]>(MAX_MEDIA) {
+    // Voice and video share a single bounded preview cache until history supplies the station URL.
+    private final LruCache<String,byte[]> previews = new LruCache<String,byte[]>(MAX_MEDIA) {
         @Override protected int sizeOf(String key, byte[] value) { return value.length; }
     };
 
@@ -159,14 +160,25 @@ final class SiteClient {
         synchronized (LOCK) { return site(state().getJSONArray("sites"), id); }
     }
 
-    // The session stays native. The local HTML only passes a saved site ID and a panel route.
-    PanelSession panel(String id) throws Exception {
-        JSONObject selected;
+    private JSONObject activeSite(String id) throws Exception {
         synchronized (LOCK) {
             JSONObject state = state();
             if (!id.equals(state.getString("active"))) throw new Failure(409, "当前站点已切换");
-            selected = site(state.getJSONArray("sites"),id);
+            return site(state.getJSONArray("sites"),id);
         }
+    }
+
+    HttpURLConnection messageStream(String id, String appid) throws Exception {
+        JSONObject selected = activeSite(id);
+        if (appid.isEmpty() || !appid.equals(selected.optString("appid"))) throw new Failure(409, "机器人已切换");
+        HttpURLConnection c = connection(selected.getString("url") + "/api/sse/panel",cookie(selected),40000);
+        c.setRequestProperty("Accept","text/event-stream");
+        return c;
+    }
+
+    // The session stays native. The local HTML only passes a saved site ID and a panel route.
+    PanelSession panel(String id) throws Exception {
+        JSONObject selected = activeSite(id);
         return new PanelSession(selected.getString("url"), selected.getString("name"),
                 selected.optString("appid"), cookie(selected));
     }
@@ -389,10 +401,17 @@ final class SiteClient {
             case "/api/message/group-roles":
                 only(body, "appid", "group_id", "user_ids");
                 messageTarget(body, "group_id");
-                if (body.getJSONArray("user_ids").length() > 500) throw new Failure(400, "一次最多查询 500 个成员");
+                if (body.has("user_ids") && body.getJSONArray("user_ids").length() > 500)
+                    throw new Failure(400, "一次最多查询 500 个成员");
+                return;
+            case "/api/message/group-blacklist":
+                only(body, "appid", "group_id", "cursor");
+                messageTarget(body, "group_id");
                 return;
             case "/api/message/group-member/unmute":
             case "/api/message/group-member/remove":
+            case "/api/message/group-member/blacklist":
+            case "/api/message/group-member/unblacklist":
                 only(body, "appid", "group_id", "user_id");
                 messageTarget(body, "group_id");
                 messageTarget(body, "user_id");
@@ -545,6 +564,7 @@ final class SiteClient {
                 return new JSONObject().put("members", json.getJSONObject("data"))
                     .put("bot_is_admin", json.optBoolean("bot_is_admin", false))
                     .put("bot_can_unmute", json.optBoolean("bot_can_unmute", false))
+                    .put("bot_can_blacklist", json.optBoolean("bot_can_blacklist", false))
                     .put("bot_can_remove", json.optBoolean("bot_can_remove", false));
             return json.has("data") ? json.get("data") : json;
         } finally {
@@ -562,6 +582,10 @@ final class SiteClient {
         }
     }
 
+    private static final class UploadBuffer extends ByteArrayOutputStream {
+        byte[] media(int start) { return Arrays.copyOfRange(buf,start,count); }
+    }
+
     private void upload(HttpURLConnection c, String base, JSONObject fields) throws Exception {
         String ticket = fields.getString("file_token");
         Uri uri = MediaPicker.take(ticket);
@@ -571,7 +595,7 @@ final class SiteClient {
         if (filename == null || filename.isEmpty()) filename = "file";
         filename = filename.replaceAll("[\\p{Cntrl}\"/\\\\]", "_");
         String boundary = "Elaina" + UUID.randomUUID().toString().replace("-", "");
-        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        UploadBuffer bytes = new UploadBuffer();
         for (Iterator<String> it = fields.keys(); it.hasNext(); ) {
             String key = it.next();
             bytes.write(("--" + boundary + "\r\nContent-Disposition: form-data; name=\"" + key
@@ -587,9 +611,9 @@ final class SiteClient {
             throw new Failure(400, "无法读取文件，请重新选择");
         }
         if (start == bytes.size()) throw new Failure(400, "不能发送空文件");
-        if (fields.optInt("media_file_type")==3) {
-            recordings.put(base + "/recorded/" + ticket, Arrays.copyOfRange(bytes.toByteArray(),start,bytes.size()));
-        }
+        int type = fields.optInt("media_file_type");
+        if (type==2 || type==3)
+            previews.put(base + (type==2 ? "/video/" : "/recorded/") + ticket, bytes.media(start));
         bytes.write(("\r\n--" + boundary + "--\r\n").getBytes(UTF_8));
         c.setRequestProperty("Content-Type", "multipart/form-data; boundary=" + boundary);
         c.setFixedLengthStreamingMode(bytes.size());
@@ -603,7 +627,7 @@ final class SiteClient {
 
     byte[] voice(String id, String source) throws Exception {
         if (source.matches("/recorded/[a-f0-9-]{36}"))
-            return recordings.get(snapshot(id).getString("url") + source);
+            return previews.get(snapshot(id).getString("url") + source);
         if (source.matches("/api/media/[a-fA-F0-9]{32}\\.(silk|slk|wav|mp3|m4a|ogg|opus|amr|aac|3gp|flac)"))
             return stationMedia(id,source);
         if (source.length()>8192) return null;
@@ -614,16 +638,38 @@ final class SiteClient {
         return readMedia(connection(remote.toASCIIString(),null,15000),null);
     }
 
-    private byte[] stationMedia(String id, String path) throws Exception {
-        JSONObject s = snapshot(id);
-        HttpURLConnection c;
+    private HttpURLConnection mediaConnection(JSONObject s, String path) throws Exception {
         try {
-            c = connection(s.getString("url") + path, cookie(s), 15000);
+            return connection(s.getString("url") + path, cookie(s), 15000);
         } catch (Failure e) {
             expire(s);
-            return null;
+            throw e;
         }
-        return readMedia(c,s);
+    }
+
+    WebResourceResponse video(String id, String path, String range) throws Exception {
+        if (range!=null && !range.matches("bytes=[0-9]{1,18}-[0-9]{0,18}")) return null;
+        JSONObject s = snapshot(id);
+        if (path.matches("/video/[a-f0-9-]{36}"))
+            return VideoStream.preview(previews.get(s.getString("url")+path),range);
+        if (!path.matches("/api/media/[0-9a-fA-F]{32}\\.mp4")) return null;
+        HttpURLConnection c = mediaConnection(s,path);
+        WebResourceResponse response = null;
+        try {
+            if (range!=null) c.setRequestProperty("Range",range);
+            c.setRequestProperty("Accept-Encoding","identity");
+            int status = c.getResponseCode();
+            if (status==401) expire(s);
+            if (status==200 || status==206) response = VideoStream.station(c,status);
+            return response;
+        } finally {
+            if (response==null) c.disconnect();
+        }
+    }
+
+    private byte[] stationMedia(String id, String path) throws Exception {
+        JSONObject s = snapshot(id);
+        return readMedia(mediaConnection(s,path),s);
     }
 
     private byte[] readMedia(HttpURLConnection c, JSONObject s) throws Exception {

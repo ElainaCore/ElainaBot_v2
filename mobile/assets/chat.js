@@ -29,8 +29,7 @@
             const u = new URL(value);
             const qqImage = window.ElainaRich?.qqImageHost(u.hostname);
             if (qqImage && u.protocol==='http:') u.protocol='https:';
-            if (u.protocol === 'https:' && !u.username && !u.password && !u.port &&
-                (qqImage || u.hostname==='t.lala.fan' || /\.(?:qq\.com|qpic\.cn|qlogo\.cn|myqcloud\.com|gtimg\.cn)$/i.test(u.hostname))) return u.href;
+            if (u.protocol === 'https:' && !u.username && !u.password && !u.port && window.ElainaRich?.mediaHost(u.hostname)) return u.href;
         } catch (_) { /* Malformed attachment. */ }
         return '';
     }
@@ -86,14 +85,41 @@
         img.src = src;
     }
 
+    // Sent payloads usually contain only a target ID. Resolve it against this
+    // conversation without changing the history rows compared on every poll.
+    function referenceResolver(rows) {
+        const byRef = new Map(), byMessage = new Map();
+        for (const m of rows) {
+            if (m.reference_id) byRef.set(String(m.reference_id),m);
+            if (m.message_id) byMessage.set(String(m.message_id),m);
+        }
+        return (message,ref) => {
+            if (!ref?.id) return ref;
+            const id = String(ref.id);
+            const original = byRef.get(id) || byMessage.get(id);
+            if (!original || original===message) return ref;
+            const author = original.nickname || original.user_id || ref.author;
+            if (original.recalled) return {author,text:'[原消息已撤回]'};
+            return {author:ref.author || author,text:ref.text || original.content || '[消息]'};
+        };
+    }
     function referenceText(ref,names) {
-        return (ref.author || '引用消息')+'　'+(window.ElainaRich?.summary(ref.text,names) || ref.text);
+        const text = ref.text ? (window.ElainaRich?.summary(ref.text,names) || ref.text) : '[原消息未加载]';
+        return (ref.author || '引用消息')+'　'+text;
     }
     function messageBody(message, names) {
         const {esc} = App;
         let raw = String(message.content || '').replace(/\r\n?/g,'\n');
         const record = ElainaRecords.parse(raw);
         if (record) return ElainaRecords.card(record);
+        // Parse the video marker before the image heuristic. QQ may use the
+        // same extensionless download endpoint for both kinds of attachment.
+        const clip = raw.match(/\[视频\](?:[ \t]*\[视频\])*(?:\s*<?((?:https?:\/\/|\/api\/media\/)[^\s<>]+)>?)?\s*$/i);
+        let video = '';
+        if (clip && message.sendType!=='text') {
+            video=ElainaVideo.render(clip[1],message);
+            raw=raw.slice(0,clip.index).trimEnd();
+        }
         // The station stores the original recording under a .silk filename, with an optional caption.
         const voice = raw.match(/(?:\[(?:语音|音频)\])+\s*(?:<?((?:https?:\/\/|\/api\/media\/)[^\s<>]+)>?)?\s*$/i);
         let sound = '';
@@ -111,16 +137,17 @@
             photo = renderPhoto(url.replace(/&amp;/gi,'&'));
             if (photo || tagged) text = match ? raw.slice(0,match.index).trimEnd() : '';
         }
-        text = text.replace(/(\[(?:视频|文件)\])\s*(?:https?:\/\/|\/api\/media\/)\S+$/i, '$1');
+        text = text.replace(/(\[文件\])\s*(?:https?:\/\/|\/api\/media\/)\S+$/i, '$1');
         const ref = message.reference;
-        const quote = ref?.text ? `<blockquote>${esc(referenceText(ref,names))}</blockquote>` : '';
+        const quote = ref?.text || ref?.id ? `<blockquote>${esc(referenceText(ref,names))}</blockquote>` : '';
         const card = message.is_self && ElainaComposer.preview(text);
         const content = message.sendType==='text' ? esc(text) :
             card?.html || (window.ElainaRich ? ElainaRich.body(message,text,names,renderPhoto) : esc(text));
         if (message.preview && /^[a-zA-Z0-9+/=]+$/.test(message.preview))
             photo = `<button class="ec-photo" data-act="photo" aria-label="查看图片"><img alt="图片" src="data:image/jpeg;base64,${message.preview}"></button>`;
-        const body = quote + content + (photo || (match?.[2] ? '[图片]' : '')) + sound;
-        return `<div class="ec-bubble${photo && !text && !quote ? ' ec-body-image' : ''}">${body || '[消息]'}</div>`;
+        const body = quote + content + (photo || (match?.[2] ? '[图片]' : '')) + sound + video;
+        const borderless = !text && !quote && (photo || video);
+        return `<div class="ec-bubble${borderless ? ' ec-body-image' : ''}">${body || '[消息]'}</div>`;
     }
 
     const roleName = role => ({owner:'群主',admin:'管理员',member:'普通成员',normal:'普通成员'})[role] || role || '未记录身份';
@@ -143,7 +170,8 @@
         const person = mine ? bot : {type:'user', chat_id:message.user_id, nickname:name};
         const sender = group ? `<div class="ec-name">${roleBadge(role)}<span class="ec-nick">${esc(name)}</span></div>` : '';
         const delivery = message.delivery ? `<span class="ec-delivery" role="status" data-delivery="${esc(message.delivery)}">${esc(message.delivery)}</span>` : '';
-        return `<div data-message="${esc(keyOf(message))}" class="ec-row${mine ? ' ec-mine' : ''}">${avatar(person, 87)}<div class="ec-stack">${sender}${messageBody(message,names)}${delivery}</div></div>`;
+        const action = group && !mine && message.user_id ? `和${name}私聊` : '';
+        return `<div data-message="${esc(keyOf(message))}" class="ec-row${mine ? ' ec-mine' : ''}">${avatar(person,87,action)}<div class="ec-stack">${sender}${messageBody(message,names)}${delivery}</div></div>`;
     }
 
     const keyOf = m => `${m.date || String(m.timestamp).slice(0,10)}/${m.id ?? m.message_id}`;
@@ -210,12 +238,13 @@
             ElainaVoice.stop();
             clearInterval(timer);
             clearTimeout(syncTimer);
+            unwatch?.();
             releaseHold?.();
             mentions?.close();
             document.removeEventListener('visibilitychange', refresh);
             if (resizeObserver) resizeObserver.disconnect();
             rawObserver?.disconnect();
-        });
+        },chat);
         const find = key => root.querySelector(key);
         const scroller = find('.ec-scroll'), earlier = find('.ec-earlier'), log = find('.ec-log');
         // Expired QQ downloads should not leave a broken thumbnail or the full signed URL.
@@ -233,7 +262,8 @@
         let rows = [], next = '', replyId = '', error = '', announcement = null;
         const outbox = [];
         const sentFormats = new WeakMap();
-        let localId = 0, syncTimer;
+        let localId = 0, syncTimer, unwatch;
+        const liveRows = [];
         let ready = false, loading = false, pendingRefresh = false, sending = false, selecting = false, retryOlder = false;
         let sendType = 'markdown';
         let stickBottom = true, followTop = -1, unread = 0, panel = '', modal = 0, retryAt = 0, quote = null;
@@ -333,8 +363,7 @@
                 const name = names.get(el.dataset.value);
                 if (name && name !== el.dataset.value && el.textContent !== '@'+name) el.textContent = '@'+name;
             }
-            for (const {message,node} of entries.values()) {
-                const ref = message.reference;
+            for (const {reference:ref,node} of entries.values()) {
                 if (!ref?.text?.includes('<@')) continue;
                 const block = node.querySelector('.ec-bubble > blockquote');
                 if (block) block.textContent = referenceText(ref,names);
@@ -394,15 +423,20 @@
         }
         function redraw() {
             const updated = new Map(), parts = [], pending = [];
+            const visible = rows.concat(liveRows,outbox);
+            const resolve = referenceResolver(visible);
             let previous = '';
-            for (const m of rows.concat(outbox)) {
+            for (const m of visible) {
                 const key = keyOf(m), old = entries.get(key);
                 const stamp = String(m.timestamp || '');
                 const time = dateLabel(stamp, previous);
                 previous = stamp;
                 const role = m.is_self ? group?.bot_member_role : roles.get(m.user_id)?.role || m.member_role;
-                const same = old?.message === m && old.recalled === m.recalled;
-                const node = same ? old.node : create(rowHTML(sentFormats.get(m) || m,group,bot,role,names));
+                const format = sentFormats.get(m);
+                const reference = resolve(m,format?.reference || m.reference);
+                const same = old?.message === m && old.recalled === m.recalled &&
+                    old.reference?.text === reference?.text && old.reference?.author === reference?.author;
+                const node = same ? old.node : create(rowHTML({...m,...format,reference},group,bot,role,names));
                 const label = time === old?.time ? old.label : time && create(time);
                 if (same && m.delivery && old.delivery!==m.delivery) {
                     const status=node.querySelector('[data-delivery]');
@@ -433,7 +467,7 @@
                 }
                 if (label) parts.push(label);
                 parts.push(node);
-                updated.set(key,{key,message:m,role,recalled:m.recalled,delivery:m.delivery,node,label,time});
+                updated.set(key,{key,message:m,reference,role,recalled:m.recalled,delivery:m.delivery,node,label,time});
             }
             // Reconcile by message ID so polling and pagination leave existing
             // images, selection and scrolling momentum intact.
@@ -467,7 +501,7 @@
                 if (rect.bottom >= bounds.top-500 && rect.top <= bounds.bottom+500) queueRaw(node);
             }
         }
-        let botAdmin=false, canUnmute=false, canRemove=false;
+        let botAdmin=false, canUnmute=false, canRemove=false, canBlacklist=false;
         async function getRoles(ids) {
             const result = await api('/api/message/group-roles',{...groupKey,user_ids:ids});
             if (!alive()) return;
@@ -475,11 +509,15 @@
             botAdmin=result.bot_is_admin===true;
             canUnmute=result.bot_can_unmute===true;
             canRemove=result.bot_can_remove===true;
+            canBlacklist=botAdmin && result.bot_can_blacklist===true;
             if (group && !group.bot_member_role && typeof result.bot_is_admin==='boolean'
                 && (group.is_admin==null || result.bot_is_admin && !group.is_admin)) {
                 group.is_admin = result.bot_is_admin;
                 if (groupPage) ElainaGroup.render(groupPage,group,bot);
             }
+            // The full role map is sparse. Keep it separate from the detailed
+            // member checks used for moderation and chat badges.
+            if (!ids) return members;
             let changed = false;
             for (const id of ids) {
                 const data = members[id];
@@ -487,7 +525,7 @@
                 roles.set(id,data || {});
             }
             if (changed) redraw();
-            return botAdmin;
+            return members;
         }
         async function senderRoles(messages) {
             const ids = [...new Set(messages.filter(m => !m.is_self && m.user_id && !roles.has(m.user_id)
@@ -521,12 +559,48 @@
                     const [local]=outbox.splice(i,1);
                     // History may omit the format or truncate card JSON. Keep the original
                     // rendering for a confirmed submission while this conversation is open.
+                    const format = {};
                     if (['ark','card','text'].includes(local.sendType))
-                        sentFormats.set(m,{...m,sendType:local.sendType,content:local.content});
+                        Object.assign(format,{sendType:local.sendType,content:local.content});
                     else if (local.recording || local.voiceUrl)
-                        sentFormats.set(m,{...m,recording:local.recording,voiceUrl:local.voiceUrl});
+                        Object.assign(format,{recording:local.recording,voiceUrl:local.voiceUrl});
+                    else if (local.videoToken || local.videoUrl)
+                        Object.assign(format,{videoToken:local.videoToken,videoUrl:local.videoUrl});
+                    // Stations with raw logging disabled can omit the quote entirely.
+                    if (local.reference && !m.reference) format.reference = local.reference;
+                    if (Object.keys(format).length) sentFormats.set(m,format);
                 }
             }
+        }
+        function matchesLive(m,live) {
+            if (m.event_type || m.is_self!==live.is_self) return false;
+            if (m.message_id && live.message_id) return m.message_id===live.message_id;
+            return m.timestamp===live.timestamp && m.user_id===live.user_id && m.content===live.content;
+        }
+        function receiveLive(batch) {
+            if (!alive() || !batch.length) return;
+            const added = [];
+            for (const m of batch) {
+                // A local send already has a bubble, even if SSE wins the race with its HTTP response.
+                if (m.is_self && m.source==='web_panel' && outbox.some(local=>local.delivery!=='发送失败' &&
+                    (!local.message_id || !m.message_id || local.message_id===m.message_id))) continue;
+                if (rows.slice(-60).some(row=>matchesLive(row,m))) continue;
+                if (!m.is_self) {
+                    m.nickname = names.get(m.user_id) || m.nickname || '用户'+m.user_id.slice(-6);
+                    if (m.message_id) replyId=m.message_id;
+                }
+                if (m.raw_message) learnMentions(m,m.raw_message);
+                liveRows.push(m);
+                added.push(m);
+            }
+            if (!added.length) return;
+            if (liveRows.length>200) liveRows.splice(0,liveRows.length-200);
+            if (!stickBottom || touching) unread+=added.length;
+            if (groupPage) ElainaGroup.renderReply(groupPage,replyId);
+            loadLabel();
+            redraw();
+            if (touching) updateJump();
+            if (group) senderRoles(added);
         }
         function merge(messages, older, page) {
             const incoming = messages.filter(m => !m.appid || String(m.appid) === target.appid);
@@ -535,12 +609,39 @@
             // If a whole page arrived while in the background, reset the cursor to avoid a gap.
             const reset = !older && (!rows.length || (page.has_more && incoming.length && incoming.length === added.length));
             let dirty = !ready || reset || added.length > 0;
+            let newCount = added.length;
             if (!older) {
-                replyId = page.last_msg_id || '';
-                if (groupPage) ElainaGroup.renderReply(groupPage,replyId);
                 // A whole newer page must not evict the history being read.
                 gap = !!(reset && rows.length && (!stickBottom || touching));
                 if (gap) { updateJump(); return; }
+                // Promote pushed messages to database rows once, without counting them as new again.
+                let through = -1;
+                for (const m of incoming) {
+                    if (!liveRows.length) break;
+                    const i = liveRows.findIndex(live=>matchesLive(m,live));
+                    if (i<0) continue;
+                    const [live] = liveRows.splice(i,1);
+                    through = i;
+                    live.confirmed = true;
+                    if (quote===live) quote=m;
+                    if (anchor?.key===keyOf(live)) anchor.key=keyOf(m);
+                    const old = entries.get(keyOf(live));
+                    if (old) {
+                        entries.delete(keyOf(live));
+                        entries.set(keyOf(m),old);
+                    }
+                    if (!index.has(keyOf(m))) newCount--;
+                    dirty=true;
+                }
+                // Bursts can exceed one page. Older confirmed messages now belong behind the cursor.
+                if (reset && page.has_more && through>0) liveRows.splice(0,through);
+                while (liveRows.length && Date.now()-liveRows[0].received>30000) {
+                    liveRows.shift();
+                    dirty=true;
+                }
+                replyId = page.last_msg_id || '';
+                for (const m of liveRows) if (!m.is_self && m.message_id) replyId=m.message_id;
+                if (groupPage) ElainaGroup.renderReply(groupPage,replyId);
                 reconcile(added);
             }
             if (older && stickBottom && distance()>1) readPosition();
@@ -574,7 +675,7 @@
                 }
                 if (m.raw_message && learnMentions(m,m.raw_message)) namesChanged = true;
             }
-            if (!older && !reset && (!stickBottom || touching)) unread += added.length;
+            if (!older && !reset && (!stickBottom || touching)) unread += newCount;
             loadLabel();
             redraw();
             if (namesChanged && !reset) refreshMentions();
@@ -584,7 +685,7 @@
         }
 
         function loadLabel() {
-            earlier.hidden = ready && !next && !error && (rows.length > 0 || outbox.length > 0);
+            earlier.hidden = ready && !next && !error && (rows.length > 0 || liveRows.length > 0 || outbox.length > 0);
             earlier.disabled = loading || (!error && ready && !next);
             earlier.textContent = error ? `${error}，点击重试` : !ready ? '正在加载消息…' :
                 next ? (loading ? '正在加载…' : '查看更多消息') : (rows.length ? '没有更早的消息了' : '暂无聊天记录');
@@ -714,8 +815,11 @@
                 <button data-minutes="60">1 小时</button><button data-minutes="1440">1 天</button></div>
                 <div${canUnmute?' class="ec-detail-actions"':''}><button data-mute>禁言</button>
                 ${canUnmute?'<button data-unmute>解除禁言</button>':''}</div>
-                ${!canUnmute && !canRemove?'<p class="ec-caption">更新并重启服务端后可使用解禁和移出本群。</p>':''}
-                ${canRemove?'<button class="ec-danger" data-remove-member>移出本群</button>':''}`;
+                ${!canBlacklist?`<p class="ec-caption">更新并重启服务端后可使用${!canUnmute && !canRemove?'解禁、移出本群和':''}群黑名单。</p>`:''}
+                <div${canRemove && canBlacklist?' class="ec-detail-actions"':''}>
+                    ${canRemove?'<button class="ec-danger" data-remove-member>移出本群</button>':''}
+                    ${canBlacklist?'<button class="ec-danger" data-blacklist>拉黑</button>':''}
+                </div>`;
             const field=box.querySelector('input');
             for (const button of box.querySelectorAll('[data-minutes]'))
                 button.onclick=()=>{field.value=button.dataset.minutes;};
@@ -724,7 +828,8 @@
                 confirmAction(label,targetInfo+description,async confirm=>{
                     await getRoles([uid]);
                     if (!present(confirm)) return;
-                    if (!canManage(uid) || (action==='unmute' && !canUnmute) || (action==='remove' && !canRemove))
+                    if (!canManage(uid) || (action==='unmute' && !canUnmute) || (action==='remove' && !canRemove)
+                        || (action==='blacklist' && !canBlacklist))
                         throw new Error('成员身份或管理权限已变化，请重新打开成员资料');
                     const result=await api('/api/message/group-member/'+action,{...groupKey,user_id:uid,minutes});
                     if (!alive()) return;
@@ -737,11 +842,14 @@
                         toast('已移出本群');
                     } else if (present(page)) {
                         const status=box.querySelector('[data-status]');
-                        status.textContent=minutes?`已禁言 ${minutes} 分钟`:'已解除禁言';
+                        if (action==='blacklist') {
+                            box.querySelector('[data-blacklist]').disabled=true;
+                            status.textContent='已加入本群黑名单，可在群管理中解除';
+                        } else status.textContent=minutes?`已禁言 ${minutes} 分钟`:'已解除禁言';
                         status.hidden=false;
                         toast(status.textContent);
                     }
-                },action==='remove');
+                },action==='remove' || action==='blacklist');
             }
             bind(page,'[data-mute]',()=>{
                 const minutes=Number(field.value);
@@ -750,6 +858,15 @@
             });
             if (canUnmute) bind(page,'[data-unmute]',()=>ask('unmute','解除禁言','确定解除该成员的个人禁言吗？'));
             if (canRemove) bind(page,'[data-remove-member]',()=>ask('remove','移出本群','确定将该成员移出本群吗？此操作不会将对方加入黑名单。'));
+            if (canBlacklist) bind(page,'[data-blacklist]',()=>ask('blacklist','拉黑','确定将该成员加入本群黑名单吗？仅对当前群生效，不会同时移出群聊。'));
+        }
+        function openMember(event,uid,nickname,onRemoved) {
+            const id = String(uid || '');
+            if (!alive() || !group || !id) return;
+            if (!event.target.closest('.face') || botNames.has(id)) return profile(id,nickname,onRemoved);
+            if (id.length>128 || /[<>\s]/.test(id)) return toast('成员 ID 无效');
+            ElainaVoice.stop();
+            App.openPrivateChat(id,nickname || names.get(id) || id);
         }
         async function profile(uid,nickname,onRemoved) {
             const page = sheet(nickname || uid,`<div class="ec-profile-data">正在读取群身份…</div>
@@ -779,15 +896,11 @@
                 const q = search.value.trim().toLowerCase();
                 const matches = members.filter(m=>!q || `${m.nickname} ${m.user_id}`.toLowerCase().includes(q));
                 const chunk = matches.slice(offset,offset+50);
-                if (chunk.length) {
-                    try { await getRoles(chunk.map(m=>m.user_id)); } catch (_) { /* role lookup is optional */ }
-                }
-                if (!present(page) || step!==pass) return;
                 if (!offset) list.textContent = matches.length?'':'未找到成员';
                 list.insertAdjacentHTML('beforeend',chunk.map(m=>{
-                    const role = roles.get(m.user_id), name = m.nickname || m.user_id;
+                    const name = m.nickname || m.user_id;
                     return `<button data-member="${esc(m.user_id)}">${App.avatar({type:'user',chat_id:m.user_id,nickname:name},72)}
-                        <span class="grow">${esc(name)}</span><small>${esc(role?.is_bot?'机器人':roleName(role?.role))}</small></button>`;
+                        <span class="grow">${esc(name)}</span><small>${esc(m.is_bot?'机器人':roleName(m.role))}</small></button>`;
                 }).join(''));
                 offset += chunk.length;
                 more.textContent = '查看更多成员';
@@ -795,7 +908,7 @@
             }
             list.onclick = e => {
                 const id = e.target.closest('[data-member]')?.dataset.member;
-                if (id) profile(id,members.find(m=>m.user_id===id)?.nickname,removed=>{
+                if (id) openMember(e,id,members.find(m=>m.user_id===id)?.nickname,removed=>{
                     renderGrid(members,removed);
                     offset=0;
                     nextPage().catch(e=>{ if (present(page)) toast(e.message); });
@@ -808,6 +921,37 @@
             };
             bind(page,'[data-more]',async () => {
                 try { await nextPage(); } catch (e) { more.textContent='重新加载群成员'; throw e; }
+            });
+            more.click();
+        }
+        function groupBlacklist() {
+            const page=sheet('本群黑名单','<div class="ec-members"></div><button data-more>正在加载…</button>');
+            const list=page.querySelector('.ec-members'), more=page.querySelector('[data-more]');
+            let cursor='';
+            function showEmpty() {
+                if (!list.children.length && more.hidden) list.textContent='本群黑名单为空';
+            }
+            bind(page,'[data-more]',async ()=>{
+                more.textContent='重新加载黑名单';
+                const data=await api('/api/message/group-blacklist',{...groupKey,cursor});
+                if (!present(page)) return;
+                for (const {user_id:uid,nickname} of data.users) {
+                    const name=nickname || names.get(uid) || uid;
+                    const button=create(`<button data-unblacklist="${esc(uid)}">${App.avatar({type:'user',chat_id:uid,nickname:name},72)}
+                        <span class="grow">${esc(name)}</span><small>解除拉黑</small></button>`);
+                    button.onclick=()=>confirmAction('解除拉黑',`群聊　${title}\n成员　${name===uid?uid:name+'（'+uid+'）'}\n确定从本群黑名单中移除该用户吗？`,async ()=>{
+                        await api('/api/message/group-member/unblacklist',{...groupKey,user_id:uid});
+                        if (!present(page)) return;
+                        button.remove();
+                        showEmpty();
+                        toast('已解除拉黑');
+                    });
+                    list.append(button);
+                }
+                more.hidden=!data.next_cursor || data.next_cursor===cursor;
+                cursor=data.next_cursor;
+                more.textContent='查看更多';
+                showEmpty();
             });
             more.click();
         }
@@ -1002,10 +1146,18 @@
             // the preview and search until this page closes, scoped to this robot.
             let memberRequest;
             function loadMembers() {
-                if (!memberRequest) memberRequest = api('/api/message/group-members',groupKey).then(data =>
-                    data.members.filter(m=>m.user_id && (!m.appid || String(m.appid)===target.appid))
-                        .map(m=>({user_id:String(m.user_id),nickname:m.nickname || String(m.user_id)}))
-                ).catch(error => { memberRequest = null; throw error; });
+                if (!memberRequest) memberRequest = Promise.all([
+                    api('/api/message/group-members',groupKey),getRoles().catch(()=>null)
+                ]).then(([data,allRoles])=>{
+                    // Sort the entire group before taking the 15 previews or 50 search results.
+                    const rank = role=>role==='owner'?0:role==='admin'?1:2;
+                    return data.members.filter(m=>m.user_id && (!m.appid || String(m.appid)===target.appid)).map(m=>{
+                        const uid=String(m.user_id), info=allRoles?.[uid] || roles.get(uid);
+                        const owner=uid===group.owner_openid || uid===group.owner_union_openid;
+                        return {user_id:uid,nickname:m.nickname || uid,is_bot:info?.is_bot,
+                            role:owner?'owner':info?.role || m.member_role || m.role};
+                    }).sort((a,b)=>rank(a.role)-rank(b.role));
+                }).catch(error => { memberRequest = null; throw error; });
                 return memberRequest;
             }
             const grid = page.querySelector('.ec-member-grid');
@@ -1020,7 +1172,7 @@
                         <span class="cut">${esc(nickname)}</span></button>`).join('');
                 grid.onclick = e => {
                     const button = e.target.closest('[data-preview-member]');
-                    if (button) profile(button.dataset.previewMember,button.querySelector('.cut').textContent,
+                    if (button) openMember(e,button.dataset.previewMember,button.querySelector('.cut').textContent,
                         removed=>renderGrid(members,removed));
                 };
             }
@@ -1031,9 +1183,13 @@
             bind(page,'[data-members]',()=>membersList(loadMembers,renderGrid));
             bind(page,'[data-notices]',notices);
             bind(page,'[data-remark]',()=>editRemark(page));
-            bind(page,'[data-manage-group]',()=>{
-                const manage = sheet('群管理',meta(ElainaGroup.permissions(group))+'<button data-manage-members>成员管理</button>');
+            bind(page,'[data-manage-group]',async ()=>{
+                try { await getRoles([]); } catch (_) { /* Group details remain available offline. */ }
+                if (!present(page)) return;
+                const manage = sheet('群管理',meta(ElainaGroup.permissions(group))+'<button data-manage-members>成员管理</button>'+
+                    (canBlacklist?'<button data-group-blacklist>本群黑名单</button>':''));
                 bind(manage,'[data-manage-members]',()=>membersList(loadMembers,renderGrid));
+                if (canBlacklist) bind(manage,'[data-group-blacklist]',groupBlacklist);
             });
             bind(page,'[data-group-more]',()=>{
                 const menu = sheet('群资料更新','<button data-refresh>刷新当前群</button><button data-auto>全站群资料更新</button>');
@@ -1283,10 +1439,12 @@
             const local = {id:'local-'+(++localId),is_self:true,delivery:'发送中',plain,media,preview,
                 recording:media==='语音' ? attachment?.token : '',
                 voiceUrl:media==='语音' && !attachment ? content : '',
+                videoToken:media==='视频' ? attachment?.token : '',
+                videoUrl:media==='视频' && !attachment ? content : '',
                 sendType:payload.msg_type,
                 content:media && !attachment ? '['+media+']' : plain+(media && !preview ? (plain?'\n':'')+'['+media+']' : ''),
                 display:tag+Array.from(plain).slice(0,200).join(''),
-                reference:reference && {author:reference.nickname,text:reference.content},
+                reference:reference && {id:reference.reference_id || reference.message_id,author:reference.nickname,text:reference.content},
                 timestamp:new Date(Date.now()-new Date().getTimezoneOffset()*60000).toISOString().slice(0,19).replace('T',' ')};
             if (payload.msg_type==='ark' || payload.msg_type==='card') local.content=tag+plain;
             // A failed attempt restores the draft. Dismiss its temporary error
@@ -1347,23 +1505,46 @@
             }
         }
 
+        async function playVideo(button) {
+            if (!button.dataset.video) {
+                // Older stations can retain the URL only in the original QQ event.
+                const message=entries.get(button.closest('[data-message]')?.dataset.message)?.message;
+                if (!message || button.disabled) return;
+                button.disabled=true;
+                try {
+                    const data=await api('/api/message/history',{...target,date:message.date,raw_id:message.id});
+                    if (!alive() || !button.isConnected || message.recalled) return;
+                    const replacement=create(ElainaVideo.render('',{raw_message:data.raw_message}));
+                    button.replaceWith(replacement);
+                    if (!replacement.dataset.video || document.hidden || root.hasAttribute('aria-hidden')) return;
+                    button=replacement;
+                } catch (_) {
+                    button.disabled=false;
+                    if (alive()) toast('视频地址读取失败，请重试');
+                    return;
+                }
+            }
+            modal++;
+            ElainaVideo.open(button,()=>{ modal--; });
+        }
         input.addEventListener('focus', () => toolsPanel(''));
         function chatClick(e) {
             const button = e.target.closest('[data-act]');
-            if (!alive()) return;
+            if (!alive() || e.currentTarget.hasAttribute('aria-hidden')) return;
             if (!button) {
                 const key = e.target.closest('[data-message]')?.dataset.message;
                 if (!key || !e.target.closest('.face,.ec-bubble,.ec-name')) return;
-                const message = rows.find(m=>keyOf(m)===key);
-                if (!message) return;
+                const message = entries.get(key)?.message;
+                if (!message || message.delivery) return;
                 if (group && e.target.closest('.face,.ec-name') && !message.is_self && message.user_id)
-                    profile(message.user_id,message.nickname);
+                    openMember(e,message.user_id,message.nickname);
                 else messageMenu(message);
                 return;
             }
             const action = button.dataset.act;
             switch (action) {
                 case 'play-voice': ElainaVoice.toggle(button); break;
+                case 'play-video': playVideo(button); break;
                 case 'back': App.back(); break;
                 case 'record': showRecord(entries.get(button.closest('[data-message]').dataset.message)?.message); break;
                 case 'older': load(error ? retryOlder : !!next); break;
@@ -1420,7 +1601,8 @@
                     }
                     break;
                 }
-                case 'image': case 'camera': pick(action); break;
+                case 'image': pick('gallery'); break;
+                case 'camera': pick(action); break;
                 case 'insert':
                     editor.insert(button.textContent,false);
                     break;
@@ -1436,8 +1618,11 @@
         });
         scroller.addEventListener('click', () => { if (panel) toolsPanel(''); });
         document.addEventListener('visibilitychange', refresh);
+        unwatch = App.watchMessages(chat,receiveLive);
         load();
         if (group) getAnnouncement();
-        timer = setInterval(refresh, 5000);
+        // Keep the normal history reconciliation cadence while SSE is healthy.
+        let tick=0;
+        timer = setInterval(()=>{ if (++tick%4===0 || !ElainaLive.connected) refresh(); },1250);
     };
 })();

@@ -120,6 +120,10 @@ public final class MediaPicker extends ContentProvider {
                 intent = new Intent(Intent.ACTION_GET_CONTENT).addCategory(Intent.CATEGORY_OPENABLE);
                 switch (kind) {
                     case "audio": intent.setType("audio/*"); break;
+                    case "gallery":
+                        intent.setType("*/*");
+                        intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"image/*","video/*"});
+                        break;
                     case "image": intent.setType("image/*"); break;
                     case "video": intent.setType("video/*"); break;
                     case "file": intent.setType("*/*"); break;
