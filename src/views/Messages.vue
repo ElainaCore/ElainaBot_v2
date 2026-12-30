@@ -6,6 +6,7 @@ import axios from '../utils/axios'
 import { responsePayload } from '../utils/api'
 import { userAvatarUrl, qqAvatar, groupQqAvatar } from '../utils/avatars'
 import { parseMessageReference } from '../utils/messageReference'
+import { messageGroupFiles } from '../utils/messageGroupFiles'
 import { safeResourceUrl, parseMessageMedia } from '../utils/messageMarkdown'
 import { copyText } from '../utils/clipboard'
 import { createMessageBuffer, useTimelineWindow } from '../utils/messageTimeline'
@@ -13,6 +14,7 @@ import SvgIcon from '../components/SvgIcon.vue'
 import MessageAvatar from '../components/messages/MessageAvatar.vue'
 import MessageEventNotice from '../components/messages/MessageEventNotice.vue'
 import MessageContent from '../components/messages/MessageContent.vue'
+import MessageGroupFile from '../components/messages/MessageGroupFile.vue'
 import MessageVideo from '../components/messages/MessageVideo.vue'
 import MessageVoice from '../components/messages/MessageVoice.vue'
 import GroupAnnouncements from '../components/messages/GroupAnnouncements.vue'
@@ -261,6 +263,8 @@ let lastBottomScrollTop = 0
 const newMessageCount = ref(0)
 const copiedMessage = ref('')
 const lightboxSrc = ref('')
+const lightboxKind = ref('image')
+const previewFailed = ref(false)
 const lightboxCloseRef = ref(null)
 let lightboxPreviousFocus = null
 let _copyTimer = null
@@ -331,6 +335,7 @@ const visibleMessages = computed(() => {
     if (messageDirection.value === 'received' && (message.is_self || message.event_type)) return false
     return (
       !query ||
+      message._files?.some(file => file.filename.toLocaleLowerCase().includes(query)) ||
       [message.content, message.nickname, message.user_id, message.message_id,
         message.nudge?.from_name, message.nudge?.to_name, message.nudge?.action].some((value) =>
         String(value || '')
@@ -445,10 +450,12 @@ function chatPreview(chat) {
       .trim() || '暂无消息，点击查看会话'
   )
 }
-async function previewImg(src) {
+async function previewMedia(src, kind = 'image') {
   const url = safeResourceUrl(src)
   if (!url) return
   lightboxPreviousFocus = document.activeElement
+  lightboxKind.value = kind
+  previewFailed.value = false
   lightboxSrc.value = url
   await nextTick()
   lightboxCloseRef.value?.focus()
@@ -498,7 +505,7 @@ async function insertMarkdown(tool, shiftKey) {
   editor.setSelectionRange(start + prefix.length, start + prefix.length + selection.length)
 }
 async function copyMessage(message) {
-  const ok = await copyText(message.content)
+  const ok = await copyText(message._files?.length ? buildQuotePreview(message) : message.content)
   if (!ok) {
     window.$message?.error('复制失败，请手动选择内容')
     return
@@ -578,6 +585,8 @@ function quoteAuthor(m) {
   return m.is_self ? '我' : m.nickname || m.user_id || '未知用户'
 }
 function buildQuotePreview(m) {
+  if (m._files?.length && !m._recalled)
+    return [m._fileOnly ? '' : m.content, '[群文件]', ...m._files.map(file => file.filename)].filter(Boolean).join(' ')
   if (m._media)
     return [m._media.type ? `[${m._media.type}]` : '[媒体]', m._media.text, m._media.src]
       .filter(Boolean)
@@ -605,6 +614,10 @@ function prepareMessage(m) {
     m.nudgeVerb = action === '戳一戳' ? '戳了戳' : action
     if (!m.content) m.content = [m.nudgeSender, m.nudgeVerb, m.nudgeTarget].join(' ')
   } else if (!m.event_type) {
+    if (apiChatType.value === 'group' && !m.is_self && !m._recalled) {
+      m._files = messageGroupFiles(m, current.value?.chat_id)
+      m._fileOnly = m._files.length > 0 && /^\s*(?:\[(?:群文件|文件|消息|媒体)\]\s*)*$/.test(m.content || '')
+    }
     m._media = parseMessageMedia(m.content, m.source === 'web_panel')
     m._quote = m.reference || parseMessageReference(m)
   }
@@ -695,6 +708,7 @@ async function recallMsg(m) {
     })
     if (res.data?.success) {
       m._recalled = true
+      m._files = []
       m.nudge = null
     } else if (selection === _selectId) {
       sendErr.value = res.data?.message || '撤回失败'
@@ -1288,6 +1302,15 @@ function onMediaLoad() {
   if (stickToBottom.value) nextTick(followBottom)
 }
 
+function onMediaPlay(event) {
+  const active = event.target
+  if (active.paused) return
+  const others = active.closest('.group-file') ? 'audio,video' : '.group-file audio'
+  for (const item of historyRef.value?.querySelectorAll(others) || []) {
+    if (item !== active && !item.paused) item.pause()
+  }
+}
+
 function onVideoError(message) {
   message._media.failed = true
   onMediaLoad()
@@ -1630,6 +1653,7 @@ function onNewLog(data) {
     bot_qq: data.bot_qq || '',
     nickname: nick,
     content: data.content || '',
+    group_files: data.group_files,
     nudge: data.nudge,
     timestamp: data.timestamp || '',
     is_self: !!data.is_bot,
@@ -2323,6 +2347,7 @@ onUnmounted(() => {
                   role="region"
                   aria-label="聊天记录"
                   :aria-busy="historyLoading || loadingOlder"
+                  @play.capture="onMediaPlay"
                   @scroll="onHistoryScroll"
                   @wheel.passive="onHistoryWheel"
                   @touchstart.passive="onHistoryTouchStart"
@@ -2443,7 +2468,7 @@ onUnmounted(() => {
                               </span>
                               <time :title="message.timestamp">{{ shortTime(message.timestamp) }}</time>
                             </div>
-                            <div v-if="!message.nudge" class="message-bubble">
+                            <div v-if="!message.nudge && (!message._fileOnly || message._quote || message._recalled)" class="message-bubble">
                               <div v-if="message._quote" class="bubble-quote-ref">
                                 <span>引用 {{ message._quote.author || '消息' }}</span>
                                 <p>{{ quoteTargetText(message._quote) }}</p>
@@ -2471,13 +2496,13 @@ onUnmounted(() => {
                                   v-if="message._media.text"
                                   :content="message._media.text"
                                   :mentions="mentionNicks"
-                                  @preview-image="previewImg"
+                                  @preview-image="previewMedia"
                                   @media-load="onMediaLoad"
                                 />
                                 <MessageContent
                                   v-if="message._media.type === '图片'"
                                   :content="`![消息图片](${message._media.src})`"
-                                  @preview-image="previewImg"
+                                  @preview-image="previewMedia"
                                   @media-load="onMediaLoad"
                                 />
                                 <MessageVoice
@@ -2515,13 +2540,19 @@ onUnmounted(() => {
                                 </a>
                               </template>
                               <MessageContent
-                                v-else
+                                v-else-if="!message._fileOnly"
                                 :content="message.content || ''"
                                 :mentions="mentionNicks"
-                                @preview-image="previewImg"
+                                @preview-image="previewMedia"
                                 @media-load="onMediaLoad"
                               />
                             </div>
+                            <MessageGroupFile
+                              v-for="(file, fileIndex) in message._files"
+                              :key="fileIndex"
+                              :file="file"
+                              @preview="previewMedia"
+                            />
                             <div class="message-actions">
                               <button
                                 v-if="canQuote(message)"
@@ -2785,7 +2816,7 @@ onUnmounted(() => {
                         :content="msgText"
                         :mentions="mentionNicks"
                         :draft-image="pastedImage"
-                        @preview-image="previewImg"
+                        @preview-image="previewMedia"
                       />
                       <div v-else class="preview-empty">
                         <SvgIcon name="eye" :size="20" />
@@ -3117,19 +3148,21 @@ onUnmounted(() => {
         class="message-lightbox"
         role="dialog"
         aria-modal="true"
-        aria-label="图片预览"
+        :aria-label="lightboxKind === 'video' ? '视频预览' : '图片预览'"
         @click="closeLightbox"
-        @keydown.tab.prevent="lightboxCloseRef?.focus()"
+        @keydown.tab="lightboxKind === 'image' && $event.preventDefault()"
       >
         <button
           ref="lightboxCloseRef"
           class="lightbox-close"
-          aria-label="关闭图片预览"
+          :aria-label="lightboxKind === 'video' ? '关闭视频预览' : '关闭图片预览'"
           @click.stop="closeLightbox"
         >
           <SvgIcon name="x" :size="24" />
         </button>
-        <img :src="lightboxSrc" alt="消息图片预览" referrerpolicy="no-referrer" @click.stop />
+        <p v-if="previewFailed" role="alert">无法预览，链接可能已过期或浏览器不支持此格式。</p>
+        <video v-else-if="lightboxKind === 'video'" :src="lightboxSrc" controls autoplay playsinline @play="onMediaPlay" @click.stop @error="previewFailed = true" />
+        <img v-else :src="lightboxSrc" alt="消息图片预览" referrerpolicy="no-referrer" @click.stop @error="previewFailed = true" />
         <span>点击空白处或按 Esc 关闭</span>
       </div>
     </Teleport>

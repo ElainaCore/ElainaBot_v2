@@ -1843,11 +1843,15 @@
   background: #080d18e8;
   backdrop-filter: blur(12px);
 }
-.message-lightbox > img {
+.message-lightbox > img,
+.message-lightbox > video {
   max-width: 94vw;
   max-height: 83dvh;
   object-fit: contain;
   border-radius: 8px;
+}
+.message-lightbox > p {
+  color: white;
 }
 .message-lightbox > span {
   color: #c5cad3;
