@@ -1425,12 +1425,23 @@ final class WebViewSmoke {
         expect("Typing @ lists members without losing focus","document.activeElement===atBox && atBox.textContent==='@'"
                 +" && document.querySelectorAll('.ec-at-list [data-at-index]').length>=8"
                 +" && document.querySelector('.ec-at-list .admin') && document.querySelector('.ec-at-list .owner')");
+        String roleOrder = "document.querySelector('.ec-at-list button:first-child .owner')"
+                +" && document.querySelector('.ec-at-list button:nth-child(2) .admin')"
+                +" && !document.querySelector('.ec-at-list button:nth-child(n+3) :is(.owner,.admin)')";
+        expect("Owner and admin from beyond the first 50 precede ordinary members",
+                "document.querySelector('.ec-at-list').childElementCount===50 && "+roleOrder);
         if(screenshots) {
             eval("document.querySelector('.ec-at-picker section').getAnimations().forEach(a=>a.finish())");
             capture("mention-picker");
         }
         eval("window.atList=document.querySelector('.ec-at-list');atList.scrollTop=atList.scrollHeight");
         expect("Scrolling loads all remaining members","atList.childElementCount===parseInt(document.querySelector('.ec-at-picker header span').textContent)");
+        expect("Paging preserves role order and numeric nickname order within ordinary members",roleOrder
+                +" && atList.textContent.indexOf('群友2')>=0 && atList.textContent.indexOf('群友2')<atList.textContent.indexOf('群友10')");
+        eval("typeAt('U100001')");
+        expect("Matching members keep the same role order","atList.childElementCount===8 && "+roleOrder);
+        eval("for(let i=0;i<7;i++)document.execCommand('delete')");
+        expect("Clearing the filter restores the first page","atBox.textContent==='@' && atList.childElementCount===50 && "+roleOrder);
         eval("atBox.dispatchEvent(new CompositionEvent('compositionstart'));typeAt('杰');"
                 +"atBox.dispatchEvent(new CompositionEvent('compositionend'))");
         expect("Chinese IME narrows to a single member","document.querySelectorAll('[data-at-index]').length===1"

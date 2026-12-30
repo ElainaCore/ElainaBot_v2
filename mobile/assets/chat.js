@@ -272,7 +272,7 @@
         const botNames = App.botNames, names = new Map(botNames);
         if (!group) names.set(target.chat_id, title);
         const editor = ElainaDraft(input,names,updateInput,submit);
-        if (group) mentions=ElainaMentions({root,input,editor,groupKey,names,roles,getRoles,insertDraft});
+        if (group) mentions=ElainaMentions({root,input,editor,names,fetchMembers,insertDraft});
         let entries = new Map(), ordered = [], anchor = null, touching = false, gap = false;
         const distance = () => scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop;
         function remember() {
@@ -908,6 +908,20 @@
                 if (canManage(uid)) moderationControls(page,uid,nickname,onRemoved);
             } catch (e) { if (present(page)) fields.textContent = e.message || '无法读取成员身份'; }
         }
+        // Resolve roles across the whole group before either list takes its first page.
+        async function fetchMembers() {
+            const [data,allRoles] = await Promise.all([
+                api('/api/message/group-members',groupKey),getRoles().catch(()=>null)
+            ]);
+            if (!alive()) return [];
+            return data.members.filter(m=>m.user_id && (!m.appid || String(m.appid)===target.appid)).map(m=>{
+                const uid=String(m.user_id), info=allRoles?.[uid] || roles.get(uid);
+                const owner=uid===group.owner_openid || uid===group.owner_union_openid;
+                const role=owner?'owner':info?.role || m.member_role || m.role;
+                return {user_id:uid,nickname:m.nickname || uid,is_bot:info?.is_bot ?? m.is_bot,
+                    role,rank:role==='owner'?0:role==='admin'?1:2};
+            });
+        }
         function membersList(loadMembers,renderGrid) {
             const page = sheet('群成员',`<input class="ec-member-search" type="search" placeholder="搜索昵称或用户 ID">
                 <div class="ec-members"></div><button data-more>正在加载…</button>`);
@@ -1171,18 +1185,9 @@
             // the preview and search until this page closes, scoped to this robot.
             let memberRequest;
             function loadMembers() {
-                if (!memberRequest) memberRequest = Promise.all([
-                    api('/api/message/group-members',groupKey),getRoles().catch(()=>null)
-                ]).then(([data,allRoles])=>{
-                    // Sort the entire group before taking the 15 previews or 50 search results.
-                    const rank = role=>role==='owner'?0:role==='admin'?1:2;
-                    return data.members.filter(m=>m.user_id && (!m.appid || String(m.appid)===target.appid)).map(m=>{
-                        const uid=String(m.user_id), info=allRoles?.[uid] || roles.get(uid);
-                        const owner=uid===group.owner_openid || uid===group.owner_union_openid;
-                        return {user_id:uid,nickname:m.nickname || uid,is_bot:info?.is_bot,
-                            role:owner?'owner':info?.role || m.member_role || m.role};
-                    }).sort((a,b)=>rank(a.role)-rank(b.role));
-                }).catch(error => { memberRequest = null; throw error; });
+                if (!memberRequest) memberRequest = fetchMembers()
+                    .then(members=>members.sort((a,b)=>a.rank-b.rank))
+                    .catch(error => { memberRequest = null; throw error; });
                 return memberRequest;
             }
             const grid = page.querySelector('.ec-member-grid');

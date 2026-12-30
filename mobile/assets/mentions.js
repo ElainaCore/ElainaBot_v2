@@ -2,8 +2,8 @@
 
 // The member list lives above the composer, not in a separate page or text field.
 // Until a row is chosen the draft stays exactly as typed, including the @ sign.
-window.ElainaMentions = ({root,input,editor,groupKey,names,roles,getRoles,insertDraft}) => {
-    const {api,avatar,esc} = App;
+window.ElainaMentions = ({root,input,editor,names,fetchMembers,insertDraft}) => {
+    const {avatar,esc} = App;
     const fold = value => value.normalize('NFKC').toLocaleLowerCase();
     const compare = new Intl.Collator('zh-CN',{numeric:true,sensitivity:'base'}).compare;
     let picker, composing=false, dismissed;
@@ -19,11 +19,10 @@ window.ElainaMentions = ({root,input,editor,groupKey,names,roles,getRoles,insert
         dismissed=picker?.token.range;
         return close();
     }
-    function badges(row) {
-        const role=roles.get(row.id) || row;
-        const tag=role.role==='owner'?'<small class="owner">群主</small>':
-            role.role==='admin'?'<small class="admin">管理员</small>':'';
-        return tag+(role.is_bot?'<small class="bot">机器人</small>':'');
+    function badges({role,is_bot}) {
+        const tag=role==='owner'?'<small class="owner">群主</small>':
+            role==='admin'?'<small class="admin">管理员</small>':'';
+        return tag+(is_bot?'<small class="bot">机器人</small>':'');
     }
     function append(p) {
         const start=p.shown, rows=p.matches.slice(start,start+50);
@@ -34,17 +33,6 @@ window.ElainaMentions = ({root,input,editor,groupKey,names,roles,getRoles,insert
             avatar({type:'user',chat_id:row.id,nickname:row.name},72)+
             '<span class="cut">'+esc(row.name)+'</span><span class="ec-at-badges">'+badges(row)+'</span></button>'
         ).join(''));
-        const ids=rows.map(row=>row.id).filter(id=>!roles.has(id) && !p.pending.has(id));
-        if (!ids.length) return;
-        ids.forEach(id=>p.pending.add(id));
-        getRoles(ids).then(()=>{
-            if (picker!==p) return;
-            for (const button of p.list.querySelectorAll('[data-at-index]')) {
-                const row=p.matches[button.dataset.atIndex];
-                if (ids.includes(row.id)) button.querySelector('.ec-at-badges').innerHTML=badges(row);
-            }
-        }).catch(()=>{ /* A missing badge must not prevent a mention. */ })
-          .finally(()=>ids.forEach(id=>p.pending.delete(id)));
     }
     function filter(p) {
         const query=fold(p.token.query);
@@ -58,17 +46,16 @@ window.ElainaMentions = ({root,input,editor,groupKey,names,roles,getRoles,insert
     }
     async function load(p) {
         try {
-            const {members}=await api('/api/message/group-members',groupKey);
+            const members=await fetchMembers();
             if (picker!==p) return;
             const byId=new Map();
-            for (const member of members) {
-                const id=String(member.user_id || '');
-                if (!id || id.length>128 || /[<>\s]/.test(id) || (member.appid && String(member.appid)!==groupKey.appid)) continue;
-                const name=String(names.get(id) || member.nickname || id);
-                const search=fold([name,member.nickname,id].join('\n'));
-                byId.set(id,{id,name,search,role:member.member_role || member.role,is_bot:member.is_bot});
+            for (const {user_id:id,nickname,role,rank,is_bot} of members) {
+                if (!id || id.length>128 || /[<>\s]/.test(id)) continue;
+                const name=String(names.get(id) || nickname);
+                const search=fold([name,nickname,id].join('\n'));
+                byId.set(id,{id,name,search,role,rank,is_bot});
             }
-            p.rows=Array.from(byId.values()).sort((a,b)=>compare(a.name,b.name));
+            p.rows=Array.from(byId.values()).sort((a,b)=>a.rank-b.rank || compare(a.name,b.name));
             filter(p);
         } catch (_) {
             if (picker===p) p.list.textContent='群成员加载失败，可直接发送文字';
@@ -81,7 +68,7 @@ window.ElainaMentions = ({root,input,editor,groupKey,names,roles,getRoles,insert
             '<button type="button" data-at-cancel>取消</button></header>'+
             '<div class="ec-at-list" role="listbox" aria-label="选择要提及的成员">正在加载群成员…</div></section>';
         const p=picker={view,token,list:view.querySelector('.ec-at-list'),count:view.querySelector('header span'),
-            pending:new Set(),matches:[],shown:0};
+            matches:[],shown:0};
         // Keep the IME and selection in the message field while tapping or scrolling.
         view.onpointerdown=e=>e.preventDefault();
         view.onmousedown=e=>e.preventDefault();
