@@ -280,6 +280,19 @@ async def test_group_blacklist_roundtrip_without_removing_member(moderation, mon
     get.assert_not_awaited()
 
 
+async def test_panel_moderation_checks_ids_and_missing_group(moderation):
+    call, post, _, _ = moderation
+    roles = await (await call('roles', group_id='missing', user_ids=['u'])).json()
+    assert not roles['bot_is_admin'] and not roles['bot_can_unmute'] and not roles['bot_can_remove']
+
+    for key in ('group_id', 'user_id'):
+        for invalid in (None, 42, [], '  '):
+            assert (await call('unmute', **{key: invalid})).status == 400
+    post.assert_not_awaited()
+    assert (await call('unmute', group_id=' g ', user_id=' u ')).status == 200
+    post.assert_awaited_once_with('/v2/groups/g/restrict_chat_setting', {'members': [{'op': 'del', 'member_openid': 'u'}]})
+
+
 async def test_panel_unmute_and_remove_one_member(moderation):
     call, post, logs, sender = moderation
     roles = await (await call('roles', user_ids=['u'])).json()
