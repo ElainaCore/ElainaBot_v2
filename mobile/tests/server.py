@@ -123,6 +123,8 @@ class Robot:
         self.messages = {}
         self.serial = 0
         self.names = {f'U{appid}{i}': prefix + nickname for i, nickname in enumerate(FRIENDS)}
+        self.removed = set()
+        self.muted = set()
         self.members = [dict(user_id=uid, allow_proactive_msg=1) for uid in self.names]
         self.groups = []
         for i, (label, preview) in enumerate(GROUPS):
@@ -279,9 +281,12 @@ class Robot:
                        is_full_access=int(full_access), allow_proactive_msg=1, in_group=1)
         self.groups.append(dict(group_id=gid, **profile))
         self.contacts['group', gid] = dict(chat_id=gid, group_tags=[], admin_permissions=[], **profile)
+        if i == 5:
+            self.contacts['group', gid]['admin_permissions'] = [dict(permission='remove_member', group_authorized=True)]
         if i == 7:
             self.contacts['group', gid]['admin_permissions'] = [
                 dict(permission='recall_others_message', group_authorized=False),
+                dict(permission='remove_member', group_authorized=False),
             ]
         if not i:
             self.contacts['group', gid].update(
@@ -842,22 +847,41 @@ def site(index, starrail=None):
                     'owner_openid': 'DA10EF22AA14D620B5AA8FAF4B20CD89',
                     'owner_union_openid': 'BB893DFA579C88BA54AF48EAF30E0290',
                 }, bot_state=dict(member_role='admin', recv_msg_setting='only_mention', allow_proactive_msg=False)))
-            if path in ('message/group-roles', 'message/group-member/mute'):
+            if path == 'message/group-roles' or path.startswith('message/group-member/'):
                 roles = {k: dict(role={1: 'admin', 2: 'owner'}.get(i, 'member'), is_bot=i == 3)
-                         for i, k in enumerate(bot.names)}
+                         for i, k in enumerate(bot.names) if (gid, k) not in bot.removed}
+                admin = bool(group['is_admin'])
+                can_remove = admin and any(p['permission'] == 'remove_member' and p['group_authorized']
+                                           for p in group['admin_permissions'])
                 if path == 'message/group-roles':
                     data = {k: roles[k] for k in body.get('user_ids', roles) if k in roles}
-                    return web.json_response({'success': True, 'data': data, 'bot_is_admin': bool(group['is_admin'])})
-                if not group['is_admin'] or roles.get(uid) != {'role': 'member', 'is_bot': False}:
-                    return error('无权禁言此成员', 403)
+                    if gid == 'G1000011':
+                        return web.json_response({'success': True, 'data': data, 'bot_is_admin': admin})
+                    return web.json_response({'success': True, 'data': data, 'bot_is_admin': admin,
+                                              'bot_can_unmute': admin, 'bot_can_remove': can_remove})
+                if not admin or roles.get(uid) != {'role': 'member', 'is_bot': False}:
+                    return error('无权管理此成员', 403)
+                if path.endswith('/unmute'):
+                    if (gid, uid) not in bot.muted or 'minutes' in body:
+                        return error('解禁目标或参数错误')
+                    bot.muted.remove((gid, uid))
+                    return ok({})
+                if path.endswith('/remove'):
+                    if not can_remove or set(body) != {'appid', 'group_id', 'user_id'}:
+                        return error('移出权限或参数错误', 403)
+                    bot.removed.add((gid, uid))
+                    group['group_member_num'] -= 1
+                    return ok({'removed_ids': [uid]})
                 if not 1 <= body.get('minutes', 0) <= 43200:
                     return error('禁言时长无效')
+                bot.muted.add((gid, uid))
                 return ok({'mute_expire_at': timestamp(-body['minutes'])})
         if path in ('message/group-members', 'message/group-announces'):
             if ('group', body.get('group_id')) not in bot.contacts:
                 return error('无效群聊')
             if path == 'message/group-members':
-                return ok({'members': [dict(user_id=uid, nickname=nickname, appid=bot.appid) for uid, nickname in bot.names.items()]})
+                return ok({'members': [dict(user_id=uid, nickname=nickname, appid=bot.appid)
+                                       for uid, nickname in bot.names.items() if (gid, uid) not in bot.removed]})
             return ok({'announces': [{'type': 'notice', 'content': '已取消注册门禁，无需 QQ 进群即可进行交流。'}], 'next_cursor': ''})
         if path == 'message/send' and body.get('content') in ('本地回显测试', '图片回显测试'):
             await asyncio.sleep(0.35)
@@ -886,6 +910,7 @@ def site(index, starrail=None):
                      'message/group-members', 'message/group-announces', 'openapi/v2/status',
                      'plugins/config-files','config-file/read','market/detail','market/preview',
                      'message/nickname', 'message/recall', 'message/group-roles', 'message/group-member/mute',
+                     'message/group-member/unmute', 'message/group-member/remove',
                      'message/user-groups', 'message/remarks', 'message/remarks/delete', 'message/group-info/refresh',
                      'message/group-info/auto-refresh', 'ext/fixture/echo', 'ext/fixture/image'):
             app.router.add_post(prefix + '/api/' + path, panel)

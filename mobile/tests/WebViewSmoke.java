@@ -1288,8 +1288,8 @@ final class WebViewSmoke {
         expect("Swipe cancels hold","!document.querySelector('.ec-action-layer')");
         eval("heldPointer('pointerup')");
         holdBubble(text);
-        expect("Five administrator actions", "document.querySelector('.ec-action-menu').dataset.keys==='copy,quote,recall,mute,more'");
-        visible(".ec-action-menu [data-action=mute]",38,35,82);
+        expect("Five administrator actions", "document.querySelector('.ec-action-menu').dataset.keys==='copy,quote,recall,manage,more'");
+        visible(".ec-action-menu [data-action=manage]",38,35,82);
         visible(".ec-action-menu [data-action=recall]",38,35,82);
         if (screenshots) capture("message-actions");
         click(".ec-action-menu [data-action=copy]");
@@ -1305,11 +1305,11 @@ final class WebViewSmoke {
         click("[data-act=unquote]");
         for (String protectedText : new String[]{"今天讨论一下消息回复","大家可以在群里试一下","已开启自动回复","长按消息就能看到菜单"}) {
             holdBubble(protectedText);
-            expect("No mute for protected or own messages","!document.querySelector('.ec-action-menu [data-action=mute]')");
+            expect("No management for protected or own messages","!document.querySelector('.ec-action-menu [data-action=manage]')");
             eval("App.back()");
         }
         holdBubble(text);
-        click(".ec-action-menu [data-action=mute]");
+        click(".ec-action-menu [data-action=manage]");
         expect("Default mute 30 minutes","document.querySelector('.ec-moderation input')?.value==='30'");
         eval("document.querySelector('.ec-moderation input').value='43201'");
         click(".ec-moderation [data-mute]");
@@ -1321,6 +1321,11 @@ final class WebViewSmoke {
         expect("Explicit mute confirmation","document.querySelector('.ec-sheet [data-confirm]')?.closest('.ec-sheet').textContent.includes('60 分钟')");
         click(".ec-sheet [data-confirm]");
         expect("Fixture accepts target and duration","document.querySelector('.ec-moderation')?.textContent.includes('已禁言 60 分钟')");
+        click(".ec-moderation [data-unmute]");
+        expect("Unmute confirmation identifies the member","document.querySelector('[data-confirm]')?.textContent==='确认解除禁言'"
+                +" && document.querySelector('[data-confirm]').closest('.ec-sheet').textContent.includes('U1000010')");
+        click("[data-confirm]");
+        expect("Unmute the same member","document.querySelector('.ec-moderation [data-status]')?.textContent==='已解除禁言'");
         eval("App.back()");
         holdBubble(text);
         click(".ec-action-menu [data-action=recall]");
@@ -1332,13 +1337,42 @@ final class WebViewSmoke {
         click(".ec-sheet [data-confirm]");
         expect("Recalled incoming message replaced with notice","document.querySelector('.ec-log').textContent.includes('撤回了一条消息')"
                 +" && !document.querySelector('.ec-log').textContent.includes('"+text+"')");
+        click(".ec-toolbar [data-act=menu]");
+        click("[data-members]");
+        click(".ec-members [data-member=U1000010]");
+        click(".ec-profile [data-remove-member]");
+        expect("Removal identifies member and excludes blacklisting","document.querySelector('[data-confirm]')?.textContent==='确认移出本群'"
+                +" && document.querySelector('[data-confirm]').closest('.ec-sheet').textContent.includes('U1000010')"
+                +" && document.querySelector('[data-confirm]').closest('.ec-sheet').textContent.includes('不会将对方加入黑名单')");
+        if (screenshots) capture("message-remove");
+        click(".ec-sheet button[data-confirm] + [data-cancel]");
+        expect("Cancel keeps member", "document.querySelector('.ec-members [data-member=U1000010]') && !document.querySelector('[data-confirm]')");
+        click(".ec-profile [data-remove-member]");
+        click("[data-confirm]");
+        expect("Remove updates open lists, count and actions","document.querySelector('.ec-moderation')?.textContent==='已移出本群'"
+                +" && !document.querySelector('[data-preview-member=U1000010], [data-member=U1000010], [data-remove-member]')"
+                +" && document.querySelector('.ec-title').textContent.includes('(948)')");
+        eval("for(let i=0;i<3;i++)App.back()");
+        holdBubble("这个要怎么操作？");
+        expect("Past messages remain without management actions","!document.querySelector('.ec-action-menu [data-action=manage]')");
+        eval("App.back()");
         click(".ec-toolbar [data-act=back]");
         click("#feed .dialog-row[data-key='group.G1000017']");
         expect("Explicitly denied recall group","document.querySelector('.ec-log')?.textContent.includes('欢迎加入')");
         holdBubble("欢迎加入");
-        expect("Group can grant mute but deny recall", "document.querySelector('.ec-action-menu [data-action=mute]')"
+        expect("Group can grant mute but deny recall", "document.querySelector('.ec-action-menu [data-action=manage]')"
                 +" && !document.querySelector('.ec-action-menu [data-action=recall]')");
+        click(".ec-action-menu [data-action=manage]");
+        expect("Denied removal stays hidden without blocking unmute","document.querySelector('[data-unmute]') && !document.querySelector('[data-remove-member]')");
         eval("App.back()");
+        click(".ec-toolbar [data-act=back]");
+        click("#feed .dialog-row[data-key='group.G1000011']");
+        click(".ec-toolbar [data-act=menu]");
+        click("[data-preview-member=U1000010]");
+        expect("Older server keeps mute and explains the upgrade","document.querySelector('[data-mute]')"
+                +" && !document.querySelector('[data-unmute], [data-remove-member]')"
+                +" && document.querySelector('.ec-moderation').textContent.includes('更新并重启服务端')");
+        eval("App.back();App.back()");
         click(".ec-toolbar [data-act=back]");
     }
 

@@ -26,3 +26,6 @@
 .ec-action-menu svg { width:0.43rem; height:0.43rem; fill:currentColor }
 .ec-mute-options { display:flex; gap:0.14rem }
 .ec-mute-options button { font-size:0.3rem; padding:0.19rem 0; color:#168bd8 }
+.ec-moderation .ec-detail-actions { margin-top:0.2rem }
+.ec-moderation [data-unmute], .ec-moderation [data-status] { color:#078ee5; text-align:center }
+.ec-sheet button.ec-confirm-remove { color:white; background:#d9423c }

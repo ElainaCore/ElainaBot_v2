@@ -465,12 +465,14 @@
                 if (rect.bottom >= bounds.top-500 && rect.top <= bounds.bottom+500) queueRaw(node);
             }
         }
-        let botAdmin=false;
+        let botAdmin=false, canUnmute=false, canRemove=false;
         async function getRoles(ids) {
             const result = await api('/api/message/group-roles',{...groupKey,user_ids:ids});
             if (!alive()) return;
             const members = result.members || result;
             botAdmin=result.bot_is_admin===true;
+            canUnmute=result.bot_can_unmute===true;
+            canRemove=result.bot_can_remove===true;
             if (group && !group.bot_member_role && typeof result.bot_is_admin==='boolean'
                 && (group.is_admin==null || result.bot_is_admin && !group.is_admin)) {
                 group.is_admin = result.bot_is_admin;
@@ -670,8 +672,8 @@
                 finally { button.disabled = false; }
             };
         }
-        function confirmAction(action, description, perform) {
-            const page = sheet(action,`<p>${esc(description)}</p><button class="ec-primary" data-confirm>确认${esc(action)}</button>`);
+        function confirmAction(action, description, perform, danger=false) {
+            const page = sheet(action,`<p>${esc(description)}</p><button class="${danger?'ec-confirm-remove':'ec-primary'}" data-confirm>确认${esc(action)}</button>`);
             bind(page,'[data-confirm]',async () => {
                 await perform(page);
                 if (present(page)) App.back();
@@ -696,36 +698,58 @@
                     || '<p>当前机器人暂无该用户的群记录</p>';
             });
         }
-        function canMute(uid) {
+        function canManage(uid) {
             const member=roles.get(uid);
             return !!(group && botAdmin && uid && group.in_group!==false && group.in_group!==0 &&
                 member?.is_bot===false && !['owner','admin'].includes(member.role));
         }
-        function muteControls(page,uid,nickname) {
+        function moderationControls(page,uid,nickname,onRemoved) {
             const box=page.querySelector('.ec-moderation');
-            box.innerHTML=`<label class="ec-field">禁言时长（分钟）
+            box.innerHTML=`<p data-status role="status" hidden></p>
+                <label class="ec-field">禁言时长（分钟）
                 <input type="number" min="1" max="43200" step="1" value="30" inputmode="numeric"></label>
                 <div class="ec-mute-options"><button data-minutes="10">10 分钟</button>
                 <button data-minutes="60">1 小时</button><button data-minutes="1440">1 天</button></div>
-                <button class="ec-danger" data-mute>禁言</button>`;
+                <div${canUnmute?' class="ec-detail-actions"':''}><button data-mute>禁言</button>
+                ${canUnmute?'<button data-unmute>解除禁言</button>':''}</div>
+                ${!canUnmute && !canRemove?'<p class="ec-caption">更新并重启服务端后可使用解禁和移出本群。</p>':''}
+                ${canRemove?'<button class="ec-danger" data-remove-member>移出本群</button>':''}`;
             const field=box.querySelector('input');
             for (const button of box.querySelectorAll('[data-minutes]'))
                 button.onclick=()=>{field.value=button.dataset.minutes;};
+            const targetInfo=`群聊　${title}\n成员　${nickname || uid}${nickname && nickname!==uid?'（'+uid+'）':''}\n`;
+            function ask(action,label,description,minutes) {
+                confirmAction(label,targetInfo+description,async confirm=>{
+                    await getRoles([uid]);
+                    if (!present(confirm)) return;
+                    if (!canManage(uid) || (action==='unmute' && !canUnmute) || (action==='remove' && !canRemove))
+                        throw new Error('成员身份或管理权限已变化，请重新打开成员资料');
+                    const result=await api('/api/message/group-member/'+action,{...groupKey,user_id:uid,minutes});
+                    if (!alive()) return;
+                    if (action==='remove') {
+                        const removed=new Set(result?.removed_ids || [uid]);
+                        for (const id of removed) roles.set(id,{});
+                        if (Number(group.group_member_num)>0) updateGroup({group_member_num:Number(group.group_member_num)-1});
+                        onRemoved?.(removed);
+                        box.textContent='已移出本群';
+                        toast('已移出本群');
+                    } else if (present(page)) {
+                        const status=box.querySelector('[data-status]');
+                        status.textContent=minutes?`已禁言 ${minutes} 分钟`:'已解除禁言';
+                        status.hidden=false;
+                        toast(status.textContent);
+                    }
+                },action==='remove');
+            }
             bind(page,'[data-mute]',()=>{
                 const minutes=Number(field.value);
                 if (!Number.isInteger(minutes) || minutes<1 || minutes>43200) return toast('请输入 1 至 43200 的整数');
-                confirmAction('禁言',`群聊　${title}\n成员　${nickname || uid}（${uid}）\n禁言 ${minutes} 分钟，当前面板不支持提前解除。`,async confirm => {
-                    await getRoles([uid]);
-                    if (!present(confirm)) return;
-                    if (!canMute(uid)) throw new Error('当前没有权限禁言该成员');
-                    await api('/api/message/group-member/mute',{...groupKey,user_id:uid,minutes});
-                    if (!present(page)) return;
-                    box.textContent=`已禁言 ${minutes} 分钟`;
-                    toast('禁言成功');
-                });
+                ask('mute','禁言',`确定禁言该成员 ${minutes} 分钟吗？`,minutes);
             });
+            if (canUnmute) bind(page,'[data-unmute]',()=>ask('unmute','解除禁言','确定解除该成员的个人禁言吗？'));
+            if (canRemove) bind(page,'[data-remove-member]',()=>ask('remove','移出本群','确定将该成员移出本群吗？此操作不会将对方加入黑名单。'));
         }
-        async function profile(uid,nickname) {
+        async function profile(uid,nickname,onRemoved) {
             const page = sheet(nickname || uid,`<div class="ec-profile-data">正在读取群身份…</div>
                 <button data-user-groups>查看所在群聊</button><div class="ec-moderation"></div>`);
             page.classList.add('ec-profile');
@@ -735,11 +759,12 @@
                 await getRoles([uid]);
                 if (!present(page)) return;
                 const member = roles.get(uid);
-                fields.innerHTML = meta([['用户 ID',uid],['身份',member.is_bot?'机器人':roleName(member.role)]]);
-                if (canMute(uid)) muteControls(page,uid,nickname);
+                const identity = member.is_bot==null?'未同步或已离群':member.is_bot?'机器人':roleName(member.role);
+                fields.innerHTML = meta([['用户 ID',uid],['身份',identity]]);
+                if (canManage(uid)) moderationControls(page,uid,nickname,onRemoved);
             } catch (e) { if (present(page)) fields.textContent = e.message || '无法读取成员身份'; }
         }
-        function membersList(loadMembers) {
+        function membersList(loadMembers,renderGrid) {
             const page = sheet('群成员',`<input class="ec-member-search" type="search" placeholder="搜索昵称或用户 ID">
                 <div class="ec-members"></div><button data-more>正在加载…</button>`);
             const list = page.querySelector('.ec-members'), search = page.querySelector('input'), more = page.querySelector('[data-more]');
@@ -768,7 +793,11 @@
             }
             list.onclick = e => {
                 const id = e.target.closest('[data-member]')?.dataset.member;
-                if (id) profile(id,members.find(m=>m.user_id===id)?.nickname);
+                if (id) profile(id,members.find(m=>m.user_id===id)?.nickname,removed=>{
+                    renderGrid(members,removed);
+                    offset=0;
+                    nextPage().catch(e=>{ if (present(page)) toast(e.message); });
+                });
             };
             let debounce;
             search.oninput = () => {
@@ -978,25 +1007,31 @@
                 return memberRequest;
             }
             const grid = page.querySelector('.ec-member-grid');
-            loadMembers().then(members => {
+            function renderGrid(members,removed) {
                 if (!present(page)) return;
+                if (removed) {
+                    for (let i=members.length-1;i>=0;i--)
+                        if (removed.has(members[i].user_id)) members.splice(i,1);
+                }
                 grid.innerHTML = members.slice(0,15).map(({user_id,nickname}) =>
                     `<button data-preview-member="${esc(user_id)}">${App.avatar({type:'user',chat_id:user_id,nickname},87)}
                         <span class="cut">${esc(nickname)}</span></button>`).join('');
                 grid.onclick = e => {
                     const button = e.target.closest('[data-preview-member]');
-                    if (button) profile(button.dataset.previewMember,button.querySelector('.cut').textContent);
+                    if (button) profile(button.dataset.previewMember,button.querySelector('.cut').textContent,
+                        removed=>renderGrid(members,removed));
                 };
-            }).catch(() => { /* The member list can be retried from the row above. */ });
+            }
+            loadMembers().then(renderGrid).catch(() => { /* The member list can be retried from the row above. */ });
             bind(page,'[data-cancel]',App.back);
             bind(page,'[data-group-card]',()=>page.querySelector('[data-group-profile]').scrollIntoView({block:'start'}));
             bind(page,'[data-group-name]',()=>sheet('群资料',groupInfo()));
-            bind(page,'[data-members]',()=>membersList(loadMembers));
+            bind(page,'[data-members]',()=>membersList(loadMembers,renderGrid));
             bind(page,'[data-notices]',notices);
             bind(page,'[data-remark]',()=>editRemark(page));
             bind(page,'[data-manage-group]',()=>{
                 const manage = sheet('群管理',meta(ElainaGroup.permissions(group))+'<button data-manage-members>成员管理</button>');
-                bind(manage,'[data-manage-members]',()=>membersList(loadMembers));
+                bind(manage,'[data-manage-members]',()=>membersList(loadMembers,renderGrid));
             });
             bind(page,'[data-group-more]',()=>{
                 const menu = sheet('群资料更新','<button data-refresh>刷新当前群</button><button data-auto>全站群资料更新</button>');
@@ -1111,9 +1146,9 @@
                 if (m.content) result.copy=()=>copyMessage(m);
                 if (canQuote(m)) result.quote=()=>setQuote(m);
                 if (canRecall(m)) result.recall=()=>recall(m);
-                if (!m.is_self && canMute(uid)) result.mute=()=>{
-                    const page=sheet('禁言成员',meta([['群聊',title],['成员',m.nickname || uid]])+'<div class="ec-moderation"></div>');
-                    muteControls(page,uid,m.nickname);
+                if (!m.is_self && canManage(uid)) result.manage=()=>{
+                    const page=sheet('成员管理',meta([['群聊',title],['成员',m.nickname || uid]])+'<div class="ec-moderation"></div>');
+                    moderationControls(page,uid,m.nickname);
                 };
                 if (!m.delivery) result.more=()=>messageMenu(m);
                 return result;

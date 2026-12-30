@@ -391,6 +391,12 @@ final class SiteClient {
                 messageTarget(body, "group_id");
                 if (body.getJSONArray("user_ids").length() > 500) throw new Failure(400, "一次最多查询 500 个成员");
                 return;
+            case "/api/message/group-member/unmute":
+            case "/api/message/group-member/remove":
+                only(body, "appid", "group_id", "user_id");
+                messageTarget(body, "group_id");
+                messageTarget(body, "user_id");
+                return;
             case "/api/message/group-member/mute":
                 only(body, "appid", "group_id", "user_id", "minutes");
                 messageTarget(body, "group_id");
@@ -537,7 +543,9 @@ final class SiteClient {
             // The group role API returns the bot's privilege alongside the member map.
             if (path.equals("/api/message/group-roles"))
                 return new JSONObject().put("members", json.getJSONObject("data"))
-                    .put("bot_is_admin", json.optBoolean("bot_is_admin", false));
+                    .put("bot_is_admin", json.optBoolean("bot_is_admin", false))
+                    .put("bot_can_unmute", json.optBoolean("bot_can_unmute", false))
+                    .put("bot_can_remove", json.optBoolean("bot_can_remove", false));
             return json.has("data") ? json.get("data") : json;
         } finally {
             c.disconnect();

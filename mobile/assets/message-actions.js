@@ -1,12 +1,12 @@
 'use strict';
 
 window.ElainaActions = (() => {
-    const labels = {copy:'复制',quote:'引用',recall:'撤回',mute:'禁言',more:'更多'};
+    const labels = {copy:'复制',quote:'引用',recall:'撤回',manage:'管理',more:'更多'};
     const art = {
         copy:'<rect x="3" y="6" width="15" height="15" rx="3.5"/><path d="M7 4A4 4 0 0 1 10 2h8a4 4 0 0 1 4 4v8a4 4 0 0 1-2 3.5V9a5 5 0 0 0-5-5Z"/>',
         quote:'<path fill-rule="evenodd" d="M12 2a10 9 0 0 1 3 17.6L17 23C10 21 2 19 2 11A10 9 0 0 1 12 2ZM10 7Q6 8 6 12a2.3 2.3 0 1 0 2-2q.2-1 2-1.8ZM16 7q-4 1-4 5a2.3 2.3 0 1 0 2-2q.2-1 2-1.8Z"/>',
         recall:'<path d="M10 3 1 11l9 8v-5c6.5 0 9.6 1.6 13 6C22 10 17.5 8 10 8Z"/>',
-        mute:'<path fill-rule="evenodd" d="M12 2C6.2 2 2 5.8 2 11c0 3 1.4 5.5 4 7l-.8 4 5.5-2.2C17 20.5 22 16.6 22 11c0-5.2-4.2-9-10-9ZM6 12l-1.3-1.3 14-5 1.3 1.4Z"/><path d="m3 3 18 18" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/>',
+        manage:'<path fill-rule="evenodd" d="M12 1 3 4.5V11c0 5.6 4.5 9.9 9 12 4.5-2.1 9-6.4 9-12V4.5ZM6.5 11.5 11 16l7-7-1.6-1.6L11 12.8l-2.9-2.9Z"/>',
         more:'<circle cx="4" cy="12" r="2.3"/><circle cx="12" cy="12" r="2.3"/><circle cx="20" cy="12" r="2.3"/>'
     };
     const selector='.ec-bubble,.ec-record-card,.ec-row:not(.ec-mine) > .face';
