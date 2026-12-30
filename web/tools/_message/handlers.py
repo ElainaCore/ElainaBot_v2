@@ -16,12 +16,13 @@ from urllib.parse import quote
 from aiohttp import BodyPartReader, web
 
 import web.tools._message.shared as _shared
+from core.base.config import cfg
 from core.message import bot_openid
 from core.message.media_preview import bind_preview, find_preview, media_type, preview_from_media, preview_label
-from core.storage.group_profile import GROUP_RECORD_COLUMNS, group_bot_fields, group_profile_fields
+from core.storage.group_profile import GROUP_RECORD_COLUMNS, group_bot_fields, group_profile_fields, may_remove_member
 from web.response import error, json_body, ok
 from web.tools._bots import iter_bots
-from web.tools._message.history import compact_reference, query_page, query_raw, query_reply_id
+from web.tools._message.history import compact_reference, query_group_member_openid, query_page, query_raw, query_reply_id
 from web.tools._message.log_utils import (
     _build_display,
     _log_sent_message,
@@ -847,28 +848,51 @@ async def handle_get_group_roles(request: web.Request):
     members = await loop.run_in_executor(None, _get_group_members_sync, group_id, appid, user_ids)
     bot = _get_bot(appid)
     records = await loop.run_in_executor(
-        None, bot.log_service.query_data, 'SELECT in_group,is_admin FROM groups_users WHERE group_id=?', (group_id,)
+        None, bot.log_service.query_data,
+        'SELECT in_group,is_admin,admin_permissions,owner_openid,owner_union_openid FROM groups_users WHERE group_id=?',
+        (group_id,)
     ) if bot else []
     record = records[0] if records else None
     bot_is_admin = bool(record and record.get('in_group') and record.get('is_admin'))
+    if bot_is_admin:
+        for uid in (record.get('owner_openid'), record.get('owner_union_openid')):
+            if uid in members:
+                members[uid]['role'] = 'owner'
+        for uid in bot_openid.known_ids(bot.appid):
+            if uid in members:
+                members[uid]['is_bot'] = True
     return web.json_response({
         'success': True,
         'data': members,
         'bot_is_admin': bot_is_admin,
+        'bot_can_unmute': bot_is_admin,
+        'bot_can_remove': bot_is_admin and may_remove_member(record.get('admin_permissions')),
     })
 
 
 async def handle_set_group_member_mute(request: web.Request):
-    """从消息记录面板禁言单个群成员。"""
-    try:
-        body = await request.json()
-    except Exception:
-        body = {}
-    group_id = str(body.get('group_id') or '').strip()
-    user_id = str(body.get('user_id') or '').strip()
+    return await _moderate_group_member(request, 'mute')
+
+
+async def handle_unmute_group_member(request: web.Request):
+    return await _moderate_group_member(request, 'unmute')
+
+
+async def handle_remove_group_member(request: web.Request):
+    return await _moderate_group_member(request, 'remove')
+
+
+async def _moderate_group_member(request: web.Request, action: str):
+    """操作由独立路由指定，防止旧面板把解禁请求当成默认时长的禁言。"""
+    body = await json_body(request) or {}
+    group_id = body.get('group_id')
+    user_id = body.get('user_id')
     appid = body.get('appid', '')
-    if not group_id or not user_id:
-        return web.json_response({'success': False, 'message': '缺少 group_id/user_id'}, status=400)
+    if not all(isinstance(key, str) and key.strip() for key in (group_id, user_id)):
+        return error('缺少 group_id/user_id')
+    group_id, user_id = group_id.strip(), user_id.strip()
+    if action != 'mute' and (not isinstance(appid, str) or not appid.strip()):
+        return error('请选择机器人')
 
     bot = _get_bot(appid)
     if not bot:
@@ -876,42 +900,71 @@ async def handle_set_group_member_mute(request: web.Request):
 
     info = await bot.log_service.group_moderation_info(group_id, user_id)
     if not info or not info[0]:
-        return web.json_response({'success': False, 'message': '机器人不在该群或群信息未同步'}, status=409)
+        return error('机器人不在该群或群信息未同步', status=409)
     _, is_admin, member = info
     if not is_admin:
-        return web.json_response({'success': False, 'message': '机器人不是该群管理员，无法执行禁言'}, status=403)
+        return error('机器人不是该群管理员', status=403)
+    if not member:
+        return error('该成员已不在群内或成员信息未同步', status=409)
+    openid = user_id
+    identities = [member]
+    if cfg.get_bot_setting(bot.appid, 'identity.use_union_id_for_group', False):
+        openid = await asyncio.to_thread(query_group_member_openid, bot, group_id, user_id, member.get('last_active'))
+    # 成员同步和消息追踪可能分别登记了原始 ID 和统一 ID。
+    alias = openid if openid != user_id else member.get('union_openid')
+    if not isinstance(alias, str) or alias == user_id:
+        alias = None
+    if alias:
+        other = await bot.log_service.group_moderation_info(group_id, alias)
+        if not other or not other[0] or not other[1]:
+            return error('机器人群管理权限已变化', status=403)
+        if other[2]:
+            identities.append(other[2])
+    if any(m.get('is_bot') for m in identities) or {user_id, alias}.intersection(bot_openid.known_ids(bot.appid)):
+        return error('不能对机器人账号执行该操作')
+    if any((m.get('member_role') or m.get('role')) in ('owner', 'admin') for m in identities):
+        return error('不能对群主或群管理员执行该操作')
 
-    role = str(member.get('member_role') or member.get('role') or '')
-    if member.get('is_bot'):
-        return web.json_response({'success': False, 'message': '不能禁言机器人账号'}, status=400)
-    if role in ('owner', 'admin'):
-        return web.json_response({'success': False, 'message': '不能禁言群主或群管理员'}, status=400)
+    result = {}
+    if action == 'remove':
+        if not all(m['can_remove'] for m in identities):
+            return error('请群主为机器人开启移除成员权限', status=403)
+        success, data = await bot.sender.batch_remove_group_members(group_id, [openid])
+        message = '已移出本群'
+    else:
+        payload = {'op': 'del', 'member_openid': openid}
+        message = '已解除禁言'
+        if action == 'mute':
+            try:
+                minutes = int(body.get('minutes', 30))
+            except (TypeError, ValueError, OverflowError):
+                minutes = 0
+            if not 1 <= minutes <= 43200:
+                return error('禁言时长必须为 1 至 43200 分钟')
+            expire_at = (datetime.now().astimezone() + timedelta(minutes=minutes)).isoformat(timespec='seconds')
+            payload.update(op='add', mute_expire_at=expire_at)
+            result['mute_expire_at'] = expire_at
+            message = f'已禁言 {minutes} 分钟'
+        success, data = await bot.sender.set_group_member_mute(group_id, [payload])
 
-    try:
-        minutes = int(body.get('minutes', 30))
-    except (TypeError, ValueError):
-        minutes = 0
-    if not 1 <= minutes <= 43200:
-        return web.json_response({'success': False, 'message': '禁言时长必须为 1 至 43200 分钟'}, status=400)
-    expire_at = (datetime.now().astimezone() + timedelta(minutes=minutes)).isoformat(timespec='seconds')
-    payload = {'op': 'add', 'member_openid': user_id, 'mute_expire_at': expire_at}
-
-    success, data = await bot.sender.set_group_member_mute(group_id, [payload])
-    if not success:
-        message = data.get('message', '平台拒绝了禁言操作') if isinstance(data, dict) else str(data)
-        return web.json_response(
-            {'success': False, 'message': message, 'data': data},
-            status=502,
-        )
-    log.info(
-        '[%s] 面板禁言群成员: group=%s member=%s minutes=%s',
-        getattr(bot, 'appid', appid), group_id, user_id, minutes,
-    )
-    return web.json_response({
-        'success': True,
-        'message': f'已禁言 {minutes} 分钟',
-        'data': {'mute_expire_at': expire_at},
-    })
+    if not success or data.get('fail_openids'):
+        reason = data.get('message') if not success else None
+        if action == 'remove':
+            reason = {
+                '40103012': '请群主为机器人开启移除成员权限',
+                '40103011': '请在 QQ 机器人管理端开启移除成员权限',
+            }.get(str(data.get('code')), reason)
+        return error(reason or 'QQ 未能完成该成员操作', status=502, data=data)
+    if action == 'remove':
+        try:
+            if await bot.log_service.group_member_remove(group_id, user_id, alias=alias, adjust_count=True):
+                bot.sender._forget_group_record(group_id)
+            result['removed_ids'] = [user_id, alias] if alias else [user_id]
+        except Exception:
+            # QQ 已完成操作，不能让客户端因本地更新失败再次移除成员。
+            log.exception('[%s] 成员已移出，更新本地群记录失败: group=%s member=%s', bot.appid, group_id, user_id)
+    log.info('[%s] 面板群管理: group=%s member=%s %s', bot.appid, group_id, user_id, message)
+    return ok(result, message=message)
 
 
 def _get_user_groups_sync(user_id, appid):

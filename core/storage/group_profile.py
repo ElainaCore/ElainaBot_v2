@@ -31,6 +31,11 @@ def admin_permissions(value, changes=()):
     return [{'permission': name, 'group_authorized': enabled} for name, enabled in permissions.items()]
 
 
+def may_remove_member(value):
+    """权限事件可能只含变动项。明确拒绝时拦截，未同步时由 QQ 校验。"""
+    return all(p['group_authorized'] for p in admin_permissions(value) if p['permission'] == 'remove_member')
+
+
 def group_profile_fields(data):
     """从平台响应或数据库行取得统一的扩展资料字段。"""
     return {

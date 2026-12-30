@@ -119,6 +119,8 @@ def get_routes() -> list:
         web.post('/api/message/user-groups', _(message_handler.handle_get_user_groups)),
         web.post('/api/message/group-members', _(message_handler.handle_get_group_members)),
         web.post('/api/message/group-member/mute', _(message_handler.handle_set_group_member_mute)),
+        web.post('/api/message/group-member/unmute', _(message_handler.handle_unmute_group_member)),
+        web.post('/api/message/group-member/remove', _(message_handler.handle_remove_group_member)),
         # ── 统计 ──
         web.get('/api/statistics', _(statistics_handler.handle_get_statistics)),
         web.get('/api/statistics/core', _(statistics_handler.handle_get_core)),

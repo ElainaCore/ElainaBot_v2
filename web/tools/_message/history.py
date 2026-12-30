@@ -207,6 +207,18 @@ def _read(inst, kind, day, sql, params, *, include_raw=True, details=False):
         return rows
 
 
+def query_group_member_openid(bot, group_id, user_id, last_active):
+    """统一 ID 模式只采信该机器人在本群收到的消息，兼容旧日志。"""
+    try:
+        day = date.fromisoformat(last_active).isoformat()
+    except (ValueError, TypeError):
+        return user_id
+    rows = _read(bot, 'message', day,
+                 "group_id=? AND user_id=? AND direction='receive' ORDER BY id DESC LIMIT 1",
+                 (group_id, user_id), details=True)
+    return (rows[0].get('raw_user_id') or user_id) if rows else user_id
+
+
 def _chat_where(chat_type, chat_id):
     if chat_type == 'group':
         return 'group_id=?', (chat_id,)

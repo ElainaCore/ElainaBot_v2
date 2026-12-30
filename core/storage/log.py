@@ -21,7 +21,7 @@ from core.storage._schema import (
     _json_field,
 )
 from core.storage.chat_index_cleanup import clean_chat_indexes
-from core.storage.group_profile import admin_permissions
+from core.storage.group_profile import admin_permissions, may_remove_member
 from core.storage.members import build_member_entry, merge_member_page_rows
 from core.storage.message_stats import backfill_message_stats, empty_message_stats, read_message_stats
 from core.storage.share import ShareMixin
@@ -682,16 +682,16 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
         counter('group_member_writes')
         return added
 
-    async def group_member_remove(self, group_id, user_id, *, adjust_count=False):
-        """移除一个群成员, 返回该成员此前是否存在。"""
+    async def group_member_remove(self, group_id, user_id, *, adjust_count=False, alias=None):
+        """移除一个群成员，已知同一成员的另一种 ID 时一并清理，人数只减一次。"""
         group_id = str(group_id or '')
         decrement = None
         if adjust_count:
             decrement = ('UPDATE groups_users SET group_member_num=MAX(COALESCE(group_member_num,0)-1,0) WHERE group_id=?', (group_id,))
         removed = await self.db_execute_ops((
-            ('DELETE FROM group_members WHERE group_id=? AND user_id=?',
-             (group_id, str(user_id or ''))),
-        ), on_change=decrement) == 1
+            ('DELETE FROM group_members WHERE group_id=? AND user_id IN (?,?)',
+             (group_id, str(user_id or ''), alias)),
+        ), on_change=decrement) > 0
         if removed:
             counter('group_member_removes')
         return removed
@@ -707,7 +707,8 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
     async def group_moderation_info(self, group_id, user_id):
         """单次索引点查同时读取机器人在群内的权限和目标成员的角色。"""
         row = await self.db_fetch_one(
-            'SELECT g.in_group, g.is_admin, m.member_role, m.extra, '
+            'SELECT g.in_group, g.is_admin, g.admin_permissions, g.owner_openid, g.owner_union_openid, '
+            'm.user_id, m.last_active, m.member_role, m.extra, '
             'b.user_id IS NOT NULL AS is_bot FROM groups_users g '
             'LEFT JOIN group_members m ON m.group_id=g.group_id AND m.user_id=? '
             'LEFT JOIN bots b ON b.user_id=? WHERE g.group_id=?',
@@ -715,7 +716,12 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
         )
         if not row:
             return None
-        member = build_member_entry(user_id, member_role=row['member_role'], extra=row['extra'], is_bot=row['is_bot'])
+        if not row['user_id']:
+            return row['in_group'], row['is_admin'], None
+        member = build_member_entry(user_id, row['last_active'], row['member_role'], row['extra'], row['is_bot'])
+        if user_id in (row['owner_openid'], row['owner_union_openid']):
+            member['member_role'] = 'owner'
+        member['can_remove'] = may_remove_member(row['admin_permissions'])
         return row['in_group'], row['is_admin'], member
 
     async def group_members_write(self, rows):
