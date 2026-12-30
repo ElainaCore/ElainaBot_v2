@@ -38,6 +38,8 @@ public final class MainActivity extends Activity {
     private VoicePlayer voice;
     private MessageStream messages;
     private int picking = -1;
+    private GroupFile saving;
+    private int saveSeq;
     private BackSwipeLayout screen;
     private FrameLayout panelArea;
     private PanelHost panel;
@@ -158,6 +160,42 @@ public final class MainActivity extends Activity {
             deliver(seq, !paused && panel == null && LinkActivity.open(this,uri,null) ? done : failure);
         } catch (Exception e) { deliver(seq, failure); }
     }
+    private void saveGroupFile(int seq, String args) {
+        if (paused || panel!=null || saving!=null || picking!=-1 || isFinishing() || isDestroyed()) {
+            deliver(seq,"{\"ok\":false,\"message\":\"请先完成当前文件操作\"}");
+            return;
+        }
+        try {
+            saving=new GroupFile(new JSONObject(args));
+            saveSeq=seq;
+            startActivityForResult(saving.saveAs(),GroupFile.REQUEST);
+        } catch (Exception e) {
+            saving=null;
+            deliver(seq,"{\"ok\":false,\"message\":\"无法保存，请检查链接或系统文件选择器\"}");
+        }
+    }
+    private void finishSave(int result, Intent data) {
+        GroupFile file=saving;
+        if (file==null) return;
+        int seq=saveSeq;
+        Uri target=data==null ? null : data.getData();
+        if (result!=RESULT_OK || target==null || !"content".equals(target.getScheme()) ||
+                target.getAuthority()==null || target.getAuthority().startsWith(getPackageName()+".")) {
+            saving=null;
+            deliver(seq,"{\"ok\":true,\"data\":false}");
+            return;
+        }
+        workers.execute(()->{
+            boolean saved;
+            try {
+                file.save(getContentResolver(),target);
+                saved=true;
+            } catch (Exception e) { saved=false; }
+            String response=saved ? "{\"ok\":true,\"data\":true}" :
+                    "{\"ok\":false,\"message\":\"群文件保存失败，请检查链接是否过期或存储空间是否充足\"}";
+            runOnUiThread(()->{ saving=null; deliver(seq,response); });
+        });
+    }
     // The local shell owns the header and bottom bar. Measure their margins
     // in its actual CSS pixel scale, including the device's system insets.
     private void positionPanel(JSONObject rect) throws Exception {
@@ -275,6 +313,8 @@ public final class MainActivity extends Activity {
         @JavascriptInterface public void call(int seq, String action, String args) {
             if ("external".equals(action)) {
                 runOnUiThread(() -> openExternal(seq, args));
+            } else if ("saveGroupFile".equals(action)) {
+                runOnUiThread(() -> saveGroupFile(seq,args));
             } else if ("copyId".equals(action) || "copyText".equals(action)) {
                 runOnUiThread(() -> {
                     try {
@@ -338,6 +378,7 @@ public final class MainActivity extends Activity {
         }
     }
     @Override protected void onActivityResult(int request, int result, Intent data) {
+        if (request==GroupFile.REQUEST) { finishSave(result,data); return; }
         if (panel != null && panel.onActivityResult(request,result,data)) return;
         super.onActivityResult(request,result,data);
         if (request != MediaPicker.REQUEST || picking < 0) return;

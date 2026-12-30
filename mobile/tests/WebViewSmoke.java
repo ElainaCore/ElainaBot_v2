@@ -1,6 +1,7 @@
 package cn.elaina.client;
 
 import android.app.Instrumentation;
+import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.net.Uri;
@@ -43,6 +44,12 @@ final class WebViewSmoke {
     private static final String QQ_RETRY = "https://multimedia.nt.qq.com.cn/download?fileid=retry";
     private static final String QQ_VIDEO = "https://multimedia.nt.qq.com.cn/download?fileid=clip&rkey=test%2Bkey%3D&spec=0";
     private volatile boolean requestedVideo;
+    private static final String FILE_VIDEO = "https://njc-download.ftn.qq.com/ftn_handler/demo?fname=SVID_20261106_102422_1.mp4&key=a%2Bb";
+    private static final String FILE_PHOTO = "https://njc-download.ftn.qq.com/ftn_handler/pic?fname=photo.PNG";
+    private static final String FILE_AUDIO = "https://njc-download.ftn.qq.com/ftn_handler/sound?fname=voice.WAV&key=a%2Bb";
+    private volatile boolean requestedFileAudio;
+    private volatile boolean requestedFileVideo;
+    private volatile JSONObject groupDownload;
     private final ConcurrentLinkedQueue<String> imageRequests = new ConcurrentLinkedQueue<>();
     private final Instrumentation runner;
     private final SiteClient client;
@@ -88,7 +95,17 @@ final class WebViewSmoke {
             }
             workers.execute(() -> {
                 String reply;
-                if ("copyId".equals(action) || "copyText".equals(action)) {
+                if ("saveGroupFile".equals(action)) {
+                    try {
+                        JSONObject file=new JSONObject(args);
+                        Intent intent=new GroupFile(file).saveAs();
+                        if (!Intent.ACTION_CREATE_DOCUMENT.equals(intent.getAction())
+                                || !file.getString("filename").equals(intent.getStringExtra(Intent.EXTRA_TITLE)))
+                            throw new IOException("Missing file name or save dialog");
+                        groupDownload=file;
+                    } catch (Exception e) { error="Invalid save request: "+e; return; }
+                    reply="{\"ok\":true,\"data\":true}";
+                } else if ("copyId".equals(action) || "copyText".equals(action)) {
                     // Exercise the clipboard contract without replacing the device's clipboard.
                     try { copiedId = new JSONObject(args).getString("value"); }
                     catch (Exception e) { error="Malformed copy request"; return; }
@@ -145,8 +162,17 @@ final class WebViewSmoke {
 
             @Override public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest request) {
                 String url = request.getUrl().toString();
-                if (QQ_VIDEO.equals(url)) {
-                    requestedVideo=true;
+                if (FILE_AUDIO.equals(url)) {
+                    requestedFileAudio=true;
+                    try {
+                        String site=new JSONObject(client.call("sites","{}")).getJSONObject("data").getString("active");
+                        byte[] wav=client.voice(site,"/api/media/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.silk");
+                        return new WebResourceResponse("application/octet-stream",null,new ByteArrayInputStream(wav));
+                    } catch (Exception e) { error="Audio fixture failed: "+e; }
+                }
+                if (QQ_VIDEO.equals(url) || FILE_VIDEO.equals(url)) {
+                    if (QQ_VIDEO.equals(url)) requestedVideo=true;
+                    else requestedFileVideo=true;
                     // Only the test URL is remote. Return the local fixture's silent MP4.
                     try {
                         for (String key : request.getRequestHeaders().keySet())
@@ -154,17 +180,21 @@ final class WebViewSmoke {
                                 error="Unexpected credentials or referrer on QQ video";
                         String site=new JSONObject(client.call("sites","{}")).getJSONObject("data").getString("active");
                         WebResourceResponse clip=client.video(site,"/api/media/dddddddddddddddddddddddddddddddd.mp4",null);
-                        if (clip!=null) return clip;
+                        if (clip!=null) {
+                            if (FILE_VIDEO.equals(url)) clip.setMimeType("application/octet-stream");
+                            return clip;
+                        }
                         error="Video fixture is missing";
                     } catch (Exception e) { error="Video fixture failed: "+e; }
                 }
                 // Record attempts before serving our local PNG. No test image ever reaches a remote host.
                 String host = request.getUrl().getHost();
-                if (host!=null && (host.endsWith(".myqcloud.com") || host.equals("multimedia.nt.qq.com.cn")
+                boolean avatar = url.startsWith("https://q.qlogo.cn/qqapp/100001/");
+                if (host!=null && (avatar || FILE_PHOTO.equals(url) || host.endsWith(".myqcloud.com") || host.equals("multimedia.nt.qq.com.cn")
                         || host.equals("qqbot.ugcimg.cn") || host.equals("gchat.qpic.cn") || host.equals("t.lala.fan"))) {
                     if (!MainActivity.imageHost(host)) error = "Image host blocked in the app: "+host;
                     boolean fail = (RETRY_IMAGE.equals(url) || QQ_RETRY.equals(url)) && !imageRequests.contains(url);
-                    imageRequests.add(url);
+                    if (!avatar) imageRequests.add(url);
                     try {
                         WebResourceResponse response = new WebResourceResponse("image/png", null, fail
                                 ? new ByteArrayInputStream(new byte[0]) : runner.getTargetContext().getAssets().open("elaina.png"));
@@ -293,6 +323,14 @@ final class WebViewSmoke {
                 + "new Set([...document.querySelectorAll('#feed .dialog-row[data-do=chat]')].map(el=>el.dataset.key)).size===11");
     }
 
+    private void expectAvatar(String selector, String openId) throws Exception {
+        String url = "https://q.qlogo.cn/qqapp/100001/" + Uri.encode(openId) + "/0";
+        expect("Sender avatar for " + selector + " uses " + url,
+                "(()=>{const img=document.querySelector(" + JSONObject.quote(selector + " .face img") + ");"
+                +"if(img?.src!==" + JSONObject.quote(url) + ")return false;"
+                +"img.loading='eager';return img.naturalWidth>0})()");
+    }
+
     private void expectMemberMenu(String uid) throws Exception {
         expect("Member menu before opening a private chat with "+uid,
                 "document.querySelectorAll('.ec-chat').length===1"
@@ -319,11 +357,13 @@ final class WebViewSmoke {
         click(".ec-log .ec-mine:last-child blockquote > button");
         expect("Jump to a live message before its database row arrives",
                 "document.querySelector('.ec-located .ec-bubble')?.textContent==='实时预览测试'");
+        expectAvatar(".ec-log [data-message*='/live-']:not(.ec-mine)", "member+0/4");
         click(".ec-log [data-message*='/live-']:not(.ec-mine) > .face");
         expectMemberMenu("U1000010");
         click(".ec-profile [data-private-chat]");
         expect("Private chat from an unflushed message opens the sender's own history",
                 "document.querySelector('#pages > :last-child .ec-log')?.textContent.includes('你好，冷曦Elaina')");
+        expectAvatar("#pages > :last-child .ec-log .ec-row:not(.ec-mine)", "private+0");
         lastSend=null;
         watchSendEcho("仅私聊可见");
         fill("#pages > :last-child .ec-draft","仅私聊可见");
@@ -342,7 +382,8 @@ final class WebViewSmoke {
                 +" && !document.body.textContent.includes('其他机器人推送')");
         long chatMs=Math.round(Double.parseDouble(eval("performance.now()-started")));
         String album = "(()=>{const b=[...document.querySelectorAll('.ec-log .ec-bubble')].find(b=>b.textContent.includes('实时聊天测试'));"
-                +"return b && b.textContent.trim()==='实时聊天测试' && [...b.querySelectorAll('.ec-photo img')]"
+                +"return b && b.textContent.trim().startsWith('实时聊天测试') && b.querySelectorAll('.ec-file-card').length===1"
+                +" && b.querySelector('.ec-file-title').textContent==='album.zip' && [...b.querySelectorAll('.ec-photo img')]"
                 +".map(img=>new URL(img.src).searchParams.get('fileid')).join(',')==='album1,album2'})()";
         expect("Live attachments keep order and caption without duplicating the first image",album);
         expect("Group push does not enter the private chat",
@@ -358,11 +399,14 @@ final class WebViewSmoke {
                 +" && [...document.querySelectorAll('.ec-log blockquote')].some(b=>b.textContent.includes('实时预览测试'))"
                 +" && ['自动引用回复','实时聊天测试'].every(s=>document.querySelector('.ec-log').textContent.split(s).length===2)");
         expect("Both images survive promotion to compact history",album);
+        expectAvatar(".ec-log .ec-row:last-child", "member+0/4");
         click(".ec-toolbar [data-act=back]");
         expect("Read state survives replacement by the database ID",
                 "document.querySelector(\""+row+"\")?.textContent.includes('实时聊天测试') && !document.querySelector(\""+row+" .badge\")");
         click(row);
         expect("Reopening legacy history recovers the full album from raw_id",album);
+        expectAvatar(".ec-log .ec-row:last-child", "member+0/4");
+        expectAvatar(".ec-log .ec-row:not(.ec-mine)", "U1000010");
         eval("document.querySelectorAll('.ec-log .ec-photo img').forEach(img=>img.loading='eager')");
         expect("Both album images load in the same bubble",
                 "[...document.querySelectorAll('.ec-log img[src*=album]')].filter(img=>img.naturalWidth>0).length===2");
@@ -373,6 +417,11 @@ final class WebViewSmoke {
                     "document.querySelector('.ec-preview img')?.src.endsWith('fileid="+id+"&rkey=test%2Bkey%3D&spec=0')");
             eval("App.back()");
         }
+        eval("receiveMessages(feedToken,JSON.stringify([{log_type:'message',appid:App.bot.appid,group_id:'G1000014',"
+                +"user_id:'U1000010',timestamp:'2099-01-01 18:22:00',message_id:'live-file',content:'[群文件]',"
+                +"group_files:[{content_type:'file',filename:'live.jpg',size:23,url:"+JSONObject.quote(FILE_PHOTO)+"}]}]))");
+        expect("Compact live group file works when raw logging is disabled",
+                "document.querySelector('.ec-log .ec-row:last-child .ec-file-title')?.textContent==='live.jpg'");
         click(".ec-toolbar [data-act=back]");
         checkFeedUpdates(row);
     }
@@ -407,6 +456,7 @@ final class WebViewSmoke {
     }
 
     private void checkGroupAvatars() throws Exception {
+        expectAvatar(".dialog-row[data-key='user.U1000010']", "private+0");
         expect("Group badges stay on the lower right, private avatars have none",
                 "(()=>{const face=document.querySelector(\".dialog-row[data-key='group.G1000010'] .group-face\");"
                 +"const box=face.getBoundingClientRect(), dots=face.querySelector('.group-status').getBoundingClientRect();"
@@ -1362,8 +1412,96 @@ final class WebViewSmoke {
         click(".ec-preview");
         expect("QQ preview returns to chat", "!document.querySelector('.ec-preview') && document.querySelector("
                 + JSONObject.quote(first) + ")?.naturalWidth>0");
+        checkGroupFiles(screenshots);
         click(".ec-toolbar [data-act=back]");
         feed("冷曦Elaina");
+    }
+
+    private void checkGroupFiles(boolean screenshots) throws Exception {
+        eval("document.querySelector('.ec-scroll').scrollTop=document.querySelector('.ec-scroll').scrollHeight");
+        expect("Group files from legacy history and compact multi-file messages",
+                "(()=>{const cards=[...document.querySelectorAll('.ec-log .ec-group-file')];"
+                +"return cards.map(f=>f.querySelector('.ec-file-title').textContent).join(',')==='SVID_20261106_102422_1.mp4,风景.PNG,base.apk.1,会议录音.WAV'"
+                +" && cards[0].querySelector('.ec-file-size').textContent==='8.35 MB'"
+                +" && getComputedStyle(cards[0].querySelector('.ec-file-size')).textAlign==='left'"
+                +" && cards.every(f=>f.querySelector('.ec-file-tag').textContent==='群文件' && f.querySelector('.ec-file-save')"
+                +" && !/ftn_handler|到期|\\[群文件\\]|\\[消息\\]/.test(f.closest('.ec-bubble').textContent)"
+                +" && f.getBoundingClientRect().right<=innerWidth && f.getBoundingClientRect().left>=0)})()");
+        eval("document.querySelector('.ec-scroll').scrollTop=document.querySelector('.ec-scroll').scrollHeight");
+        if (screenshots) capture("group-files");
+        if (requestedFileVideo || requestedFileAudio || imageRequests.contains(FILE_PHOTO) || groupDownload!=null)
+            throw new AssertionError("Group file fetched before tapping");
+        String video=".ec-file-card[aria-label^='播放视频']";
+        click(video);
+        expect("Group file video plays in the app", "document.querySelector('.ec-player video')?.currentTime>0");
+        if (!requestedFileVideo) throw new AssertionError("Signed file URL changed");
+        click(".ec-video-close");
+        click(".ec-file-card[aria-label^='预览图片']");
+        expect("Group file image opens in zoom viewer", "document.querySelector('.ec-preview img')?.src==="
+                + JSONObject.quote(FILE_PHOTO)+" && document.querySelector('.ec-preview img').naturalWidth>0");
+        click(".ec-preview");
+        if (groupDownload!=null) throw new AssertionError("Preview started a save");
+        click(video+" + .ec-file-save");
+        expect("Video download finishes without opening the player again",
+                "!document.querySelector('.ec-file-save[aria-busy],.ec-player,.ec-preview') && document.querySelector('.ec-file-title').textContent.endsWith('.mp4')");
+        if (groupDownload==null || !FILE_VIDEO.equals(groupDownload.getString("url")) || groupDownload.getLong("size")!=8760562)
+            throw new AssertionError("Wrong video selected");
+        click(".ec-file-card[aria-label^='预览图片'] + .ec-file-save");
+        expect("Photo save is independent of preview", "!document.querySelector('.ec-file-save[aria-busy],.ec-preview')");
+        if (!FILE_PHOTO.equals(groupDownload.getString("url"))) throw new AssertionError("Wrong image selected");
+        click(".ec-file-card[aria-label^='查看文件']");
+        expect("Other files show details without opening an external app",
+                "document.querySelector('.ec-sheet [data-save]') && document.querySelector('.ec-sheet').textContent.includes('base.apk.1')");
+        click(".ec-sheet [data-cancel]");
+        click(".ec-file-card[aria-label^='查看文件'] + .ec-file-save");
+        expect("Generic file download finishes", "!document.querySelector('.ec-file-save[aria-busy]')");
+        if (!"base.apk.1".equals(groupDownload.getString("filename"))) throw new AssertionError("Wrong file selected");
+        String sound=".ec-file-card[aria-label$='会议录音.WAV']";
+        click(sound+" + .ec-file-save");
+        expect("Audio download leaves playback idle","!document.querySelector('.ec-file-save[aria-busy],.ec-group-file audio')");
+        if (requestedFileAudio || !FILE_AUDIO.equals(groupDownload.getString("url"))
+                || !"会议录音.WAV".equals(groupDownload.getString("filename"))) throw new AssertionError("Wrong audio download");
+        groupDownload=null;
+        click(sound);
+        expect("Play a group file directly without leaving the chat",
+                "document.querySelector('.ec-group-file audio')?.currentTime>0 && document.querySelector('.ec-file-card[aria-pressed=true] + .ec-file-save')");
+        if (screenshots) capture("group-audio");
+        click(sound);
+        expect("Pause group audio from its card",
+                "document.querySelector('.ec-group-file audio').paused && document.querySelector('.ec-file-card[aria-pressed=false]')");
+        eval("window.audioPosition=document.querySelector('.ec-group-file audio').currentTime");
+        click(sound);
+        expect("Resume without restarting or adding a second player",
+                "document.querySelectorAll('.ec-group-file audio').length===1 && document.querySelector('.ec-group-file audio').currentTime>audioPosition");
+        eval("ElainaVoice.stop()");
+        expect("Background and voice playback pause group audio", "document.querySelector('.ec-group-file audio').paused");
+        if (!requestedFileAudio || groupDownload!=null) throw new AssertionError("Audio preview must not download");
+        expect("Audio extension from filename or fallback query parameter",
+                "['Mp3','m4a','aac','wav','ogg','opus','FLAC'].every(ext=>ElainaGroupFiles.read([{content_type:'file',"
+                +"url:'https://njc-download.ftn.qq.com/ftn_handler/sample?fname=test.'+ext}])[0].kind==='audio')");
+        expect("Only top-level files are cards, filename fallback and unavailable links are safe",
+                "(()=>{const files=ElainaGroupFiles.read([null,{content_type:'image/png'},"
+                +"{content_type:'file',url:'https://njc-download.ftn.qq.com/ftn_handler/test?fname=a.MP4'},"
+                +"{content_type:'file',url:'https://example.org/test',filename:'<img src=x>.zip'}]);"
+                +"const el=document.createElement('div');el.innerHTML='<div class=ec-bubble><blockquote>引用</blockquote>[群文件]</div>';"
+                +"ElainaGroupFiles.append(el,files);return files.length===2 && files[0].kind==='video' && !files[1].url"
+                +" && !el.querySelector('img') && !el.textContent.includes('[群文件]') && el.textContent.includes('引用')"
+                +" && el.querySelector('.ec-file-save:disabled')})()");
+        android.content.Context context=runner.getTargetContext();
+        File temp=File.createTempFile("group-file-",".bin",context.getCacheDir());
+        byte[] bytes=new byte[65539];
+        bytes[65538]=17;
+        try {
+            GroupFile.write(context.getContentResolver(),Uri.fromFile(temp),new ByteArrayInputStream(bytes),bytes.length);
+            if (!java.util.Arrays.equals(bytes,java.nio.file.Files.readAllBytes(temp.toPath())))
+                throw new AssertionError("Group file bytes changed");
+            try {
+                GroupFile.write(context.getContentResolver(),Uri.fromFile(temp),new ByteArrayInputStream(bytes),bytes.length+1);
+                throw new AssertionError("Truncated group file accepted");
+            } catch (IOException expected) {
+                if (temp.length()!=0) throw new AssertionError("Partial file was not cleared");
+            }
+        } finally { temp.delete(); }
     }
 
     private void checkPrivateSwipe() throws Exception {
@@ -1556,6 +1694,7 @@ final class WebViewSmoke {
                 +"atBox.dispatchEvent(new CompositionEvent('compositionend'))");
         expect("Chinese IME narrows to a single member","document.querySelectorAll('[data-at-index]').length===1"
                 +" && document.querySelector('[data-at-index]').textContent.includes('杰宝软糖喵') && document.activeElement===atBox");
+        expectAvatar("[data-at-index]", "member+1/5");
         if(screenshots) capture("mention-filter");
         lastSend=null;
         click(".ec-send");
@@ -1602,6 +1741,7 @@ final class WebViewSmoke {
     private void checkMessageActions(boolean screenshots) throws Exception {
         click("#feed .dialog-row[data-key='group.G1000015']");
         expect("Moderator test conversation", "document.querySelector('.ec-log')?.textContent.includes('可以直接引用这条消息吗？')");
+        expectAvatar(".ec-log .ec-row", "member+2/5");
         eval("window.startHold=(text,avatar=false)=>{const bubble=[...document.querySelectorAll('.ec-log .ec-bubble')].find(e=>e.textContent===text);"
                 +"const b=avatar?bubble.closest('.ec-row').querySelector('.face'):bubble;"
                 +"b.scrollIntoView({block:'center'});b.closest('.ec-scroll').dispatchEvent(new Event('scroll'));const r=b.getBoundingClientRect();"
@@ -1768,6 +1908,7 @@ final class WebViewSmoke {
                 "[...document.querySelectorAll('[data-preview-member]')].slice(0,3).map(el=>el.dataset.previewMember).join(',')==="+topMembers);
         expect("Group preview labels the bot after its nickname",
                 "document.querySelector('[data-preview-member=U1000011] .cut + .ec-bot-badge')");
+        expectAvatar("[data-preview-member=U1000011]", "member+1/5");
         click("[data-preview-member=U1000011] .face");
         expectMemberMenu("U1000011");
         expect("Profile title keeps the robot icon","document.querySelector('.ec-profile h3 .ec-bot-badge')");
@@ -1787,6 +1928,7 @@ final class WebViewSmoke {
         click("[data-members]");
         String order="[...document.querySelectorAll('.ec-members [data-member]')].slice(0,3).map(el=>el.dataset.member).join(',')==="+topMembers;
         expect("Role sort precedes pagination", "document.querySelectorAll('.ec-members [data-member]').length===50 && "+order);
+        expectAvatar("[data-member=U1000010]", "member+0/5");
         checkRoleBadges(".ec-members",".grow");
         expect("No duplicate role labels or badges on ordinary members",
                 "document.querySelectorAll('.ec-members .ec-role').length===2 && !document.querySelector('.ec-members .ec-role ~ small')");

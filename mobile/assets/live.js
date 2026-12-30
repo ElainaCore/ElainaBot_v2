@@ -47,12 +47,14 @@ window.ElainaLive = (() => {
     if (!chat_id || !data.timestamp) return;
     const mine = data.is_bot===true || data.direction==='send';
     const raw = typeof data.raw_message==='string'?data.raw_message:'';
-    let reference = null, author;
+    let reference = null, author, files=data.group_files;
     if (raw.startsWith('{')) {
       try {
         const payload = JSON.parse(raw);
         const body = payload.d || payload;
         author = body.author;
+        if (group && !mine && !files && Array.isArray(body.attachments))
+          files=body.attachments.filter(file=>/^file$/i.test(file?.content_type));
         reference = readReference(body);
       } catch (_) { /* History supplies the compact reference if available. */ }
     }
@@ -62,7 +64,7 @@ window.ElainaLive = (() => {
       user_id:String(data.user_id || ''),raw_user_id:data.raw_user_id,is_self:mine,source,
       nickname:mine?bot.name:data.nickname || author?.member_nickname || author?.username || '',
       timestamp:String(data.timestamp),content:String(data.content || '').replace(/^\[Bot:[^\]]+\]\s*/,''),
-      raw_message:raw,nudge:data.nudge};
+      raw_message:raw,group_files:files,nudge:data.nudge};
   }
 
   function stop() {

@@ -144,6 +144,29 @@ blockquote[data-act=locate][aria-busy] { color:#1679ba; border-color:#56b3fa }
 .ec-located :is(.ec-bubble,.ec-record-card), .ec-notice.ec-located {
     box-shadow:0 0 0 0.05rem #52aff7, 0 0 0.24rem #168bff55;
 }
+.ec-file-caption { width:fit-content; max-width:100%; background:white; padding:.2rem; border-radius:.23rem }
+.ec-group-file {
+    display:grid; grid-template-columns:minmax(0,1fr) .82rem; align-items:end; row-gap:.12rem;
+    width:5.98rem; max-width:100%; letter-spacing:normal; white-space:normal; user-select:none;
+}
+.ec-group-file:not(:first-child) { margin-top:.16rem }
+.ec-chat .ec-file-card {
+    display:flex; align-items:center; gap:.2rem; min-width:0; height:1.52rem;
+    background:white; color:#19191e; padding:0 .28rem; border-radius:.18rem; text-align:left;
+}
+.ec-file-title { display:flex; align-items:baseline; font-size:.35rem; line-height:.52rem; white-space:nowrap }
+.ec-file-title bdi { min-width:0 }
+.ec-file-size { display:block; margin-top:.09rem; font-size:.245rem; line-height:.35rem; color:#898f99 }
+.ec-file-card svg { flex:none; width:.86rem; height:1rem; color:#939ca8 }
+.ec-file-card[aria-pressed=true] svg { color:#168bff }
+.ec-group-file audio { grid-column:1 / -1; display:block; width:100%; min-width:0; height:40px }
+.ec-file-save { display:grid; place-items:center; width:.82rem; height:.9rem; margin-bottom:-.21rem }
+.ec-file-save svg { width:.46rem; height:.46rem; padding:.045rem; border-radius:50%; color:#333942; background:white }
+.ec-file-save[aria-busy] svg { color:transparent; border:.04rem solid #cbe6ff; border-top-color:#168bff; animation:spin 1s linear infinite }
+.ec-file-tag {
+    grid-column:1; justify-self:start; padding:.045rem .14rem; border-radius:.07rem;
+    color:#838890; font-size:.23rem; line-height:.35rem; background:#87889015;
+}
 .ec-photo { display:block; margin-top:0.12rem; max-width:100% }
 .ec-photo:first-child { margin-top:0 }
 .ec-photo img { display:block; max-width:4.2rem; max-height:4.85rem; border-radius:0.19rem; object-fit:contain }

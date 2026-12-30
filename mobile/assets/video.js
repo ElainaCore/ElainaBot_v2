@@ -45,7 +45,7 @@ window.ElainaVideo = (() => {
     // Keep one small frame in the bubble after the first play. Scrolling a
     // conversation never starts a download or creates a player per message.
     function poster(button,video) {
-        if (!button.isConnected || button.querySelector('canvas') || !video.videoWidth || !video.videoHeight) return;
+        if (!button.isConnected || !button.matches('.ec-video') || button.querySelector('canvas') || !video.videoWidth || !video.videoHeight) return;
         const frame=document.createElement('canvas');
         frame.width=320;
         frame.height=180;

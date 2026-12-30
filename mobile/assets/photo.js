@@ -64,5 +64,10 @@ window.previewPhoto = (source,closed) => {
         else App.back();
     };
     window.addEventListener('resize',fit);
+    img.onerror=()=>{
+        if (!page.isConnected || page.hasAttribute('aria-hidden')) return;
+        App.back();
+        App.toast('图片加载失败，链接可能已过期或格式不支持');
+    };
     img.src=source;
 };

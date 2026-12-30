@@ -54,13 +54,13 @@
     }
     // Old stations put only the first attachment in content. Do not include images
     // from the quoted message, or treat a video on the same QQ host as a photo.
-    function attachmentPhotos(raw) {
+    function attachmentMedia(raw,group,groupFiles) {
         let payload;
-        try { payload = typeof raw==='string' ? JSON.parse(raw) : raw; } catch (_) { return []; }
+        try { payload = typeof raw==='string' && raw ? JSON.parse(raw) : raw; } catch (_) { /* Compact files still work. */ }
         const files = (payload?.d || payload)?.attachments;
-        if (!Array.isArray(files)) return [];
-        return files.filter(file=>/^image\//i.test(file?.content_type) && typeof file.url==='string')
-            .map(file=>imageURL(file.url.trim().replace(/&amp;/gi,'&'))).filter(Boolean);
+        const photos = Array.isArray(files) ? files.filter(file=>/^image\//i.test(file?.content_type) && typeof file.url==='string')
+            .map(file=>imageURL(file.url.trim().replace(/&amp;/gi,'&'))).filter(Boolean) : [];
+        return {photos,files:group ? ElainaGroupFiles.read(groupFiles?.length ? groupFiles : files) : []};
     }
     function addPhotos(node,urls) {
         if (!urls.length) return;
@@ -213,7 +213,7 @@
             const n = message.nudge;
             return note(`${n.from_name || name} ${n.action || '戳一戳'} ${n.is_you ? '你' : n.to_name || ''}`);
         }
-        const person = mine ? bot : {type:'user', chat_id:message.user_id, nickname:name};
+        const person = mine ? bot : {type:'user', chat_id:message.user_id, raw_user_id:message.raw_user_id, nickname:name};
         const sender = group ? `<div class="ec-name">${roleBadge(role)}<span class="ec-nick">${esc(name)}</span>${isBot?botBadge:''}</div>` : '';
         const delivery = message.delivery ? `<span class="ec-delivery" role="status" data-delivery="${esc(message.delivery)}">${esc(message.delivery)}</span>` : '';
         const action = group && !mine && message.user_id ? `查看${name}的成员资料和操作` : '';
@@ -535,12 +535,18 @@
             reflow();
         }
 
-        // Share the bounded, near-viewport lookup for photos, keyboards and mentions.
-        // Keep the URLs, not the full event, outside the history comparison.
-        const photos = new WeakMap();
-        function needsPhotos(m,node) {
-            if (m.is_self || photos.has(m) || m.recalled || m.image_count===1) return false;
-            return !m.content || /^\s*(?:\[(?:图片|媒体)\]\s*)+$/.test(m.content) ||
+        // Share the bounded, near-viewport lookup for attachments, keyboards and mentions.
+        // Keep only preview metadata outside the history comparison.
+        const attachments = new WeakMap();
+        function addAttachments(m,node,raw) {
+            if (!attachments.has(m)) attachments.set(m,attachmentMedia(raw,group,m.group_files));
+            const {photos,files}=attachments.get(m);
+            addPhotos(node,photos);
+            ElainaGroupFiles.append(node,files);
+        }
+        function needsAttachments(m,node) {
+            if (m.is_self || attachments.has(m) || m.recalled || m.image_count===1) return false;
+            return !m.content || /^\s*(?:\[(?:图片|媒体|消息|群文件|文件)\]\s*)*$/.test(m.content) ||
                 node.querySelectorAll('.ec-bubble [data-image-src]').length===1;
         }
         let activeRaw = 0;
@@ -560,17 +566,15 @@
             const keyboard = node.matches('.ec-keyboard');
             if (!item || !node.isConnected) return drainRaw();
             const m = item.message;
-            const lookupPhotos = needsPhotos(m,item.node);
-            if (!keyboard && !lookupPhotos && !missingMention(node)) return drainRaw();
+            const lookupAttachments = needsAttachments(m,item.node);
+            if (!keyboard && !lookupAttachments && !missingMention(node)) return drainRaw();
             activeRaw++;
             node.setAttribute('aria-busy','true');
             try {
                 const data = await api('/api/message/history',{...target,date:m.date,raw_id:m.id});
                 if (!alive() || !node.isConnected || m.recalled) return;
-                if (lookupPhotos) {
-                    const urls = attachmentPhotos(data.raw_message);
-                    photos.set(m,urls);
-                    addPhotos(item.node,urls);
+                if (lookupAttachments) {
+                    addAttachments(m,item.node,data.raw_message);
                     reflow();
                 }
                 if (learnMentions(m,data.raw_message)) refreshMentions();
@@ -635,10 +639,8 @@
                     else sender?.querySelector('.ec-bot-badge')?.remove();
                 }
                 if (!same) {
-                    if (!m.is_self && !m.recalled) {
-                        if (m.raw_message && !photos.has(m)) photos.set(m,attachmentPhotos(m.raw_message));
-                        if (photos.has(m)) addPhotos(node,photos.get(m));
-                    }
+                    if (!m.is_self && !m.recalled && (m.raw_message || m.group_files?.length || attachments.has(m)))
+                        addAttachments(m,node,m.raw_message);
                     window.ElainaRich?.typeset(node);
                     // Preserve manually revealed photos if a message's metadata changes.
                     if (old && !m.recalled) {
@@ -646,11 +648,18 @@
                         node.querySelectorAll('[data-image-src]').forEach((el,i) => {
                             if (before[i]?.dataset.imageSrc===el.dataset.imageSrc) el.replaceWith(before[i]);
                         });
+                        // Keep the playhead when a live message gets its permanent history ID.
+                        for (const player of old.node.querySelectorAll('.ec-group-file audio')) {
+                            const card=player.parentElement, index=card.dataset.fileIndex;
+                            const file=attachments.get(m)?.files[index];
+                            if (file?.kind==='audio' && file.url===player.src && file.filename===player.getAttribute('aria-label'))
+                                node.querySelectorAll('.ec-group-file')[index]?.replaceWith(card);
+                        }
                     }
                     const board = node.querySelector('.ec-keyboard[data-pending]');
                     if (board) pending.push(board);
                     else if (!m.is_self && m.raw_available && !m.raw_message && m.date && m.id &&
-                        (needsPhotos(m,node) || (group && m.content?.includes('<@') && missingMention(node)))) {
+                        (needsAttachments(m,node) || (group && m.content?.includes('<@') && missingMention(node)))) {
                         node.setAttribute('data-pending','');
                         pending.push(node);
                     }
@@ -828,7 +837,8 @@
                     const [live] = liveRows.splice(i,1);
                     through = i;
                     live.confirmed = true;
-                    if (!m.recalled && photos.get(live)?.length) photos.set(m,photos.get(live));
+                    const media=attachments.get(live);
+                    if (!m.recalled && !m.group_files?.length && (media?.photos.length || media?.files.length)) attachments.set(m,media);
                     if (quote===live) quote=m;
                     if (locating?.key===keyOf(live)) locating.key=keyOf(m);
                     if (anchor?.key===keyOf(live)) anchor.key=keyOf(m);
@@ -1105,11 +1115,17 @@
                 api('/api/message/group-members',groupKey),getRoles().catch(()=>null)
             ]);
             if (!alive()) return [];
+            // 成员接口可能只有统一 ID，只复用这个机器人在当前群收到的头像 ID。
+            const openids = new Map();
+            for (const m of rows.concat(liveRows)) {
+                if (!m.is_self && m.raw_user_id) openids.set(m.user_id,m.raw_user_id);
+            }
             return data.members.filter(m=>m.user_id && (!m.appid || String(m.appid)===target.appid)).map(m=>{
                 const uid=String(m.user_id), info=allRoles?.[uid] || roles.get(uid);
                 const owner=uid===group.owner_openid || uid===group.owner_union_openid;
                 const role=owner?'owner':info?.role || m.member_role || m.role;
-                return {user_id:uid,nickname:m.nickname || uid,is_bot:memberIsBot(uid,info?.is_bot ?? m.is_bot),
+                return {user_id:uid,raw_user_id:m.raw_user_id || openids.get(uid),nickname:m.nickname || uid,
+                    is_bot:memberIsBot(uid,info?.is_bot ?? m.is_bot),
                     role,rank:role==='owner'?0:role==='admin'?1:2};
             });
         }
@@ -1131,7 +1147,7 @@
                     const name = m.nickname || m.user_id;
                     const badge = roleBadge(m.role);
                     const detail = m.is_bot ? botBadge : badge ? '' : `<small>${esc(roleName(m.role))}</small>`;
-                    return `<button data-member="${esc(m.user_id)}">${App.avatar({type:'user',chat_id:m.user_id,nickname:name},72)}
+                    return `<button data-member="${esc(m.user_id)}">${App.avatar({type:'user',chat_id:m.user_id,raw_user_id:m.raw_user_id,nickname:name},72)}
                         ${badge}<span class="grow">${esc(name)}</span>${detail}</button>`;
                 }).join(''));
                 offset += chunk.length;
@@ -1390,8 +1406,8 @@
                     for (let i=members.length-1;i>=0;i--)
                         if (removed.has(members[i].user_id)) members.splice(i,1);
                 }
-                grid.innerHTML = members.slice(0,15).map(({user_id,nickname,is_bot}) =>
-                    `<button data-preview-member="${esc(user_id)}">${App.avatar({type:'user',chat_id:user_id,nickname},87)}
+                grid.innerHTML = members.slice(0,15).map(({user_id,raw_user_id,nickname,is_bot}) =>
+                    `<button data-preview-member="${esc(user_id)}">${App.avatar({type:'user',chat_id:user_id,raw_user_id,nickname},87)}
                         <span class="ec-grid-name"><span class="cut">${esc(nickname)}</span>${is_bot?botBadge:''}</span></button>`).join('');
                 grid.onclick = e => {
                     const button = e.target.closest('[data-preview-member]');
@@ -1737,6 +1753,41 @@
             if (!m.raw_available || !m.id || !m.date) return '';
             return (await api('/api/message/history',{...target,date:m.date,raw_id:m.id})).raw_message;
         }
+        async function saveGroupFile(button,file) {
+            if (button.hasAttribute('aria-busy')) return;
+            button.disabled=true;
+            button.setAttribute('aria-busy','true');
+            try {
+                const saved=await App.saveGroupFile(file);
+                if (saved && alive()) toast('已保存 '+file.filename);
+            } catch (e) {
+                if (alive()) toast(e.message || '保存失败，请重试');
+            } finally {
+                button.disabled=false;
+                button.removeAttribute('aria-busy');
+            }
+        }
+        function openGroupFile(button) {
+            const message=entries.get(button.closest('[data-message]')?.dataset.message)?.message;
+            const index=button.closest('.ec-group-file')?.dataset.fileIndex;
+            const file=attachments.get(message)?.files[index];
+            if (!file || message.recalled) return;
+            if (!file.url) return toast('群文件链接不可用');
+            if (button.dataset.act==='save-group-file') return saveGroupFile(button,file);
+            if (file.kind==='audio') {
+                ElainaGroupFiles.toggleAudio(button,file);
+            } else if (file.kind==='video') {
+                button.dataset.video=file.url;
+                playVideo(button);
+            } else if (file.kind==='photo') {
+                modal++;
+                previewPhoto(file.url,()=>{ modal--; });
+            } else {
+                const page=sheet('群文件',meta([['文件名',file.filename],['大小',ElainaGroupFiles.sizeLabel(file.size)]])+
+                    '<button class="ec-primary" data-save>保存文件</button>');
+                bind(page,'[data-save]',save=>saveGroupFile(save,file));
+            }
+        }
         async function playVideo(button) {
             if (!button.dataset.video) {
                 // Older stations can retain the URL only in the original QQ event.
@@ -1762,6 +1813,7 @@
         input.addEventListener('focus', () => toolsPanel(''));
         function chatClick(e) {
             if (!alive() || e.currentTarget.hasAttribute('aria-hidden')) return;
+            if (e.target.closest('audio')) return;
             cancelLookup();
             // A voice-only bubble has a single control. Include its padding in the tap area.
             let button = e.target.closest('[data-act]');
@@ -1781,6 +1833,7 @@
             switch (action) {
                 case 'play-voice': ElainaVoice.toggle(button,voiceRaw); break;
                 case 'play-video': playVideo(button); break;
+                case 'group-file': case 'save-group-file': openGroupFile(button); break;
                 case 'back': App.back(); break;
                 case 'record': showRecord(entries.get(button.closest('[data-message]').dataset.message)?.message); break;
                 case 'locate': {

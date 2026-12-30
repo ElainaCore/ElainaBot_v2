@@ -48,7 +48,11 @@ window.ElainaVoice = (() => {
         button.setAttribute('aria-label',active ? '停止播放' : mode==='error' ? '重试播放语音' : '播放语音');
         button.querySelector('span').textContent=text;
     }
-    function stop() {
+    function stop(except) {
+        // Group file audio streams in the WebView and shares playback with voice messages.
+        for (const audio of document.querySelectorAll('.ec-group-file audio')) {
+            if (audio!==except && !audio.paused) audio.pause();
+        }
         const job=current;
         if (!job) return;
         current=null;

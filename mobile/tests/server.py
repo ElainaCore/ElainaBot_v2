@@ -188,6 +188,20 @@ class Robot:
                 ]
                 for j, content in enumerate(entries):
                     self.add('group', gid, content, j == 2, 10 - j)
+                ftn = 'https://njc-download.ftn.qq.com/ftn_handler/'
+                self.add('group', gid, '', False, 4)
+                self.messages['group', gid][-1]['raw_message'] = json.dumps({
+                    't': 'GROUP_MESSAGE_CREATE', 'd': {'content': '', 'attachments': [
+                        dict(content_type='file', filename='SVID_20261106_102422_1.mp4', size=8760562,
+                             url=ftn+'demo?fname=SVID_20261106_102422_1.mp4&amp;key=a%2Bb'),
+                    ]},
+                })
+                self.add('group', gid, '[群文件]', False, 3)
+                self.messages['group', gid][-1].update(raw_available=False, group_files=[
+                    dict(content_type='file', filename='风景.PNG', size=525312, url=ftn+'pic?fname=photo.PNG'),
+                    dict(content_type='file', filename='base.apk.1', size=187223245, url=ftn+'doc?fname=base.apk.1'),
+                    dict(content_type='file', filename='会议录音.WAV', size=96044, url=ftn+'sound?fname=voice.WAV&key=a%2Bb'),
+                ])
             elif i == 3 and appid == '100001' and not prefix:
                 self.add('group', gid, '刚才那张图还有吗？', False, 11)
                 self.add('group', gid, '有，我找一下', True, 10)
@@ -228,7 +242,8 @@ class Robot:
                     self.add('group', gid, text, sender is None, 17-j)
                     if sender is not None:
                         uid = self.members[sender]['user_id']
-                        self.messages['group', gid][-1].update(user_id=uid, nickname=self.names[uid])
+                        self.messages['group', gid][-1].update(user_id=uid, nickname=self.names[uid],
+                                                               raw_user_id=f'member+{sender}/5')
             elif i == 6 and appid == '100001' and not prefix:
                 self.payload.update(bot_id='PROFILE100001', union_openid='UNION100001', bot_openids=['GROUP100001'])
                 self.add('group', gid, '<@LATE100001> 菜单', False, 19)
@@ -305,6 +320,9 @@ class Robot:
             self.messages['user', uid] = []
             if i < 3:
                 self.add('user', uid, f'你好，{name}', False, 18 + i)
+                if i == 0:
+                    self.contacts['user', uid]['raw_user_id'] = 'private+0'
+                    self.messages['user', uid][-1]['raw_user_id'] = 'private+0'
         self.events = [
             dict(id=i, appid=appid, bot_name=name, type=kind, user_id=self.members[i]['user_id'],
                  group_id=self.groups[i]['group_id'] if kind.startswith('group') else '', extra='', timestamp=timestamp(30 - i))
@@ -985,8 +1003,10 @@ def site(index, starrail=None):
                 return ok()
             bot.add(*key, body['content'], False)
             row = bot.messages[key].pop()
+            row['raw_user_id'] = 'member+0/4'
             pending_messages.append(row)
             data = dict(log_type='message', appid=bot.appid, group_id=key[1], direction='receive',
+                        raw_user_id=row['raw_user_id'],
                         user_id=row['user_id'], message_id=row['message_id'], timestamp=row['timestamp'], content=row['content'])
             if body['content'] == '实时聊天测试':
                 # An older station kept just the first image in the compact log.
@@ -998,6 +1018,8 @@ def site(index, starrail=None):
                     {'content_type': 'video/mp4', 'url': base + 'ignored'},
                     None, {'content_type': 'image/png', 'url': 'https://example.org/ignored.png'},
                     {'content_type': 'image/jpeg', 'url': second},
+                    {'content_type': 'file', 'filename': 'album.zip', 'size': 23,
+                     'url': 'https://njc-download.ftn.qq.com/ftn_handler/album?fname=album.zip'},
                 ]}})
             events = [dict(data, appid='999999', content='其他机器人推送'), data, data]
             if body['content'] == '实时预览测试':

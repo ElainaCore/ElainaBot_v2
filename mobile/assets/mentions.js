@@ -25,7 +25,7 @@ window.ElainaMentions = ({root,input,editor,names,fetchMembers,insertDraft}) => 
         p.shown+=rows.length;
         p.list.insertAdjacentHTML('beforeend',rows.map((row,i)=>
             '<button type="button" role="option" data-at-index="'+(start+i)+'">'+
-            avatar({type:'user',chat_id:row.id,nickname:row.name},72)+
+            avatar({type:'user',chat_id:row.id,raw_user_id:row.raw_user_id,nickname:row.name},72)+
             ElainaGroup.roleBadge(row.role)+'<span class="cut">'+esc(row.name)+'</span>'+
             (row.is_bot?ElainaGroup.botBadge:'')+'</button>'
         ).join(''));
@@ -45,11 +45,11 @@ window.ElainaMentions = ({root,input,editor,names,fetchMembers,insertDraft}) => 
             const members=await fetchMembers();
             if (picker!==p) return;
             const byId=new Map();
-            for (const {user_id:id,nickname,role,rank,is_bot} of members) {
+            for (const {user_id:id,raw_user_id,nickname,role,rank,is_bot} of members) {
                 if (!id || id.length>128 || /[<>\s]/.test(id)) continue;
                 const name=String(names.get(id) || nickname);
                 const search=fold([name,nickname,id].join('\n'));
-                byId.set(id,{id,name,search,role,rank,is_bot});
+                byId.set(id,{id,raw_user_id,name,search,role,rank,is_bot});
             }
             p.rows=Array.from(byId.values()).sort((a,b)=>a.rank-b.rank || compare(a.name,b.name));
             filter(p);

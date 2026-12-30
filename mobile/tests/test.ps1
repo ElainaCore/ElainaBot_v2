@@ -105,6 +105,8 @@ try {
             Invoke-TestAdb pull "/sdcard/Android/data/$package/files/mention-ime.png" "$PSScriptRoot\build\mention-ime.png"
         }
         if ($Screenshots -and $phase -eq 'webview') {
+            Invoke-TestAdb pull "/sdcard/Android/data/$package/files/group-files.png" "$PSScriptRoot\build\group-files.png"
+            Invoke-TestAdb pull "/sdcard/Android/data/$package/files/group-audio.png" "$PSScriptRoot\build\group-audio.png"
             foreach ($page in @('mention-picker','mention-filter','mention-selected','home-login','home-messages','home-contacts','contact-remark','home-analytics','home-extensions','ranks-phone','ranks-wide','latex','send-toolbar','send-types','send-ark','sent-cards','send-media',
                     'cos','cos-open','inline-cos','inline-cos-open','qq-images','photo-album','record-card','record-details','keyboard-rows','chat-info','photo-echo','group-ids','group-access','group-management','avatar-mention','member-actions','avatar-private','bot-mention','mention-lines','message-actions','message-center','message-mute','message-remove','member-order','member-blacklist')) {
                 Invoke-TestAdb pull "/sdcard/Android/data/$package/files/$page.png" "$PSScriptRoot\build\$page.png"

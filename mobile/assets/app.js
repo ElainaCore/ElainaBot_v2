@@ -318,8 +318,10 @@
   function avatar(item,size=88,actionLabel='') {
     const id = String(item.chat_id || item.appid || ''), name = item.nickname || item.name || id;
     let src = '';
-    if (item.type === 'user' && model?.bot && id)
-      src = `https://q.qlogo.cn/qqapp/${encodeURIComponent(model.bot.appid)}/${encodeURIComponent(id)}/0`;
+    if (item.type === 'user' && model?.bot && id) {
+      // 统一 ID 仍用于会话和成员操作，只有头像需要当前机器人的原始 OpenID。
+      src = `https://q.qlogo.cn/qqapp/${encodeURIComponent(model.bot.appid)}/${encodeURIComponent(item.raw_user_id || id)}/0`;
+    }
     else if (item.type === 'group') {
       const number = model?.prefs?.groupNumbers?.['g'+id] || item.group_qq;
       if (/^\d+$/.test(number || '')) src = `https://p.qlogo.cn/gh/${number}/${number}/100/`;
@@ -349,6 +351,7 @@
     watchMessages:(chat,callback) => model.watchMessages(ref(chat),callback),
     get botNames(){return model?.botNames;},
     openLink:url => call('external',{url}),
+    saveGroupFile:({url,filename,size}) => call('saveGroupFile',{url,filename,size}),
     playVoice:(ticket,source) => Elaina.playVoice(ticket,model?.site.id || '',source),
     copyId:value => call('copyId',{value}),
     copyText:value => call('copyText',{value}),
@@ -752,8 +755,8 @@
   const ref = item => item.type+'.'+item.chat_id;
   const stamp = item => item.last_date + ':' + item.last_id;
   // Keep a pinned conversation reachable beyond today's first page without caching messages.
-  function pinProfile({type,chat_id,nickname,group_qq,in_group,is_full_access,recv_msg_setting,allow_proactive_msg}) {
-    return {type,chat_id,nickname,group_qq,in_group,is_full_access,recv_msg_setting,allow_proactive_msg};
+  function pinProfile({type,chat_id,raw_user_id,nickname,group_qq,in_group,is_full_access,recv_msg_setting,allow_proactive_msg}) {
+    return {type,chat_id,raw_user_id,nickname,group_qq,in_group,is_full_access,recv_msg_setting,allow_proactive_msg};
   }
   function togglePin(item) {
     const key = ref(item), pinned = model.prefs.pinned;
@@ -900,6 +903,8 @@
         nickname:old?.nickname || (m.type==='user' && !m.is_self && m.nickname) || m.chat_id,
         last_id:m.id,last_date:m.timestamp.slice(0,10),last_time:m.timestamp,last_content:m.content.slice(0,240),
         liveUntil:m.received+30000};
+      if (m.type==='user' && !m.is_self && m.raw_user_id) row.raw_user_id=m.raw_user_id;
+      if (m.type==='group' && !m.is_self && !row.last_content && m.group_files?.length) row.last_content='[群文件]';
       // Move the most recent notification first even when timestamps share a second.
       latest.delete(key);
       latest.set(key,row);

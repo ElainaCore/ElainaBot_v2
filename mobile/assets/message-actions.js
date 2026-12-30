@@ -16,7 +16,7 @@ window.ElainaActions = (() => {
         const start=e=>{
             cancel();
             mentionPointer=null;
-            if (!e.isPrimary || e.button!==0) return;
+            if (!e.isPrimary || e.button!==0 || e.target.closest('audio')) return;
             consumed=false;
             const target=e.target.closest(selector);
             if (!target || !log.contains(target)) return;
