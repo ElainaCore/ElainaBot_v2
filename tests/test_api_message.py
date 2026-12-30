@@ -219,7 +219,7 @@ async def moderation(api_client, auth_cookies, monkeypatch, tmp_path):
     monkeypatch.setattr('core.message.bot_openid.known_ids', lambda appid: ['self'])
 
     async def call(action, **params):
-        route = 'group-roles' if action == 'roles' else 'group-member/' + action
+        route = {'roles': 'group-roles', 'blocked': 'group-blacklist'}.get(action, 'group-member/' + action)
         body = {'appid': 'app', 'group_id': 'g', 'user_id': 'u', **params}
         return await api_client.post('/api/message/' + route, json=body, cookies=auth_cookies)
 
@@ -232,6 +232,52 @@ async def moderation(api_client, auth_cookies, monkeypatch, tmp_path):
         yield call, post, logs, sender
     finally:
         await logs.shutdown()
+
+
+async def test_group_blacklist_roundtrip_without_removing_member(moderation, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from core.message.sender import MessageSender
+
+    call, post, logs, sender = moderation
+    get = AsyncMock(return_value=(True, {'users': [
+        {'member_openid': 'u', 'username': '小白', 'union_openid': 'private'}, 'left',
+    ], 'next_cursor': 'next'}))
+    monkeypatch.setattr(MessageSender, 'get_json', get)
+    roles = await (await call('roles')).json()
+    assert roles['bot_can_blacklist'] and roles['data']['owner']['role'] == 'owner'
+    assert (await call('blacklist')).status == 200
+    post.assert_awaited_once_with('/v2/groups/g/member_blacklist', {'op': 'add', 'member_openids': ['u']})
+    assert (await sender.get_group_record('g'))['group_member_num'] == 20
+    assert (await logs.group_moderation_info('g', 'u'))[2]
+    page = await (await call('blocked', cursor='start')).json()
+    get.assert_awaited_once_with('/v2/groups/g/member_blacklist', params={'cursor': 'start', 'limit': 50})
+    assert page['data'] == {'users': [{'user_id': 'u', 'nickname': '小白'}, {'user_id': 'left', 'nickname': ''}], 'next_cursor': 'next'}
+    post.reset_mock()
+    assert (await call('unblacklist', user_id='left')).status == 200
+    post.assert_awaited_once_with('/v2/groups/g/member_blacklist', {'op': 'del', 'member_openids': ['left']})
+    for action in ('blacklist', 'unblacklist'):
+        post.return_value = True, {'fail_openids': ['u']}
+        assert (await call(action)).status == 502
+    get.return_value = False, {'message': '无权读取'}
+    assert (await call('blocked')).status == 502
+    post.reset_mock()
+    get.reset_mock()
+    for uid in ('admin', 'owner', 'bot', 'self'):
+        assert (await call('blacklist', user_id=uid)).status == 400
+    assert (await call('blacklist', user_id='left')).status == 409
+    await logs.db_execute("UPDATE groups_users SET is_admin=0 WHERE group_id='g'")
+    roles = await (await call('roles')).json()
+    assert not roles['bot_can_blacklist'] and roles['data']['owner']['role'] == 'owner'
+    for action in ('blacklist', 'unblacklist', 'blocked'):
+        assert (await call(action, appid='')).status == 400
+        assert (await call(action, appid='offline')).status == 400
+        assert (await call(action)).status == 403
+    await logs.db_execute("UPDATE groups_users SET is_admin=1,in_group=0 WHERE group_id='g'")
+    for action in ('blacklist', 'unblacklist', 'blocked'):
+        assert (await call(action)).status == 409
+    post.assert_not_awaited()
+    get.assert_not_awaited()
 
 
 async def test_panel_unmute_and_remove_one_member(moderation):
@@ -301,8 +347,12 @@ async def test_panel_moderation_resolves_only_this_group_member_openid(moderatio
     assert (await call('unmute')).status == 200
     post.assert_awaited_once_with('/v2/groups/g/restrict_chat_setting', {'members': [{'op': 'del', 'member_openid': 'native'}]})
     post.reset_mock()
+    assert (await call('blacklist')).status == 200
+    post.assert_awaited_once_with('/v2/groups/g/member_blacklist', {'op': 'add', 'member_openids': ['native']})
+    post.reset_mock()
     await logs.group_member_set('g', 'native', today, 'admin', '{"union_openid":"u"}')
     assert (await call('remove')).status == 400
+    assert (await call('blacklist')).status == 400
     post.assert_not_awaited()
     await logs.group_member_set('g', 'native', today, 'member', '{"union_openid":"u"}')
     response = await call('remove')
