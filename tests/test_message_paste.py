@@ -154,7 +154,8 @@ async def test_failed_upload_sends_nothing(api_client, auth_cookies, panel, resu
     panel.sender.post_json.assert_not_awaited()
 
 
-async def test_large_media_image_without_hosting(api_client, auth_cookies, panel, monkeypatch):
+@pytest.mark.parametrize('kind', [1, 2, 3, 4])
+async def test_large_media_without_hosting(api_client, auth_cookies, panel, monkeypatch, kind):
     panel.modules.clear()
     monkeypatch.setattr('core.message.media.CHUNK_THRESHOLD', 40)
     parts = [{'index': i, 'presigned_url': f'https://example.org/{i}'} for i in (1, 2)]
@@ -165,15 +166,42 @@ async def test_large_media_image_without_hosting(api_client, auth_cookies, panel
         (True, {'file_info': 'large-image'}),
         (True, {'id': 'sent'}),
     ]
-    response = await api_client.post('/api/message/send', data=form('media', 'user'), cookies=auth_cookies)
+    data = form('media', 'user', media_file_type=str(kind))
+    response = await api_client.post('/api/message/send', data=data, cookies=auth_cookies)
     assert (await response.json())['success']
+    assert panel.sender.post_json.await_args_list[0].args[1]['file_type'] == kind
     assert [c.kwargs['content'] for c in panel.sender._client.put.await_args_list] == [PNG[:40], PNG[40:]]
     endpoint, payload = panel.sender.post_json.await_args.args
     assert endpoint == '/v2/users/target/messages'
     assert payload['media'] == {'file_info': 'large-image'}
     assert payload['msg_type'] == 7
     assert payload['content'] == ''
-    assert panel.log.call_args.args[3] == '[图片]/api/media/test.png'
+    panel.sender._save_media.assert_awaited_once_with(PNG, kind)
+    if kind == 1:
+        assert panel.log.call_args.args[3] == '[图片]/api/media/test.png'
+
+
+@pytest.mark.parametrize('extra', [0, 1])
+async def test_attachment_size_limit(api_client, auth_cookies, panel, monkeypatch, extra):
+    # Match the production HTTP server. Form fields and boundaries do not count towards the file limit.
+    limit = 20 * 1024 * 1024
+    monkeypatch.setattr(api_client.server.app, '_client_max_size', limit)
+    upload = AsyncMock(return_value='file-token')
+    monkeypatch.setattr('core.message.media.upload_media_bytes', upload)
+    panel.sender.post_json.return_value = (True, {'id': 'sent'})
+    data = FormData({'appid': 'bot', 'chat_id': 'target', 'chat_type': 'group', 'msg_type': 'media', 'media_file_type': '4', 'content': '附件说明'})
+    data.add_field('media', bytes(limit + extra), filename='document.bin', content_type='application/octet-stream')
+    response = await api_client.post('/api/message/send', data=data, cookies=auth_cookies)
+    result = await response.json()
+    if extra:
+        assert response.status == 413 and not result['success'] and '20 MB' in result['message']
+        upload.assert_not_awaited()
+        panel.sender.post_json.assert_not_awaited()
+    else:
+        assert response.status == 200 and result['success']
+        assert len(upload.await_args.args[1]) == limit
+        assert upload.await_args.kwargs['file_name'] == 'document.bin'
+        assert panel.sender.post_json.await_args.args[1]['content'] == '附件说明'
 
 
 async def test_text_image_still_uses_media(api_client, auth_cookies, panel):
