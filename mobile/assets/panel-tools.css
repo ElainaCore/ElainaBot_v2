@@ -1,0 +1,30 @@
+.station .row>.ico:last-child{color:#998da5}
+.st-icon{flex:none;display:flex;justify-content:center;align-items:center;height:40px;width:40px;border-radius:12px;color:var(--rose);background:var(--blush)}
+.st-violet{color:var(--accent);background:var(--soft)}
+.st-green{color:#13a881;background:#e6f9f4}
+.st-grey{color:var(--gray);background:var(--field)}
+.st-title,.st-actions{display:flex;justify-content:space-between;align-items:center;gap:12px}
+.st-title{font-size:16px;font-weight:700;color:var(--ink);padding:0 8px 0 16px;margin:17px 0 9px;position:relative}
+.st-title::before{content:"";position:absolute;left:5px;top:50%;transform:translateY(-50%);width:4px;height:16px;background:var(--accent);border-radius:4px}
+.st-title .sub,.st-title .blue{font-weight:400;font-size:13px}
+.st-title .blue{min-height:42px;margin:-8px 0;padding-left:18px}
+.st-status{font-size:13px;flex:none;color:var(--gray)}
+.st-status.danger{color:#dc514a}
+.st-status.st-ok{color:#087a5d}
+.st-fact{font-size:14px;align-items:flex-start}
+.st-fact span:first-child{color:var(--gray);max-width:40%}
+.st-fact .grow{text-align:right;user-select:text;-webkit-user-select:text}
+.station-qr{text-align:center}
+.station-qr strong{display:block;font-size:18px;margin-top:11px}
+.st-image{display:grid;place-items:center;width:min(100%,270px);min-height:230px;margin:12px auto}
+.st-image img{display:block;width:100%;aspect-ratio:1}
+.st-url{font-size:14px;background:var(--field);padding:12px;border-radius:12px;margin-bottom:8px;color:#6940c9;user-select:all;-webkit-user-select:all}
+.st-logs details+details{border-top:1px solid var(--line)}
+.st-logs summary{list-style:none;cursor:pointer}
+.st-logs summary::-webkit-details-marker{display:none}
+.st-logs details[open] summary>.ico{transform:rotate(90deg)}
+.st-actions{justify-content:flex-end;padding:9px 16px 15px}
+.st-paging{position:sticky;top:-12px;display:flex;align-items:center;justify-content:space-between;background:#fff2f8;padding:10px 0 12px;margin-top:-12px}
+.st-count{font-size:13px;color:#63596e;padding:10px 4px}
+.st-text{white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;-webkit-user-select:text;font-size:14px;margin-top:6px}
+.st-records summary{padding-top:12px;cursor:pointer;color:var(--accent);font-size:14px}

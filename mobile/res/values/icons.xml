@@ -1,0 +1,4 @@
+<resources>
+    <color name="launcher_background">#D8E9FF</color>
+    <item type="mipmap" name="launcher">@drawable/framework_logo</item>
+</resources>

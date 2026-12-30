@@ -1,0 +1,1177 @@
+'use strict';
+(() => {
+  const $ = sel => document.querySelector(sel);
+  const home = $('#home'), pages = $('#pages');
+  const esc = s => String(s ?? '').replace(/[&<>"']/g, c =>
+    ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'})[c]);
+  let seq = 0, toastId, model, embedded, section = 0, tab = 0;
+  const calls = new Map(), stack = [];
+  const labels = ['消息','统计','联系人','插件'], icons = ['message','bars','person','plugins'];
+  const contactTabs = [
+    ['full_access','全量群','暂无全量群'], ['remark','备注','暂无群备注'],
+    ['group','群聊','今天还没有群聊消息'], ['user','私聊','今天还没有私聊消息']
+  ];
+  const contactPageSize = 50;
+
+  function initGroups(p) {
+    p.assign ||= {};
+    if (!Array.isArray(p.groups) || !p.groups.length) p.groups = ['未分组'];
+    if (p.groupVersion===2) return;
+    // Only old installs had preset slots. Keep renamed slots, slots with assigned IDs
+    // (even if the friend is absent today), and every group created by the user.
+    const old = ['特别关心','我的账号','同学','朋友','网友','嘿壳好友','二次元好友','科技好友'];
+    if (p.groups.length>old.length) {
+      const used = new Set(Object.values(p.assign)), positions = new Map(), names = [];
+      p.groups.forEach((name,i) => {
+        if (name===old[i] && !used.has(i)) return;
+        positions.set(i,names.length);
+        if (i===p.groups.length-1 && name==='暂未排列' && !names.includes('未分组')) name='未分组';
+        names.push(name);
+      });
+      for (const [id,i] of Object.entries(p.assign)) if (positions.has(i)) p.assign[id] = positions.get(i);
+      p.groups = names;
+    }
+    p.groupVersion = 2;
+  }
+
+  function insets() {
+    const [top, bottom] = Elaina.insets().split(',').map(v => Number(v) / devicePixelRatio);
+    document.documentElement.style.setProperty('--system-top', top + 'px');
+    document.documentElement.style.setProperty('--system-bottom', bottom + 'px');
+  }
+  addEventListener('resize', insets);
+  insets();
+
+  window.receive = (key, json) => {
+    const ticket = calls.get(key);
+    calls.delete(key);
+    if (!ticket) return;
+    try {
+      const r = JSON.parse(json);
+      if (r.ok) ticket.resolve(r.data);
+      else ticket.reject(Object.assign(new Error(r.message || '请求失败'),{status:r.status}));
+    } catch (e) { ticket.reject(e); }
+  };
+  function call(action, args={}) {
+    return new Promise((resolve,reject) => {
+      calls.set(++seq,{resolve,reject});
+      Elaina.call(seq,action,JSON.stringify(args));
+    });
+  }
+  function toast(text) {
+    const box = $('#toast');
+    box.textContent = text;
+    box.hidden = false;
+    clearTimeout(toastId);
+    toastId = setTimeout(() => box.hidden = true,2600);
+  }
+  function run(fn) {
+    return (...args) => Promise.resolve().then(() => fn(...args)).catch(e => {
+      if (!e.stale && e.status !== 401) toast(e.message);
+    });
+  }
+  function barStyle() {
+    const chat = !!pages.querySelector('.ec-chat');
+    document.body.classList.toggle('talking',chat);
+    Elaina.bars(chat);
+    home.setAttribute('aria-hidden',String(!!stack.length));
+  }
+  function pushPage(html,close) {
+    $('#toast').hidden = true;
+    document.activeElement?.blur();
+    const el = document.createElement('div');
+    el.className = 'layer';
+    el.innerHTML = html;
+    if (stack.length) stack[stack.length-1].el.setAttribute('aria-hidden','true');
+    pages.append(el);
+    stack.push({el,close});
+    barStyle();
+    return el;
+  }
+  function pop() {
+    const last = stack.pop();
+    if (!last) return;
+    last.el.remove();
+    last.close?.();
+    if (stack.length) stack[stack.length-1].el.removeAttribute('aria-hidden');
+    barStyle();
+  }
+  function clearPages() { while (stack.length) pop(); }
+  function back() {
+    if (embedded) { embedded.control('back'); return true; }
+    if (!stack.length) {
+      if (section && model?.ready) { go(0); return true; }
+      return false;
+    }
+    const wasChat = stack[stack.length-1].el.querySelector('.ec-chat');
+    pop();
+    if (wasChat && model?.bot) {
+      model.justRead = model.openKey;
+      model.openKey = '';
+      run(refresh)();
+      if (section===2) run(loadContacts)();
+    }
+    return true;
+  }
+  function sheet(title, choices) {
+    const el = pushPage(`<div class="sheet"><div class="sheet-title">${esc(title)}</div>
+      ${choices.map(([name,,style=''],i) => `<button data-option="${i}" class="${style}">${esc(name)}</button>`).join('')}
+      <button data-back>取消</button></div>`);
+    el.classList.add('sheet-wrap');
+    el.onclick = run(async e => {
+      const btn = e.target.closest('button');
+      if (!btn && e.target !== el) return;
+      pop();
+      if (btn?.hasAttribute('data-option')) await choices[Number(btn.dataset.option)][1]();
+    });
+  }
+  async function api(path,body) {
+    const scope = model;
+    try {
+      const data = await call('request',{id:scope.site.id,path,body});
+      if (scope !== model) throw {stale:true};
+      return data;
+    } catch (error) {
+      if (scope !== model) throw {stale:true};
+      if (error.status === 401) {
+        embedded?.control('dismiss');
+        clearPages();
+        model = null;
+        showLogin(scope.site, '登录已过期，请重新输入密钥');
+      }
+      throw error;
+    }
+  }
+  function avatar(item,size=88) {
+    const id = String(item.chat_id || item.appid || ''), name = item.nickname || item.name || id;
+    let src = '';
+    if (item.type === 'user' && model?.bot && id)
+      src = `https://q.qlogo.cn/qqapp/${encodeURIComponent(model.bot.appid)}/${encodeURIComponent(id)}/0`;
+    else if (item.type === 'group') {
+      const number = model?.prefs?.groupNumbers?.['g'+id] || item.group_qq;
+      if (/^\d+$/.test(number || '')) src = `https://p.qlogo.cn/gh/${number}/${number}/100/`;
+    }
+    else if (item.avatar && /^https?:\/\/[a-z0-9.-]+\.(qq\.com|qpic\.cn|qlogo\.cn|gtimg\.cn|myqcloud\.com)\//i.test(item.avatar))
+      src = item.avatar.replace(/^http:/,'https:');
+    else if (item.robot_qq && /^\d+$/.test(item.robot_qq))
+      src = `https://q1.qlogo.cn/g?b=qq&nk=${item.robot_qq}&s=100`;
+    else if (!item.type) src = 'elaina.png';
+    const color = Array.from(id).reduce((n,c) => (n * 31 + c.charCodeAt(0)) % 7,0);
+    const fallback = item.type === 'group' ? icon('people',size*.54,4.3) : esc(Array.from(String(name))[0] || '');
+    return `<span class="face" data-c="${color}" style="width:${size/100}rem;height:${size/100}rem;font-size:${size*.0042}rem">${fallback}${src ? `<img loading="lazy" src="${esc(src)}" alt="">` : ''}</span>`;
+  }
+  document.addEventListener('error',e => {
+    if (e.target.matches?.('.face img')) e.target.remove();
+  },true);
+  window.App = {api,esc,avatar,toast,pushPage,back,get bot(){return model?.bot;},
+    openLink:url => call('external',{url}),
+    copyId:value => call('copyId',{value}),
+    copyText:value => call('copyText',{value}),
+    groupChanged:(id,fields) => {
+      if (!model) return;
+      for (const row of [...model.groups,...model.chats,...contactRows()])
+        if (row.type==='group' && String(row.chat_id)===String(id)) Object.assign(row,fields);
+      render();
+    },
+    pickMedia:kind => call('pick',{kind}),mediaUrl:path => location.origin + '/sites/' + model.site.id + path};
+
+  const titleBar = (title,right='') => `<div class="page-title">
+    <button class="headbtn" aria-label="返回" data-do="back">${icon('back',48,4.5)}</button>
+    <span class="grow cut">${esc(title)}</span>
+    <button class="headbtn sky-action" data-do="right" ${right?'':'disabled'}>${right}</button></div>`;
+  const blank = (msg,action='',button='',symbol='message') =>
+    `<div class="empty">${icon(symbol,84,3.4)}<span>${esc(msg)}</span>${action?`<button class="inline-btn" data-do="${action}">${esc(button)}</button>`:''}</div>`;
+  const listItem = (title,desc='',right='',action='',idx='') => `<button class="setting" data-do="${action}" data-idx="${idx}">
+    <span class="grow"><span class="cut">${esc(title)}</span>${desc?`<span class="sub cut">${esc(desc)}</span>`:''}</span>${right}</button>`;
+  const arrow = icon('arrow',34,3.8);
+  const readyBot = b => b.enabled !== false && b.connection_type !== '-';
+  const botStatus = b => !readyBot(b) ? '未启动' : b.connection_status || (b.connected?'已连接':'未连接');
+  async function fetchBots() {
+    const data = await api('/api/bots');
+    if (!Array.isArray(data?.bots)) throw new Error('站点没有返回机器人列表');
+    return data.bots.filter(b=>b?.appid).map(b=>({...b,appid:String(b.appid)}));
+  }
+  const current = () => model?.site?.id;
+
+  function showLogin(site,warning='',overlay=false) {
+    const html = `<div class="page-title">${overlay ? `<button class="headbtn" aria-label="返回" data-do="back">${icon('back')}</button>`:''}</div>
+      <div class="scroll"><div class="login-art"><span>✦</span><span>✦</span><img src="elaina.png" alt=""></div>
+      <h1>Elaina</h1><p class="lead">${site?'重新登录 '+esc(site.name):'登录你的机器人站点'}</p>
+      <form autocomplete="off">
+        <label>${icon('pc',43)}<input name="url" type="text" inputmode="url" spellcheck="false" autocapitalize="off" placeholder="IP 地址或域名" aria-label="站点地址" required value="${esc(site?.url || '')}"></label>
+        <label>${icon('lock',43)}<input name="password" type="password" autocomplete="off" placeholder="站点密钥（面板密码）" aria-label="站点密钥" required>
+        <button type="button" aria-label="显示密钥" data-eye>${icon('hide',44)}</button></label>
+        <div class="error" role="alert">${esc(warning)}</div>
+        <button class="primary" type="submit">登录</button>
+      </form>
+      <span class="help">仅填 IP 时使用 5200 端口，可填写 IP:端口<br>HTTP 会明文传输密钥，公网请使用 HTTPS</span>
+      ${overlay?'':'<button class="sites-link" data-do="sites" hidden>切换站点</button>'}</div>`;
+    const page = overlay ? pushPage(html) : home;
+    if (!overlay) {
+      section = 0;
+      home.innerHTML = html;
+      call('sites').then(({sites}) => {
+        const btn = home.querySelector('.sites-link');
+        if (btn) btn.hidden = !sites.length;
+      });
+    }
+    page.classList.add('login');
+    const form = page.querySelector('form'), eye = form.querySelector('[data-eye]');
+    const password = form.elements.password, submit = form.querySelector('.primary');
+    eye.onclick = () => {
+      const display = password.type === 'password';
+      password.type = display ? 'text':'password';
+      eye.innerHTML = icon(display?'eye':'hide',44);
+      eye.setAttribute('aria-label',display?'隐藏密钥':'显示密钥');
+    };
+    form.onsubmit = async e => {
+      e.preventDefault();
+      if (submit.disabled) return;
+      submit.disabled = true;
+      submit.textContent = '正在登录…';
+      form.querySelector('.error').textContent = '';
+      try {
+        const signed = await call('login',{url:form.elements.url.value.trim(),password:password.value});
+        password.value = '';
+        if (form.isConnected) await enter(signed);
+        else if (model) await call('select',{id:current()});
+      } catch (err) {
+        form.querySelector('.error').textContent = err.message;
+        submit.disabled = false;
+        submit.textContent = '登录';
+      }
+    };
+  }
+
+  function centerLink() {
+    return `<button class="setting center-link" data-do="manage">
+      <span class="sky-action">${icon('dashboard',46)}</span>
+      <span class="grow">管理中心</span><span class="sub">Web 面板</span>${arrow}</button>`;
+  }
+  // Keep the app shell local. All administrative mutations are handled by the station's own SPA.
+  const panelEntries = [
+    ['messages','消息记录','message','#2096fa'],['statistics','可视统计','statistics','#12b791'],
+    ['logs','全局日志','logs','#6987db'],['plugins','插件与模块','plugins','#658cff'],
+    ['market','插件市场','market','#ff9944'],['database','数据库','database','#298fe8'],
+    ['openapi','开放平台','openapi','#927bea'],['config','框架配置','config','#10b8ad'],
+    ['update','框架更新','update','#47a0f5']
+  ];
+  function management() {
+    const scope = model;
+    if (!scope) return;
+    const {site,bot} = scope;
+    const page = pushPage(titleBar('管理中心',icon('refresh',42)) + `
+      <div class="scroll">
+        <section class="admin-card">
+          <button class="admin-identity" data-do="sites">${avatar(bot || {name:'Elaina'},94)}
+            <span class="grow"><strong class="cut">${esc(bot?.name || site.name)}</strong>
+            <span class="sub cut">${esc(bot?site.name:site.url)}${bot?'  ·  '+esc(bot.appid):''}</span></span>
+            <span class="admin-switch">切换 ${icon('arrow',26)}</span></button>
+          <button class="admin-stats" data-route="statistics"></button>
+          <button class="admin-web" data-route="">${icon('pc',43,4.5)}打开 Web 管理面板${icon('arrow',29)}</button>
+        </section>
+        <section class="admin-grid">${panelEntries.map(([route,label,glyph,color]) =>
+          `<button data-route="${route}"><span style="color:${color}">${icon(glyph,57,4.2)}</span>${label}</button>`).join('')}</section>
+        <div class="section"><button class="setting" data-route="tools"><span class="sky-action">${icon('config',44)}</span>
+          <span class="grow">站点工具</span><span class="sub">机器人、环境与登录</span>${arrow}</button>
+          <button class="setting" data-route="platform"><span class="sky-action">${icon('openapi',44)}</span>
+          <span class="grow">开放平台工具</span><span class="sub">通知、授权与指令面板</span>${arrow}</button></div>
+        <div class="admin-pages"></div>
+        <div class="admin-status"></div>
+      </div>`);
+    page.classList.add('admin-center');
+    const grid = page.querySelector('.admin-stats'), more = page.querySelector('.admin-pages');
+    const status = page.querySelector('.admin-status'), reload = page.querySelector('[data-do="right"]');
+    reload.setAttribute('aria-label','刷新管理中心');
+    const metric = (title,value) => `<span><b>${value==null?'—':esc(Number(value).toLocaleString('zh-CN'))}</b>${title}</span>`;
+    async function update() {
+      reload.disabled = true;
+      grid.innerHTML = metric('今日消息')+metric('活跃用户')+metric('好友')+metric('群聊');
+      const suffix = '?appid='+encodeURIComponent(bot?.appid || '');
+      const request = path => api(path).catch(() => null);
+      const [custom,info,stats,totals] = await Promise.all([request('/api/web-pages'),request('/api/system/info'),
+        bot && request('/api/statistics/core'+suffix), bot && request('/api/statistics/totals'+suffix)]);
+      if (!page.isConnected || scope!==model) return;
+      reload.disabled = false;
+      if (info) model.info = info;
+      grid.innerHTML = metric('今日消息',stats?.summary?.total_messages) + metric('活跃用户',stats?.active?.active_users)
+        + metric('好友',totals?.total_friends) + metric('群聊',totals?.total_groups);
+      const plugins = Array.isArray(custom?.pages) ? custom.pages.filter(p => p.key):[];
+      more.innerHTML = plugins.length ? `<div class="section-name">插件与模块页面</div><div class="section">${plugins.map(p =>
+        `<button class="setting" data-route="custom/${esc(p.key)}" data-label="${esc(p.label || p.key)}"><span class="sky-action">${icon(p.source==='module'?'module':'plugins',42)}</span>
+        <span class="cut grow">${esc(p.label || p.key)}</span>${arrow}</button>`).join('')}</div>`:'';
+      status.innerHTML = info ? `<div class="section-name">站点运行状态</div><div class="section">${device()}</div>` :
+        '<div class="note">站点状态暂不可用，点击右上角重试</div>';
+      if (!bot) grid.innerHTML = '<span>站点尚无运行中的机器人，可进入框架配置</span>';
+    }
+    page.onclick = run(async event => {
+      const btn = event.target.closest('button');
+      if (btn===reload) await update();
+      else if (btn?.hasAttribute('data-route')) await openPanel(btn.dataset.route,true,btn.dataset.label);
+    });
+    run(update)();
+  }
+  window.panelTitle = (key,title) => {
+    if (key === embedded?.key && title) embedded.title.textContent = title;
+  };
+  const botSubtitle = (bot,all) => all ? '全部机器人' : bot?.name || bot?.appid || '';
+  async function openPanel(route='',reopen=false,label='') {
+    const scope = model;
+    if (!scope || scope.panelOpen || embedded) return;
+    scope.panelOpen = true;
+    const allBots = section===1 && !reopen && route==='statistics' && scope.overview.filters.scope==='all';
+    const name = label || panelEntries.find(p=>p[0]===route)?.[1] ||
+      ({tools:'站点工具',platform:'开放平台工具'})[route] || 'Web 面板';
+    const shell = $('#shell'), page = document.createElement('section');
+    const sub = botSubtitle(scope.bot,allBots);
+    page.id = 'embedded-panel';
+    page.innerHTML = `<header class="panel-bar">
+      <button class="headbtn" data-panel="back" aria-label="返回">${icon('back',43,4.5)}</button>
+      <div class="grow"><span class="cut">${esc(name)}</span><small class="cut">${esc(sub)}</small></div>
+      <button class="headbtn" data-panel="refresh" aria-label="刷新页面">${icon('refresh',43,4.5)}</button>
+      <button class="headbtn" data-panel="more" aria-label="更多操作">${icon('more',47,5)}</button>
+    </header><div class="panel-slot"><span class="wheel"></span>正在加载…</div>`;
+    document.activeElement?.blur();
+    shell.append(page);
+    shell.classList.add('embedded');
+    home.setAttribute('aria-hidden','false');
+    const slot = page.querySelector('.panel-slot');
+    const bounds = () => {
+      const r = slot.getBoundingClientRect();
+      return {width:innerWidth,left:r.left,top:r.top,right:Math.max(0,innerWidth-r.right),
+        bottom:Math.max(0,innerHeight-r.bottom)};
+    };
+    let destination = null, result;
+    const request = call('panel',{id:scope.site.id,route,allBots,bounds:bounds()});
+    const key = seq;
+    function control(command,index=null) {
+      if (embedded?.key!==key) return;
+      if (command!=='resize') destination=index;
+      const arg = command==='resize'?JSON.stringify(bounds()):command==='more'?scope.site.url:'';
+      Elaina.panelControl(key,command,arg);
+    }
+    embedded = {key,control,title:page.querySelector('.panel-bar .cut')};
+    page.onclick = e => {
+      const button = e.target.closest('button[data-panel]');
+      if (button) control(button.dataset.panel);
+    };
+    const resize = () => control('resize');
+    const observer = new ResizeObserver(resize);
+    observer.observe(slot);
+    addEventListener('resize',resize);
+    try {
+      result = await request;
+    } finally {
+      observer.disconnect();
+      removeEventListener('resize',resize);
+      embedded = null;
+      scope.panelOpen = false;
+      page.remove();
+      shell.classList.remove('embedded');
+      home.setAttribute('aria-hidden',String(!!stack.length));
+    }
+    if (scope!==model) return;
+    // Keep the original list, its filters and scroll offset mounted. Only an
+    // actual bot change requires rebuilding the local user's working state.
+    if (destination!==null) {
+      clearPages();
+      if (destination!==section) go(destination);
+    }
+    const selected = allBots ? '' : result?.appid;
+    if (!selected || selected===scope.bot?.appid) {
+      const bots = await fetchBots();
+      if (scope!==model || embedded) return;
+      scope.bots = bots;
+      const active = scope.bots.find(b=>b.appid===scope.bot?.appid && readyBot(b));
+      if (active || (!scope.bot && !scope.bots.some(readyBot))) {
+        if (active) Object.assign(scope.bot,active);
+        if (section===3 && (route==='plugins' || route==='market')) run(scope.overview.load)(section,true);
+        return;
+      }
+    }
+    if (scope!==model || embedded) return;
+    const previous = section;
+    await enter(scope.site,selected,scope.overview.filters);
+    if (!model?.ready || current()!==scope.site.id) return;
+    if (previous && previous!==section) go(previous);
+    if (reopen && destination===null) management();
+  }
+
+  function botList(quick=false) {
+    return model.bots.map((b,i) => `<button class="setting" data-do="choose" data-idx="${i}" data-appid="${esc(b.appid)}"
+      aria-current="${model.bot?.appid===b.appid}" ${quick && !readyBot(b)?'disabled':''}>
+      ${avatar(b,83)}<span class="grow"><span class="cut">${esc(b.name || b.appid)}</span>
+      <span class="sub cut">${esc(b.appid)} · ${esc(botStatus(b))}</span></span>
+      ${model.bot?.appid === b.appid ? `<span class="active">${icon('check',44,5)}</span>`:''}</button>`).join('') ||
+      blank('站点还没有机器人','retry','刷新','bot');
+  }
+  function showBotPicker() {
+    const scope = model;
+    const page = pushPage(`<section class="bot-picker" role="dialog" aria-modal="true" aria-label="切换机器人">
+      <header>切换机器人<button data-do="back" aria-label="关闭">${icon('close',34,4.8)}</button></header>
+      <div class="scroll">${botList(true)}</div></section>`);
+    page.classList.add('sheet-wrap');
+    page.onclick = e => { if (e.target===page) pop(); };
+    const picker = page.firstElementChild;
+    const list = picker.querySelector('.scroll');
+    // Show cached rows immediately. Revalidate by AppID, since the station may
+    // insert, reorder or stop a bot while this menu is open.
+    picker.latest = fetchBots().then(bots => {
+      if (!page.isConnected || scope!==model) return;
+      const previous = botList(true);
+      scope.bots = bots;
+      const html = botList(true);
+      if (previous!==html) list.innerHTML = html;
+      return bots;
+    }).catch(error => {
+      if (page.isConnected) toast(error.message || '机器人列表更新失败');
+    });
+  }
+  async function quickSwitch(picker,appid) {
+    if (model.bot?.appid===appid) return pop();
+    const bots = await picker.latest;
+    if (!picker.isConnected) return;
+    if (!bots) return toast('请重新长按头像获取机器人列表');
+    if (!bots.some(b=>b.appid===appid && readyBot(b))) return toast('该机器人当前不可用');
+    await enter(model.site,appid,{...model.overview.filters,scope:'current'},bots);
+  }
+  async function sitesPage() {
+    const {sites} = await call('sites');
+    const page = pushPage(titleBar('站点与机器人','添加') +
+      `<div class="scroll">${model?.bots ? `<div class="section">${centerLink()}</div><div class="section-name">当前站点的机器人</div><div class="section">${botList()}</div>` : ''}
+        <div class="section-name">我的站点</div>
+        <div class="section">${sites.map((s,i) => `<div class="snug">
+          <button data-site="${i}"><span class="sky-action">${icon('pc',47)}</span>
+            <span class="grow"><span class="cut" style="display:block">${esc(s.name)}</span>
+            <span class="cut sub">${esc(s.url)}${s.authenticated?'':' · 请登录'}</span></span>
+            ${current()===s.id ? `<span class="sky-action">${icon('check',40,5)}</span>`:''}</button>
+          <button class="options" data-site-options="${i}" aria-label="站点选项">${icon('more',45)}</button></div>`).join('')}
+          ${listItem('添加站点','',icon('plus',38),'add-site')}</div></div>`);
+    page.onclick = run(async e => {
+      const b = e.target.closest('button');
+      if (!b) return;
+      if (b.dataset.do === 'right') return showLogin(null,'',true);
+      if (b.hasAttribute('data-site')) {
+        const site = sites[b.dataset.site];
+        if (!site.authenticated) return showLogin(site,'',true);
+        await enter(await call('select',{id:site.id}));
+      } else if (b.hasAttribute('data-site-options')) {
+        const s = sites[b.dataset.siteOptions];
+        sheet(s.name,[['修改站点名称',() => editField('站点名称',s.name,async name => {
+          if (!name) throw new Error('请输入站点名称');
+          const updated = await call('rename',{id:s.id,name});
+          if (s.id === current()) { model.site = updated; render(); }
+          clearPages();
+          await sitesPage();
+        })],['重新登录',() => showLogin(s,'',true)],['移除站点',() =>
+          sheet('移除该站点并清除本机分组？',[['确认移除',() => removeSite(s),'danger']]),'danger']]);
+      }
+    });
+  }
+  async function removeSite(s) {
+    const state = await call('remove',{id:s.id});
+    for (const k of Object.keys(localStorage))
+      if (k.startsWith('prefs.'+s.id+'.')) localStorage.removeItem(k);
+    clearPages();
+    if (current() === s.id || !model) await restore(state);
+    else await sitesPage();
+  }
+  async function restore(state) {
+    const active = state.sites.find(s => s.id === state.active);
+    if (active?.authenticated) return enter(active);
+    model = null;
+    showLogin(active);
+  }
+
+  async function enter(site,preferred,filters,quickBots) {
+    clearPages();
+    // Keep the active dashboard when changing bots, but never reuse another bot's data.
+    if (!quickBots) {
+      section = isOverview() ? section : 0;
+      tab = 0;
+    }
+    home.className = '';
+    const scope = model = {site,bots:[],chats:[],friends:[],groups:[],expanded:new Set(),
+      contactLists:{},
+      more:{},dirReady:{},dirError:{},positions:[0,0,0,0],prefs:{},ready:false};
+    home.innerHTML = `<div class="centered grow"><span class="wheel"></span>正在连接站点…</div>`;
+    try {
+      scope.bots = quickBots || await fetchBots();
+      const bot = scope.bots.find(b => b.appid === (preferred || site.appid) && readyBot(b)) || scope.bots.find(readyBot);
+      if (bot) {
+        if (site.appid !== bot.appid) scope.site = await call('choose',{id:site.id,appid:bot.appid});
+        if (scope !== model) return;
+        scope.bot = bot;
+        scope.prefKey = 'prefs.'+site.id+'.'+bot.appid;
+        try { scope.prefs = JSON.parse(localStorage.getItem(scope.prefKey)) || {}; } catch (_) {}
+      }
+      scope.overview = createOverview({api:(...args)=>scope===model?api(...args):Promise.reject({stale:true}),esc,blank,bot:scope.bot,filters,
+        groupNames:() => new Map([...scope.groups,...scope.chats].filter(c=>c.type==='group')
+          .map(c=>[String(c.chat_id),c.remark || c.nickname || c.group_name])),
+        changed:index => { if (model === scope && section === index) render(); }});
+      const p = scope.prefs;
+      initGroups(p);
+      p.read = p.read || {};
+      p.muted = p.muted || {};
+      p.groupNumbers = p.groupNumbers || {};
+      scope.ready = true;
+      scope.loading = !!bot;
+      render();
+      if (isOverview()) run(scope.overview.load)(section);
+      if (section===2) run(loadContacts)();
+      if (bot) {
+        run(refresh)();
+        api('/api/system/info').then(info => { scope.info = info; render(); }).catch(() => {});
+      }
+    } catch (e) {
+      if (model !== scope) return;
+      home.innerHTML = `<div class="centered grow">${blank(e.message,'retry','重试','pc')}</div>
+        <button class="load" data-do="sites">切换站点</button>`;
+    }
+  }
+  function save() {
+    if (model.prefKey) {
+      try { localStorage.setItem(model.prefKey,JSON.stringify(model.prefs)); }
+      catch (_) { toast('本地存储空间不足'); }
+    }
+  }
+  const ref = item => item.type+'.'+item.chat_id;
+  const stamp = item => item.last_date + ':' + item.last_id;
+  function unread(item) {
+    const key = ref(item), seen = model.prefs.read[key];
+    return !!seen && seen !== stamp(item) && model.openKey !== key;
+  }
+  function chatPage(scope,type,page=1,search='',pageSize=100) {
+    return api('/api/message/chats',{type,appid:scope.bot.appid,search,page,page_size:pageSize})
+      .then(data => {
+        // full_access and remark are directory filters. History and sending use group.
+        const rows = data.chats.filter(c => String(c.appid) === scope.bot.appid)
+          .map(c => ({...c,type:type==='user'?'user':'group',chat_id:String(c.chat_id)}));
+        const total = Number(data.total) || rows.length;
+        const pages = Math.max(1,Math.ceil(total/(Number(data.page_size) || pageSize)));
+        const current = Math.max(1,Math.min(Number(data.page) || page,pages));
+        return {rows,total,pages,page:current,hasMore:current<pages,indexing:data.indexing};
+      });
+  }
+  function contactRows() {
+    return Object.values(model.contactLists).flatMap(list => list.rows);
+  }
+  async function loadContacts(requested,attempt=0) {
+    const scope = model, type = contactTabs[tab][0];
+    if (!scope?.bot || section!==2) return;
+    const previous = scope.contactLists[type] || {rows:[],page:1,pages:1};
+    if (previous.busy || (previous.loading && !requested)) return;
+    const page = requested || previous.page;
+    if (page<1 || page>previous.pages) return;
+    clearTimeout(previous.retry);
+    // A tap can supersede a background refresh. A late response must not undo a page change.
+    const list = scope.contactLists[type] = {...previous,loading:true,busy:!!requested,error:''};
+    const current = () => scope===model && scope.contactLists[type]===list;
+    const visible = () => current() && section===2 && contactTabs[tab][0]===type;
+    if (!list.loaded || list.busy) render();
+    try {
+      // Each filter owns one server page. Never merge directory rows into the message feed.
+      const data = await chatPage(scope,type,page,'',contactPageSize);
+      if (!current()) return;
+      if (visible() && list.page!==data.page) resetContactsScroll();
+      Object.assign(list,data,{loaded:true});
+      if (data.indexing && attempt<3) list.retry = setTimeout(() => {
+        if (visible() && !document.hidden) run(loadContacts)(undefined,attempt+1);
+      },1800);
+    } catch (e) {
+      list.error = e.message;
+      list.failedPage = page;
+    } finally {
+      list.loading = list.busy = false;
+      if (visible()) render();
+    }
+  }
+  function resetContactsScroll() {
+    const feed = $('#feed.contacts');
+    if (feed) feed.scrollTop = Math.min(feed.scrollTop,feed.querySelector('.shortcuts').offsetHeight);
+  }
+  function mergeChats(scope,rows,replace=false) {
+    const all = new Map((replace ? []:scope.chats).map(item => [ref(item),item]));
+    for (const item of rows) all.set(ref(item),item);
+    scope.chats = Array.from(all.values()).sort((a,b) => String(b.last_time).localeCompare(String(a.last_time)));
+  }
+  async function refresh() {
+    const scope = model;
+    if (!scope?.bot || scope.fetching) return;
+    scope.fetching = true;
+    try {
+      const [users,groups] = await Promise.all(['user','group'].map(t => chatPage(scope,t)));
+      if (model !== scope) return;
+      mergeChats(scope,[...users.rows,...groups.rows],!scope.paged);
+      const read = scope.prefs.read;
+      for (const chat of scope.chats) {
+        const key = ref(chat);
+        if (key === scope.justRead || !read[key] && !scope.baseline) read[key] = stamp(chat);
+        else if (!read[key]) read[key] = 'new';
+      }
+      scope.justRead = '';
+      scope.baseline = true;
+      save();
+      if (!scope.paged) scope.more = {user:users.hasMore?2:0,group:groups.hasMore?2:0};
+      scope.indexing = users.indexing || groups.indexing;
+      scope.error = '';
+      if (scope.indexing && (scope.attempts || 0)<3) {
+        scope.attempts = (scope.attempts || 0)+1;
+        setTimeout(() => { if (model === scope && !document.hidden) run(refresh)(); },1800);
+      }
+    } catch (e) {
+      if (model === scope) scope.error = e.message;
+    } finally {
+      scope.fetching = scope.loading = false;
+      if (model === scope) render();
+    }
+  }
+  async function moreMessages() {
+    const scope = model;
+    if (scope.fetching) return;
+    scope.fetching = true;
+    try {
+      for (const type of ['user','group']) {
+        if (!scope.more[type]) continue;
+        const data = await chatPage(scope,type,scope.more[type]);
+        if (scope !== model) return;
+        scope.paged = true;
+        mergeChats(scope,data.rows);
+        scope.more[type] = data.hasMore?data.page+1:0;
+      }
+      render();
+    } finally { scope.fetching = false; }
+  }
+  async function directory() {
+    const scope = model;
+    if (!scope?.bot || scope.dirLoading || scope.dirDone) return;
+    scope.dirLoading = true;
+    scope.dirError = {};
+    const redraw = () => { if (scope===model && section===2) render(); };
+    redraw();
+    try {
+      const {databases} = await api('/api/database/list');
+      const {appid} = scope.bot;
+      const db = databases.find(d => String(d.appid)===appid && d.name==='data.db' && !d.mounted && !d.date);
+      if (!db) throw new Error('站点暂无通讯录');
+      // Count the full directory, never just the first 100 private conversations.
+      await Promise.all(['user','group'].map(async type => {
+        const users = type==='user', table = users?'members':'groups_users';
+        const found = new Map();
+        try {
+          for (let page=1;scope===model;page++) {
+            const {rows,total,page_size} = await api('/api/database/query',{path:db.path,table,page,page_size:200});
+            for (const row of rows) {
+              const id = String((users ? row.user_id : row.group_id) ?? '');
+              if (!id || (!users && Number(row.in_group)===0)) continue;
+              found.set(id,users ? {type,chat_id:id,nickname:id} :
+                {...row,type,chat_id:id,nickname:row.group_name || id});
+            }
+            if (!rows.length || page*(page_size || rows.length)>=total) break;
+          }
+          if (scope!==model) return;
+          const result = Array.from(found.values());
+          scope[users?'friends':'groups'] = result;
+          scope.dirReady[type] = true;
+          redraw();
+          if (!users) return;
+          for (let i=0;i<result.length && scope===model;i+=500) {
+            const chunk = result.slice(i,i+500);
+            const names = await api('/api/message/nicknames',{user_ids:chunk.map(r=>r.chat_id),appid}).catch(()=>null);
+            if (!names?.nicknames) break;
+            for (const row of chunk) row.nickname = names.nicknames[row.chat_id] || row.chat_id;
+          }
+        } catch (e) { scope.dirError[type] = e.message; }
+      }));
+      scope.dirDone = !Object.keys(scope.dirError).length;
+    } catch (e) { scope.dirError = {user:e.message,group:e.message}; }
+    finally { scope.dirLoading = false; redraw(); }
+  }
+  function contacts(type) {
+    const rows = type === 'group' ? model.groups:model.friends;
+    const recent = model.chats.filter(c => c.type===type);
+    if (!model.dirReady[type]) return recent;
+    const index = new Map(recent.map(c => [c.chat_id,c]));
+    return rows.map(r => ({...r,...index.get(r.chat_id)}));
+  }
+  function allRows() {
+    const all = new Map();
+    for (const item of [...contacts('user'),...contacts('group'),...contactRows(),...model.chats]) all.set(ref(item),item);
+    return Array.from(all.values());
+  }
+  function onChat(item) {
+    if (!item || !model.bot) return;
+    model.openKey = ref(item);
+    const latest = model.chats.find(c => ref(c)===ref(item));
+    if (latest) { model.prefs.read[ref(item)] = stamp(latest); save(); }
+    window.openChat({...item,...latest});
+  }
+
+  const isOverview = () => section === 1 || section === 3;
+  function header() {
+    const {bot,error} = model;
+    const overview = isOverview();
+    const all = section===1 && model.overview.filters.scope==='all';
+    const name = [bot?.name || bot?.appid || '消息','可视统计','联系人','插件与模块'][section];
+    const eyebrow = ['MESSAGES','BOT_ANALYTICS','CONTACTS','EXTENSIONS'][section];
+    const mark = ['CHAT','STATS','LIST','APPS'][section];
+    let detail = '';
+    if (section===0 && bot) {
+      const online = !error && (bot.connected || bot.connection_type === 'Webhook');
+      const net = Elaina.network();
+      const status = error?'连接失败':online?'在线':'离线';
+      detail = `<span class="bot-receive"><span class="top-status"><i class="online-light ${online?'':'offline'}"></i>${status}${net?' · '+esc(net):''}</span>
+        <span class="cut">${online?'<i class="wheel"></i>接收中':esc(botStatus(bot))}</span></span>`;
+    } else if (bot) {
+      detail = `<span class="bot-subtitle"><span class="cut">${esc(botSubtitle(bot,all))}</span>${icon('arrow',21,5)}</span>`;
+    }
+    const action = overview?'overview-refresh':'plus';
+    const buttonIcon = overview?'refresh':section===2?'friend':'plus';
+    return `<header class="top ${overview?'overview-header':''}" data-mark="${mark}">
+      <button class="top-left" aria-label="切换站点或机器人，长按头像快速切换机器人" data-do="sites">
+        <span class="top-face">${avatar(bot || {name:'Elaina'},82)}</span>
+        <span class="grow"><span class="eyebrow" aria-hidden="true">${eyebrow}</span>
+          <span class="top-name">${esc(name)}</span></span>${detail}</button>
+      <button class="top-plus" aria-label="${overview?'刷新'+name:'更多操作'}" data-do="${action}"
+        ${overview && model.overview.loading(section)?'disabled':''}>${icon(buttonIcon,43,4.7)}</button></header>`;
+  }
+  function bottomNav() {
+    return `<nav class="nav">${labels.map((label,i) => {
+      const selected = section===i;
+      const count = i===0 ? model.chats.filter(c => unread(c) && !model.prefs.muted[ref(c)]).length : 0;
+      const glyph = selected && i===0 ? 'messageOn' : icons[i];
+      return `<button data-do="section" data-idx="${i}" class="${selected?'current':''}" aria-current="${selected?'page':'false'}">
+        <span>${icon(glyph,44,4.6)}${count?`<b class="badge">${count>99?'99+':count}</b>`:''}</span>${label}</button>`;
+    }).join('')}</nav>`;
+  }
+  function timeText(timestamp) {
+    const s = String(timestamp || '');
+    return s.match(/(?:^|[T ])(\d\d:\d\d)/)?.[1] || '';
+  }
+  function previewText(item) {
+    const value = String(item.last_content || '').replace(/^\[Bot:[^\]]+\]\s*/,'');
+    return (window.ElainaRich?.summary(value) || value)
+      .replace(/(\[(?:图片|媒体|media|语音|视频|文件)\])\s*(?:\/api\/media\/|https?:\/\/)\S+/gi,'$1')
+      .replace(/<https?:\/\/[^\s>]+>/g,'[图片]') || '[消息]';
+  }
+  function dialogRow(item) {
+    const muted = model.prefs.muted[ref(item)];
+    const preview = previewText(item);
+    const mention = preview.startsWith('[@全体成员]');
+    return `<button class="dialog-row" data-do="chat" data-key="${esc(ref(item))}">
+      <span class="dialog-face">${avatar(item,113)}${unread(item)?`<i class="badge ${muted?'quiet':''}">1</i>`:''}</span>
+      <span class="dialog-meta"><span>
+        <span class="dialog-title cut">${esc(item.nickname || item.chat_id)}</span>
+        <time>${esc(timeText(item.last_time))}</time></span>
+        <span><span class="cut">${mention?'<span class="mention-all">[@全体成员] </span>':''}${esc(mention?preview.substring(7):preview)}</span>
+        ${muted?`<span class="muted">${icon('mute',29,3.9)}</span>`:''}</span>
+      </span></button>`;
+  }
+  function messages() {
+    const {chats,loading,more,error,indexing} = model;
+    return `<div class="scroll conversations" id="feed">
+      <button class="msg-search" data-do="search">${icon('search',34,4.5)}搜索</button>
+      ${error?blank(error,'reload','重新连接','pc'):''}
+      ${chats.map(dialogRow).join('')}
+      ${!chats.length && !error ? (loading || indexing?'<div class="note">正在同步消息…</div>':blank('今天还没有消息','to-contacts','查看联系人')):''}
+      ${more.user || more.group?'<button class="load" data-do="more">加载更多会话</button>':''}
+      </div>`;
+  }
+  function contactRow(item) {
+    const key = esc(ref(item));
+    const count = item.type==='group' && item.group_member_num ? ' ('+Number(item.group_member_num)+')':'';
+    const name = item.nickname || item.chat_id;
+    const detail = item.last_time ? previewText(item) :
+      item.group_name && item.group_name!==name ? item.group_name :
+      item.type==='group' && name!==item.chat_id ? item.chat_id : '';
+    return `<div class="contact-row">
+      <button class="contact-main" data-do="chat" data-key="${key}">${avatar(item,89)}
+        <span class="grow"><span class="contact-name"><span class="cut">${esc(name)}</span>${count?`<span>${count}</span>`:''}</span>
+        ${detail?`<span class="sub cut">${esc(detail)}</span>`:''}</span>
+      </button>
+      <button class="options" aria-label="联系人选项" data-do="options" data-key="${key}">${icon('more',44)}</button>
+      </div>`;
+  }
+  function category(item) {
+    const i = model.prefs.assign['u'+item.chat_id];
+    return Number.isInteger(i) && i>=0 && i<model.prefs.groups.length-1 ? i:model.prefs.groups.length-1;
+  }
+  function friendGroups() {
+    const {expanded,prefs} = model;
+    const buckets = prefs.groups.map(() => []);
+    for (const f of contacts('user')) buckets[category(f)].push(f);
+    return buckets.map((items,i) => {
+      if (!items.length && i===buckets.length-1 && prefs.groups[i]==='未分组') return '';
+      const open = expanded.has(i);
+      return `<button class="group-head ${open?'open':''}" data-do="group" data-idx="${i}" aria-expanded="${open}">
+        <i class="triangle"><svg viewBox="0 0 16 22"><path fill="currentColor" d="M0 4Q0 0 4 2L14 9Q17 11 14 13L4 20Q0 22 0 18Z"/></svg></i>
+        <span class="grow cut">${esc(prefs.groups[i])}</span><span class="counts">${items.length} 人</span></button>
+        ${open?(items.map(contactRow).join('') || '<div class="note">该分组暂无好友</div>'):''}`;
+    }).join('') || blank('暂无好友','','','people');
+  }
+  function openFriendGroups() {
+    rowsPage('好友分组','').classList.add('friend-groups');
+    renderFriendGroups();
+    return directory();
+  }
+  function renderFriendGroups() {
+    const list = pages.querySelector('.friend-groups .scroll');
+    if (!list) return;
+    const error = model.dirError.user;
+    const notice = error ? `<button class="load" data-do="directory">${esc(error)} · 重试</button>` : '';
+    const pos = list.scrollTop;
+    list.innerHTML = model.dirReady.user ? friendGroups()+notice :
+      notice || '<div class="note">正在同步通讯录…</div>';
+    list.scrollTop = pos;
+  }
+  function device() {
+    const data = model.info;
+    const fields = [['站点',model.site.url],['系统',data?.system_version],['机器人数量',model.bots.length],
+      ['CPU 使用率',data?.cpu_percent != null ? data.cpu_percent+'%':'—'],
+      ['内存使用率',data?.memory_percent != null ? data.memory_percent+'%':'—'],
+      ['运行时长',data?.uptime != null ? Math.floor(data.uptime/3600)+' 小时 '+Math.floor(data.uptime%3600/60)+' 分钟':'—']];
+    return fields.map(([k,v]) => `<div class="setting"><span class="grow">${k}</span><span class="status">${esc(v ?? '—')}</span></div>`).join('') +
+      '<button class="load" data-do="sites">管理站点</button>';
+  }
+  function contactPager(list) {
+    if (!list?.loaded) return '';
+    const {page,pages,total,busy,indexing} = list;
+    return `<div class="contact-pager">
+      <span class="grow cut">${busy?'正在加载…':indexing?'正在整理会话…':`共 ${total} 个会话`}</span>
+      <button data-do="contact-page" aria-label="上一页" data-idx="${page-1}" ${busy || page<=1?'disabled':''}>${icon('back',26,6)}</button>
+      <span class="page-number" aria-live="polite">${page} / ${pages}</span>
+      <button data-do="contact-page" aria-label="下一页" data-idx="${page+1}" ${busy || page>=pages?'disabled':''}>${icon('arrow',26,6)}</button>
+    </div>`;
+  }
+  function contactBody(list) {
+    const error = list?.error ? `<button class="load" data-do="contact-page" data-idx="${list.failedPage}">${esc(list.error)} · 重试</button>` : '';
+    if (!list?.loaded) return error || '<div class="note">正在加载会话…</div>';
+    if (list.rows.length) return error + list.rows.map(contactRow).join('');
+    return error || (list.indexing ? '<div class="note">正在同步消息…</div>' : blank(contactTabs[tab][2],'','','people'));
+  }
+  function addressBook() {
+    const list = model.contactLists[contactTabs[tab][0]];
+    return `<div id="feed" class="scroll contacts">
+      <div class="shortcuts">
+        <button class="shortcut" data-do="friends">${icon('friend',38,4.5)}<span class="grow">新朋友</span>${icon('arrow',26,4.5)}</button>
+        <button class="shortcut" data-do="notices">${icon('bell',38,4.5)}<span class="grow">群通知</span>${icon('arrow',26,4.5)}</button>
+      </div>
+      <div class="contact-pages"><div class="contact-controls">
+        <div class="tabline">${contactTabs.map(([,name],i) =>
+          `<button data-do="tab" data-idx="${i}" aria-pressed="${tab===i}" class="${tab===i?'selected':''}">${name}</button>`).join('')}</div>
+        ${contactPager(list)}</div>
+        <div>${contactBody(list)}</div>
+      </div></div>`;
+  }
+  const groupEvents = new Map([
+    ['group_member_add','进群'],['member_add','进群'],
+    ['group_member_del','退群'],['group_member_remove','退群'],['member_remove','退群'],
+    ['group_add','机器人进群'],['group_add_robot','机器人进群'],
+    ['group_del','机器人退群'],['group_del_robot','机器人退群'],
+    ['group_join_request','入群申请'],['group_member_role_change','角色变更'],
+    ['group_bot_permission_change','权限变更'],['group_bot_proactive_msg_change','推送变更'],
+    ['group_bot_recv_scope_change','接收范围'],['group_msg_reject','关闭推送'],
+    ['group_msg_receive','开启推送'],['subscribe_status','订阅变更']
+  ]);
+  function noticeOpenId(row,type) {
+    // The lifecycle log identifies the member (or operator) separately from the chat.
+    if (row.user_id) return String(row.user_id);
+    let raw = row.raw_message || row.extra;
+    if (typeof raw==='string' && raw) {
+      try { raw = JSON.parse(raw); } catch (_) { raw = null; }
+    }
+    const data = raw?.d || raw || {};
+    const member = /^(group_member_|member_|group_join_request)/.test(type);
+    const field = member ? 'member_openid' : 'op_member_openid';
+    return row[field] || data[field] || data.user_openid || data.user_id || '';
+  }
+  function groupNotice(row,item,key) {
+    const type = String(row.type || '').toLowerCase();
+    const action = groupEvents.get(type) || '群通知';
+    const tone = action.endsWith('进群') ? 'join' : action.endsWith('退群') ? 'leave' : 'change';
+    const id = noticeOpenId(row,type);
+    const group = item?.remark || item?.nickname || item?.group_name || row.group_id;
+    const tag = item ? 'button' : 'div';
+    const target = item ? ` data-do="event-chat" data-key="${esc(key)}"` : '';
+    return `<${tag} class="setting group-notice"${target}>
+      <span class="notice-main">
+        <span class="notice-id">${esc(id || '未记录 OpenID')}</span>
+        <span class="notice-kind ${tone}">${action}</span>
+      </span>
+      <span class="notice-meta">
+        <span class="notice-group"><span class="cut">${esc(group)}</span>${item?icon('arrow',23,4):''}</span>
+        <time>${esc(row.timestamp)}</time>
+      </span>
+    </${tag}>`;
+  }
+  async function notifications(kind) {
+    const {appid} = model.bot;
+    const page = rowsPage(kind==='user'?'新朋友':'群通知','<div class="note">正在加载…</div>');
+    const list = page.querySelector('.scroll');
+    let data;
+    try {
+      data = await api('/api/logs/recent?type=lifecycle&appid='+appid);
+    } catch (e) {
+      if (page.isConnected) list.innerHTML = blank(e.message);
+      return;
+    }
+    if (!page.isConnected) return;
+    const verbs = new Map([['friend_add','添加了好友'],['friend_del','解除了好友关系'],
+      ['c2c_msg_reject','关闭私聊消息推送'],['c2c_msg_receive','开启私聊消息推送'],['subscribe_status','订阅变更']]);
+    const lookup = new Map(allRows().map(c => [ref(c),c]));
+    const rows = data.lifecycle.filter(r => String(r.appid)===appid && (kind==='user' ? !r.group_id : !!r.group_id)).reverse();
+    list.innerHTML = rows.map(r => {
+      const type = r.group_id?'group':'user', id = r.group_id || r.user_id;
+      const key = type+'.'+id, item = lookup.get(key);
+      if (type==='group') return groupNotice(r,item,key);
+      const name = item?.nickname || id || model.bot.name;
+      return listItem(verbs.get(r.type) || '好友通知',name+' · '+r.timestamp,item?arrow:'',item?'event-chat':'',esc(key));
+    }).join('') || blank(kind==='user'?'暂无新朋友':'暂无群通知','','','people');
+  }
+  function render() {
+    if (!model?.ready) return;
+    renderFriendGroups();
+    const old = $('#feed');
+    const previous = old?.scrollTop || 0;
+    const content = isOverview() ? model.overview.html(section) :
+      !model.bot ? `<div class="scroll">${centerLink()}${blank('此站点没有运行中的机器人','config','打开框架配置','bot')}</div>` :
+      section === 0 ? messages() : addressBook();
+    const html = header()+`<div class="home-content">${content}</div>`+bottomNav();
+    if (model.rendered !== html) {
+      home.innerHTML = html;
+      model.rendered = html;
+      const feed = $('#feed');
+      if (feed) {
+        feed.scrollTop = previous;
+        if (section === 2) {
+          const shortcuts = feed.querySelector('.shortcuts');
+          feed.onscroll = () => feed.classList.toggle('pinned',feed.scrollTop >= shortcuts.offsetHeight-1);
+          feed.onscroll();
+        }
+      }
+    }
+  }
+  function go(index) {
+    if (!model?.ready) return;
+    model.positions[section] = $('#feed')?.scrollTop || 0;
+    const repeated = section === index;
+    section = index;
+    render();
+    if ($('#feed')) $('#feed').scrollTop = repeated ? 0:model.positions[index];
+    if (section === 2) run(loadContacts)();
+    if (isOverview()) run(model.overview.load)(section,repeated);
+    else if (repeated) run(refresh)();
+  }
+  function rowsPage(title,html) {
+    return pushPage(titleBar(title)+`<div class="scroll rows-page">${html}</div>`);
+  }
+  function search() {
+    const scope = model;
+    let request = 0, timer;
+    const page = pushPage(`<div class="searchbox"><label class="grow">${icon('search',39)}
+      <input type="search" placeholder="搜索" aria-label="搜索联系人和会话"></label>
+      <button data-do="back" class="sky-action">取消</button></div><div class="scroll"></div>`,() => clearTimeout(timer));
+    page.classList.add('search-page');
+    const input = page.querySelector('input'), results = page.querySelector('.scroll');
+    function show(items) {
+      results.innerHTML = items.slice(0,150).map(contactRow).join('') || blank('没有匹配的联系人','','','search');
+      results.onclick = e => {
+        const btn = e.target.closest('[data-key]');
+        if (!btn) return;
+        e.stopPropagation();
+        const item = items.find(c => ref(c) === btn.dataset.key);
+        if (btn.dataset.do === 'options') options(item);
+        else onChat(item);
+      };
+    }
+    function update() {
+      const q = input.value.trim().toLowerCase(), id = ++request;
+      clearTimeout(timer);
+      const matches = allRows().filter(c => !q || [c.nickname,c.chat_id,c.last_content].some(v => String(v || '').toLowerCase().includes(q)));
+      show(matches);
+      if (q) timer = setTimeout(run(async () => {
+        const rows = await Promise.all(['group','user'].map(t => chatPage(scope,t,1,q)));
+        if (!page.isConnected || request !== id || model !== scope) return;
+        const merged = new Map(matches.map(c => [ref(c),c]));
+        rows.forEach(data => data.rows.forEach(c => merged.set(ref(c),c)));
+        show(Array.from(merged.values()));
+      }),300);
+    }
+    input.oninput = update;
+    input.focus();
+    update();
+    directory().then(() => { if (page.isConnected) update(); });
+  }
+  function editField(title,initial,submit,placeholder=title,numeric=false) {
+    const page = pushPage(`<div class="sheet"><div class="sheet-title">${esc(title)}</div>
+      <div class="field"><input placeholder="${esc(placeholder)}" maxlength="32" ${numeric?'inputmode="numeric"':''} value="${esc(initial)}"></div>
+      <button class="sky-action">确定</button><button data-do="back">取消</button></div>`);
+    page.classList.add('sheet-wrap');
+    const field = page.querySelector('input');
+    field.focus();
+    const ok = page.querySelector('button');
+    ok.onclick = run(async () => {
+      ok.disabled = true;
+      try {
+        await submit(field.value.trim());
+        if (page.isConnected) pop();
+      } finally { ok.disabled = false; }
+    });
+  }
+  function editGroups(index=-1,friend) {
+    const groups = model.prefs.groups;
+    editField(index<0?'新建分组':'修改分组名称',groups[index] || '',text => {
+      if (!text || groups.some((g,i) => g===text && index!==i)) throw new Error('请填写不重复的分组名称');
+      if (index < 0) {
+        const before = groups.length-1;
+        groups.splice(before,0,text);
+        if (model.expanded.delete(before)) model.expanded.add(before+1);
+        if (friend) {
+          model.prefs.assign['u'+friend.chat_id] = before;
+          model.expanded.add(before);
+          toast('已移至'+text);
+        }
+      }
+      else groups[index] = text;
+      save();
+      render();
+    },'分组名称');
+  }
+  function options(item) {
+    if (!item) return;
+    const key = ref(item), prefs = model.prefs;
+    const choices = [['打开聊天',() => onChat(item)]];
+    if (item.type==='group') choices.push(['设置群头像',() => {
+      const id = 'g'+item.chat_id;
+      editField('用 QQ 群号获取群头像',prefs.groupNumbers[id] || item.group_qq || '',value => {
+        if (value && !/^\d{5,15}$/.test(value)) throw new Error('请输入有效的 QQ 群号');
+        if (value) prefs.groupNumbers[id] = value;
+        else delete prefs.groupNumbers[id];
+        save(); render();
+      },'仅保存在本机，留空恢复默认',true);
+    }]);
+    if (item.type==='user') choices.push(['移动到分组',() =>
+      sheet('移动到分组',[...prefs.groups.map((name,i) => [(category(item)===i?'✓  ':'')+name,() => {
+        const id = 'u'+item.chat_id;
+        if (i===prefs.groups.length-1) delete prefs.assign[id];
+        else prefs.assign[id] = i;
+        save(); render(); toast('已移至'+name);
+      }]),['新建分组并移入',()=>editGroups(-1,item)]])]);
+    choices.push([prefs.muted[key]?'取消消息免打扰':'消息免打扰',() => {
+      prefs.muted[key] = !prefs.muted[key]; save(); render();
+      toast(prefs.muted[key]?'已关闭此会话的角标提醒':'已开启此会话的角标提醒');
+    }]);
+    sheet(item.nickname || item.chat_id,choices);
+  }
+  function plus() {
+    const choices = [['管理中心',management],['打开 Web 面板',() => openPanel()]];
+    if (model?.bot) {
+      choices.push(['搜索联系人',search]);
+      if (section === 2) choices.push(['好友分组',openFriendGroups],['新建分组',() => editGroups()],['重命名分组',() =>
+        sheet('选择需要重命名的分组',model.prefs.groups.map((g,i) => [g,() => editGroups(i)]))]);
+      choices.push(['刷新',() => {model.dirDone = false; if (section===2) run(loadContacts)(); return refresh();}]);
+    }
+    choices.push(['切换站点或机器人',sitesPage],['添加站点',() => showLogin(null,'',true)]);
+    sheet(model.site.name,choices);
+  }
+  document.addEventListener('click',run(async event => {
+    const btn = event.target.closest('[data-do]');
+    if (!btn || btn.disabled) return;
+    const idx = Number(btn.dataset.idx);
+    switch (btn.dataset.do) {
+      case 'back': back(); break;
+      case 'sites': if (!pages.querySelector('.bot-picker')) await sitesPage(); break;
+      case 'add-site': showLogin(null,'',true); break;
+      case 'plus': plus(); break;
+      case 'manage': management(); break;
+      case 'web': await openPanel(btn.dataset.route,false,btn.dataset.label); break;
+      case 'overview-refresh': await model.overview.load(section,true); break;
+      case 'trend-jump': $('#feed .'+btn.dataset.target)?.scrollIntoView({block:'start'}); break;
+      case 'overview-filter': await model.overview.select(section,btn.dataset); break;
+      case 'config': await openPanel('config'); break;
+      case 'retry': await enter(model.site); break;
+      case 'reload': await enter(model.site); break;
+      case 'directory': await directory(); break;
+      case 'more': await moreMessages(); break;
+      case 'choose': {
+        const picker = btn.closest('.bot-picker');
+        if (picker) return quickSwitch(picker,btn.dataset.appid);
+        const b = model.bots[idx];
+        if (!readyBot(b)) return toast('机器人未启动，请在面板中启用');
+        if (model.bot?.appid === b.appid) { clearPages(); if (!isOverview()) go(0); break; }
+        await enter(model.site,b.appid);
+        break;
+      }
+      case 'section': if (embedded) embedded.control('close',idx); else go(idx); break;
+      case 'tab':
+        resetContactsScroll();
+        tab=idx;
+        render();
+        await loadContacts();
+        break;
+      case 'contact-page': await loadContacts(idx); break;
+      case 'group': {
+        const opened = model.expanded;
+        if (opened.has(idx)) opened.delete(idx); else opened.add(idx);
+        render(); break;
+      }
+      case 'to-contacts': tab=0; go(2); break;
+      case 'friends': await notifications('user'); break;
+      case 'notices': await notifications('group'); break;
+      case 'search': search(); break;
+      case 'options': case 'chat': case 'event-chat': {
+        const key = btn.dataset.key || btn.dataset.idx;
+        const item = allRows().find(c => ref(c)===key);
+        if (btn.dataset.do==='options') options(item); else onChat(item);
+        break;
+      }
+    }
+  }));
+  // Delegate to the stable shell: a background refresh may replace the header
+  // (including its image) while the finger is still down.
+  let avatarHold;
+  function cancelAvatarHold() {
+    clearTimeout(avatarHold?.timer);
+    avatarHold = null;
+  }
+  document.addEventListener('pointerdown',e => {
+    cancelAvatarHold();
+    if (!e.isPrimary || e.button!==0 || !e.target.closest('#home .top-face') ||
+        !model?.ready || stack.length || embedded) return;
+    const scope = model, index = section;
+    avatarHold = {id:e.pointerId,x:e.clientX,y:e.clientY,timer:setTimeout(() => {
+      if (scope===model && index===section && !stack.length && !embedded) showBotPicker();
+    },460)};
+  },true);
+  document.addEventListener('pointermove',e => {
+    const hold = avatarHold;
+    if (hold && e.pointerId===hold.id && Math.hypot(e.clientX-hold.x,e.clientY-hold.y)>10) cancelAvatarHold();
+  },{capture:true,passive:true});
+  for (const event of ['pointerup','pointercancel','visibilitychange'])
+    document.addEventListener(event,cancelAvatarHold,true);
+  window.addEventListener('blur',cancelAvatarHold);
+  home.addEventListener('contextmenu',e => {
+    if (e.target.closest('.top-face')) e.preventDefault();
+  });
+  home.addEventListener('touchend',e => {
+    if (e.cancelable && pages.querySelector('.bot-picker')) e.preventDefault();
+  },{passive:false});
+
+  let touch;
+  home.addEventListener('touchstart',e => {
+    const button = e.target.closest('[data-do="chat"]');
+    if (button) touch = setTimeout(() => {
+      if (button.isConnected) options(allRows().find(c => ref(c)===button.dataset.key));
+    },520);
+  },{passive:true});
+  for (const event of ['touchend','touchmove','touchcancel']) home.addEventListener(event,() => clearTimeout(touch),{passive:true});
+  function poll() {
+    if (document.hidden || !model?.ready || model.panelOpen || stack.length) return;
+    if (model.bot) run(refresh)();
+    if (section === 2) run(loadContacts)();
+    if (section === 1) run(model.overview.load)(section);
+  }
+  setInterval(poll,12000);
+  document.addEventListener('visibilitychange',poll);
+  run(async () => restore(await call('sites')))();
+})();

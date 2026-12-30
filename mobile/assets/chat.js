@@ -1,0 +1,1320 @@
+(() => {
+    'use strict';
+
+    const art = {
+        back: '<path d="M32 4 12 24l20 20"/>',
+        menu: '<path d="M6 11h36M6 24h36M6 37h36"/>',
+        ear: '<path d="M12 25C6 9 24 0 34 10c8 9 1 17-3 22-2 3-1 10-9 10-5 0-7-4-7-8m3-14c0-10 14-9 11 1m-11-1c4 2 5 6 2 10"/>',
+        announcement: '<rect x="8" y="3" width="32" height="42" rx="7"/><path d="M17 13h14m-14 13 6 6 9-10"/>',
+        close: '<path d="m11 11 26 26M37 11 11 37" stroke-width="3"/>',
+        audio: '<rect x="16" y="4" width="16" height="27" rx="8"/><path d="M9 22a15 15 0 0 0 30 0m-15 15v7"/>',
+        image: '<rect x="3" y="7" width="42" height="34" rx="7"/><circle cx="32" cy="17" r="4"/><path d="m4 32 9-8q3-3 6 0l8 8 3-2q3-2 6 1l7 7"/>',
+        camera: '<path d="M4 16q0-5 5-5h3l4-6h16l4 6h3q5 0 5 5v20q0 5-5 5H9q-5 0-5-5Z"/><circle cx="24" cy="25" r="9"/>',
+        faces: '<path d="M7 19Q14 3 31 5M43 19q3 11-5 18l5 5H23Q10 42 7 28"/><path d="M3 18q9-1 16 5t-3 6Q7 29 3 18Zm34 0q-9-1-16 5t3 6q9 0 13-11Z"/><path fill="currentColor" stroke-width="1" d="m39 3 2 4 4 2-4 2-2 4-2-4-4-2 4-2Z"/>',
+        emoji: '<circle cx="24" cy="24" r="20"/><path d="M18 16v5m12-5v5m-14 8q8 8 16 0"/>',
+        plus: '<circle cx="24" cy="24" r="20"/><path d="M24 13v22M13 24h22"/>',
+        file: '<path d="M4 39V11q0-4 4-4h10l5 6h17q4 0 4 4v22q0 3-4 3H8q-4 0-4-3ZM4 20h40"/>'
+    };
+    function icon(key) {
+        return `<svg aria-hidden="true" viewBox="0 0 48 48" stroke="currentColor" fill="none" stroke-linejoin="round" stroke-linecap="round" stroke-width="3.4">${art[key]}</svg>`;
+    }
+    const actions = {audio:'语音', image:'相册', camera:'拍照', faces:'颜文字', emoji:'表情', plus:'更多', file:'文件'};
+    const tools = ['audio', 'image', 'camera', 'faces', 'emoji', 'plus'];
+    const emoji = '😀 😄 🥰 😍 🤩 😘 🤗 🤔 🤭 🫣 😊 😋 😎 😴 🥹 😭 😂 🤣 😅 😌 😮 😳 😱 😡 🤯 🥺 😉 😇 🫶 👋 👍 👏 🙏 ✌️ 💪 ✨ 🎉 🌹 ❤️ 💕 🍀 🌙 ☀️ 🐱 🐶 🐧 🦊 🎂'.split(' ');
+    const faces = ['(｡･ω･｡)', '(≧▽≦)', '(*^▽^*)', '(´▽｀)', '╰(°▽°)╯', '(๑•̀ㅂ•́)و✧', '(=^･ω･^=)', '(￣▽￣)', '(´･ω･｀)', '(╥﹏╥)', '꒰ᐢ. .ᐢ꒱', 'Σ( ° △ °)', '(づ￣ ³￣)づ', '(⊙o⊙)', '( •̀ ω •́ )✧', '(-_-)zzz'];
+
+    function imageURL(value) {
+        if (!value || value.length > 8192) return '';
+        if (/^\/api\/media\/[a-f0-9]{32}\.(?:png|jpe?g|webp|gif)$/i.test(value)) return App.mediaUrl(value);
+        try {
+            const u = new URL(value);
+            const qqImage = window.ElainaRich?.qqImageHost(u.hostname);
+            if (qqImage && u.protocol==='http:') u.protocol='https:';
+            if (u.protocol === 'https:' && !u.username && !u.password && !u.port &&
+                (qqImage || /\.(?:qq\.com|qpic\.cn|qlogo\.cn|myqcloud\.com|gtimg\.cn)$/i.test(u.hostname))) return u.href;
+        } catch (_) { /* Malformed attachment. */ }
+        return '';
+    }
+
+    // Same exception as the Web panel. Other accelerated COS buckets still need a tap.
+    const qqUpload = 'qqbot-file-upload-1251316161.cos.accelerate.myqcloud.com';
+    const photoPrompt = text => `${icon('image')}<span>${text}</span>`;
+    function photoStyle(w,h) {
+        const width = Math.min(w / 45, 5.48, 7 * w / h);
+        return `width:${width.toFixed(3)}rem;aspect-ratio:auto ${w}/${h}`;
+    }
+    function renderPhoto(value,label='图片',w=0,h=0) {
+        const src = imageURL(value);
+        if (!src) return '';
+        const {esc} = App;
+        const host = new URL(src).hostname;
+        if (host.endsWith('.myqcloud.com') && host!==qqUpload) {
+            // No src attribute or Image object until this particular placeholder is tapped.
+            const size = w && h ? ` data-width="${w}" data-height="${h}"` : '';
+            return `<button type="button" class="ec-photo ec-photo-prompt" data-act="load-photo" data-image-src="${esc(src)}" data-alt="${esc(label)}"${size}>${photoPrompt('点击查看')}</button>`;
+        }
+        const size = w && h ? ` style="${photoStyle(w,h)}" width="${w}" height="${h}"` : '';
+        const small = w && h && Math.max(w,h)<=80;
+        return `<button type="button" class="ec-photo${small?' ec-inline-photo':''}" aria-label="查看图片" data-act="photo" data-image-src="${esc(value)}"><img loading="lazy" referrerpolicy="no-referrer" src="${esc(src)}" alt="${esc(label)}"${size}></button>`;
+    }
+    function loadPhoto(button) {
+        const src = imageURL(button.dataset.imageSrc);
+        if (!src || button.disabled) return;
+        const w = Number(button.dataset.width), h = Number(button.dataset.height);
+        const caption = button.querySelector('span');
+        button.disabled = true;
+        caption.textContent = '正在加载…';
+        const img = new Image();
+        img.referrerPolicy = 'no-referrer';
+        img.alt = button.dataset.alt;
+        if (w && h) {
+            img.width = w;
+            img.height = h;
+            img.style.cssText = photoStyle(w,h);
+        }
+        img.onload = () => {
+            button.disabled = false;
+            button.dataset.act = 'photo';
+            button.setAttribute('aria-label','查看图片');
+            button.classList.remove('ec-photo-prompt');
+            if (w && h && Math.max(w,h)<=80) button.classList.add('ec-inline-photo');
+            button.replaceChildren(img);
+        };
+        img.onerror = () => {
+            caption.textContent = '加载失败，点击重试';
+            button.disabled = false;
+        };
+        img.src = src;
+    }
+
+    function messageBody(message, names) {
+        const {esc} = App;
+        const raw = String(message.content || '').replace(/\r\n?/g,'\n');
+        const record = ElainaRecords.parse(raw);
+        if (record) return ElainaRecords.card(record);
+        // Single attachments use a borderless bubble. Rich text handles inline and multiple images.
+        const match = raw.match(/(?:<((?:https?:\/\/|\/api\/media\/)[^<>\s]+)>|(?:\[(?:图片|媒体|media)\])+\s*((?:https?:\/\/|\/api\/media\/)[^\s<>]+))\s*$/i);
+        let text = raw, photo = '';
+        const url = match ? match[1] || match[2] : raw.trim();
+        const tagged = !!match?.[2] || url.startsWith('/api/media/');
+        const recognized = /^https?:\/\/[^\s<>]+$/i.test(url) && window.ElainaRich?.imageLink(url);
+        if (tagged || recognized || (match?.[1] && /^https:\/\/[^/]+\.myqcloud\.com\//i.test(url))) {
+            photo = renderPhoto(url.replace(/&amp;/gi,'&'));
+            if (photo || tagged) text = match ? raw.slice(0,match.index).trimEnd() : '';
+        }
+        text = text.replace(/(\[(?:视频|语音|文件)\])\s*(?:https?:\/\/|\/api\/media\/)\S+$/i, '$1');
+        const ref = message.reference;
+        const quote = ref && ref.text ? `<blockquote>${esc(ref.author || '引用消息')}　${esc(window.ElainaRich?.summary(ref.text) || ref.text)}</blockquote>` : '';
+        const content = window.ElainaRich ? ElainaRich.body(message,text,names,renderPhoto) : esc(text);
+        if (message.preview && /^[a-zA-Z0-9+/=]+$/.test(message.preview))
+            photo = `<button class="ec-photo" data-act="photo" aria-label="查看图片"><img alt="图片" src="data:image/jpeg;base64,${message.preview}"></button>`;
+        const body = quote + content + (photo || (match?.[2] ? '[图片]' : ''));
+        return `<div class="ec-bubble${photo && !text && !quote ? ' ec-body-image' : ''}">${body || '[消息]'}</div>`;
+    }
+
+    const roleName = role => ({owner:'群主',admin:'管理员',member:'普通成员',normal:'普通成员'})[role] || role || '未记录身份';
+    const roleBadge = role => role==='owner' ? '<b class="ec-role">群主</b>' :
+        role==='admin' ? '<b class="ec-role ec-admin">管理员</b>' : '';
+    function rowHTML(message, group, bot, role, names) {
+        const {avatar, esc} = App;
+        const mine = message.is_self === true;
+        const name = (mine ? bot.name : message.nickname) || message.nickname || message.user_id || '未知用户';
+        const note = value => `<div class="ec-notice">${esc(value)}</div>`;
+        if (message.recalled) return note(`${name} 撤回了一条消息`);
+        if (message.event_type) {
+            const events = {member_add:'加入了群聊', member_remove:'退出了群聊'};
+            return note(`${name} ${message.content || events[message.event_type] || message.event_type}`);
+        }
+        if (message.nudge) {
+            const n = message.nudge;
+            return note(`${n.from_name || name} ${n.action || '戳一戳'} ${n.is_you ? '你' : n.to_name || ''}`);
+        }
+        const person = mine ? bot : {type:'user', chat_id:message.user_id, nickname:name};
+        const sender = group ? `<div class="ec-name">${roleBadge(role)}<span class="ec-nick">${esc(name)}</span></div>` : '';
+        const delivery = message.delivery ? `<span class="ec-delivery" role="status" data-delivery="${esc(message.delivery)}">${esc(message.delivery)}</span>` : '';
+        return `<div data-message="${esc(keyOf(message))}" class="ec-row${mine ? ' ec-mine' : ''}">${avatar(person, 87)}<div class="ec-stack">${sender}${messageBody(message,names)}${delivery}</div></div>`;
+    }
+
+    const keyOf = m => `${m.date || String(m.timestamp).slice(0,10)}/${m.id ?? m.message_id}`;
+    function dateLabel(stamp, previous) {
+        if (!stamp) return '';
+        const date = new Date(stamp.replace(' ', 'T'));
+        if (isNaN(date)) return '';
+        const today = new Date().toDateString();
+        const sameDay = previous && previous.slice(0,10) === stamp.slice(0,10);
+        if (sameDay && date - new Date(previous.replace(' ', 'T')) < 300000) return '';
+        return `<div class="ec-timestamp">${App.esc((date.toDateString() === today ? '' : stamp.slice(0,10) + ' ') + stamp.slice(11,16))}</div>`;
+    }
+
+    function mediaType(kind, {name, mime = ''}) {
+        if (kind === 'audio' || kind === 'record' || mime.startsWith('audio/')) return 3;
+        if (mime.startsWith('video/')) return 2;
+        if (kind === 'image' || kind === 'camera' || mime.startsWith('image/')) return 1;
+        if (/\.(?:wav|aac|m4a|mp3|silk|amr|ogg|opus|flac)$/i.test(name)) return 3;
+        if (/\.(?:mp4|mov|mkv|webm|avi|3gp|m4v)$/i.test(name)) return 2;
+        if (/\.(?:png|gif|jpe?g|webp|heic|heif|bmp)$/i.test(name)) return 1;
+        return 4;
+    }
+
+    window.openChat = function (chat) {
+        const {api, toast, esc, bot} = App;
+        const group = chat.type === 'group' ? chat : null;
+        if (!bot || !bot.appid || !chat.chat_id || (!group && chat.type !== 'user')) return toast('会话信息不完整');
+        const target = {appid:String(bot.appid), chat_type:chat.type, chat_id:String(chat.chat_id)};
+        const groupKey = {appid:target.appid, group_id:target.chat_id};
+        const count = () => group && Number(group.group_member_num) > 0 ? `(${Number(group.group_member_num)})` : '';
+        let title = chat.nickname || chat.group_name || target.chat_id;
+        const heading = () => `<span>${esc(title)}${count()}</span>
+            ${group?.recv_msg_setting || group?.is_full_access ? `<i aria-label="消息接收范围">${icon('ear')}</i>` : ''}`;
+        const btn = (key, name) => `<button type="button" class="ec-btn" data-act="${key}" aria-label="${name}">${icon(key)}</button>`;
+        let closed = false, timer, resizeObserver, keyObserver, releaseHold;
+        const root = App.pushPage(`
+            <section class="ec-chat">
+                <header class="ec-toolbar">
+                    ${btn('back', '返回')}
+                    <button data-act="details" class="ec-title">${heading()}</button>
+                    ${btn('menu', '聊天详情')}
+                </header>
+                <div class="ec-thread">
+                    <div class="ec-todo" hidden><button data-act="notice">${icon('announcement')}<span></span></button>${btn('close','收起公告')}</div>
+                    <div class="ec-scroll">
+                        <button class="ec-earlier" data-act="older" disabled>正在加载消息…</button>
+                        <div class="ec-log"></div>
+                    </div>
+                    <button hidden data-act="latest" class="ec-float"></button>
+                </div>
+                <footer class="ec-compose">
+                    <div class="ec-quote" hidden><span class="cut"></span><button data-act="unquote" aria-label="取消引用">${icon('close')}</button></div>
+                    <div class="ec-compose-line">
+                        <textarea rows="1" aria-label="输入消息"></textarea>
+                        <button class="ec-send" data-act="send" disabled>发送</button>
+                    </div>
+                    <div class="ec-tools">${tools.map(key => btn(key, actions[key])).join('')}</div>
+                    <div class="ec-extra" hidden></div>
+                </footer>
+            </section>`, () => {
+            closed = true;
+            clearInterval(timer);
+            clearTimeout(syncTimer);
+            releaseHold?.();
+            document.removeEventListener('visibilitychange', refresh);
+            if (resizeObserver) resizeObserver.disconnect();
+            keyObserver?.disconnect();
+        });
+        const find = key => root.querySelector(key);
+        const scroller = find('.ec-scroll'), earlier = find('.ec-earlier'), log = find('.ec-log');
+        // Expired QQ downloads should not leave a broken thumbnail or the full signed URL.
+        function photoError(event) {
+            const img = event.target;
+            if (!img.matches?.('.ec-photo[data-act="photo"] > img')) return;
+            const button = img.parentElement;
+            button.dataset.act = 'load-photo';
+            button.dataset.alt = img.alt;
+            if (img.hasAttribute('width')) {
+                button.dataset.width = img.getAttribute('width');
+                button.dataset.height = img.getAttribute('height');
+            }
+            button.className = 'ec-photo ec-photo-prompt';
+            button.removeAttribute('aria-label');
+            button.innerHTML = photoPrompt('加载失败，点击重试');
+        }
+        log.addEventListener('error',photoError,true);
+        const jump = find('.ec-float'), input = find('textarea'), sendButton = find('.ec-send');
+        const extra = find('.ec-extra'), banner = find('.ec-todo');
+        let rows = [], next = '', replyId = '', error = '', announcement = null;
+        const outbox = [];
+        let localId = 0, syncTimer;
+        let ready = false, loading = false, pendingRefresh = false, sending = false, selecting = false, retryOlder = false;
+        let stickBottom = true, followTop = -1, unread = 0, panel = '', modal = 0, retryAt = 0, quote = null;
+        const roles = new Map(), pendingRoles = new Set();
+        const alive = () => !closed && root.isConnected && App.bot && String(App.bot.appid) === target.appid;
+        const names = new Map();
+        if (!group) names.set(target.chat_id, title);
+        let entries = new Map(), ordered = [], anchor = null, touching = false, gap = false;
+        const distance = () => scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop;
+        function remember() {
+            anchor = null;
+            if (stickBottom || !ordered.length) return;
+            // Keep the first visible message at its current offset even if an earlier
+            // image, group badge or keyboard changes height after the API response.
+            const top = scroller.getBoundingClientRect().top;
+            let low = 0, high = ordered.length - 1;
+            while (low < high) {
+                const mid = (low + high) >> 1;
+                if (ordered[mid].node.getBoundingClientRect().bottom <= top) low = mid+1;
+                else high = mid;
+            }
+            const item = ordered[low];
+            anchor = {key:item.key, y:item.node.getBoundingClientRect().top-top, scroll:scroller.scrollTop};
+        }
+        function updateJump() {
+            jump.hidden = !gap && !unread && distance() < scroller.clientHeight;
+            const label = gap ? '↓ 查看最新消息' : unread ? `↓ ${unread} 条新消息` : '↓ 回到最新';
+            if (jump.textContent !== label) jump.textContent = label;
+        }
+
+        function bottom() {
+            scroller.scrollTop = scroller.scrollHeight;
+            followTop = scroller.scrollTop;
+            stickBottom = true;
+            anchor = null;
+            unread = 0;
+            updateJump();
+        }
+        function readPosition() {
+            // Never write scrollTop inside a scroll event: the first small drag
+            // away from the bottom must be left to Android's touch scroller.
+            stickBottom = distance() <= 1;
+            if (stickBottom) unread = 0;
+            remember();
+            updateJump();
+        }
+        scroller.addEventListener('scroll', () => {
+            // A programmatic scroll may be reported after a photo has grown.
+            // Don't interpret that delayed event as a drag away from the end.
+            if (!touching && stickBottom && scroller.scrollTop===followTop) return;
+            readPosition();
+        }, {passive:true});
+        scroller.addEventListener('touchstart', () => { touching = true; }, {passive:true});
+        for (const event of ['touchend','touchcancel']) {
+            scroller.addEventListener(event, () => { touching = false; readPosition(); }, {passive:true});
+        }
+        function reflow() {
+            if (!alive() || touching) return;
+            if (stickBottom) return bottom();
+            const node = anchor && entries.get(anchor.key)?.node;
+            if (node && Math.abs(scroller.scrollTop - anchor.scroll) < 1) {
+                const dy = node.getBoundingClientRect().top - scroller.getBoundingClientRect().top - anchor.y;
+                if (Math.abs(dy) >= 0.5) scroller.scrollTop += dy;
+            }
+            remember();
+            updateJump();
+        }
+        resizeObserver = new ResizeObserver(reflow);
+        resizeObserver.observe(scroller);
+        resizeObserver.observe(log);
+        resizeObserver.observe(earlier);
+        log.addEventListener('load',reflow,true);
+        log.addEventListener('error',reflow,true);
+
+        // Only request the raw record for keyboards near the viewport. Keep
+        // the button markup, never the rest of the raw payload, in memory.
+        let activeKeys = 0;
+        const keyQueue = new Set();
+        function queueKeys(node) {
+            if (!node?.hasAttribute('data-pending')) return;
+            keyObserver?.unobserve(node);
+            keyQueue.add(node);
+            drainKeys();
+        }
+        async function drainKeys() {
+            if (!alive() || activeKeys >= 2 || !keyQueue.size) return;
+            const node = keyQueue.values().next().value;
+            keyQueue.delete(node);
+            const item = entries.get(node.closest('[data-message]')?.dataset.message);
+            if (!item || !node.isConnected) return drainKeys();
+            const m = item.message;
+            activeKeys++;
+            node.removeAttribute('data-pending');
+            node.setAttribute('aria-busy','true');
+            try {
+                const data = await api('/api/message/history',{...target,date:m.date,raw_id:m.id});
+                if (!alive() || !node.isConnected || m.recalled) return;
+                const board = ElainaRich.keyboard(data.raw_message);
+                if (board) {
+                    node.innerHTML = board;
+                    reflow();
+                }
+            } catch (_) {
+                if (alive() && node.isConnected) node.setAttribute('data-retry','');
+            } finally {
+                node.removeAttribute('aria-busy');
+                activeKeys--;
+                drainKeys();
+            }
+        }
+        if (window.IntersectionObserver) {
+            keyObserver = new IntersectionObserver(batch => {
+                for (const entry of batch) if (entry.isIntersecting) queueKeys(entry.target);
+            }, {root:scroller, rootMargin:'500px 0px'});
+        }
+
+        const template = document.createElement('template');
+        function create(html) {
+            template.innerHTML = html;
+            return template.content.firstElementChild;
+        }
+        function redraw() {
+            const updated = new Map(), parts = [], pending = [];
+            for (const m of rows) if (!m.is_self && m.user_id && m.nickname) names.set(String(m.user_id),m.nickname);
+            let previous = '';
+            for (const m of rows.concat(outbox)) {
+                const key = keyOf(m), old = entries.get(key);
+                const stamp = String(m.timestamp || '');
+                const time = dateLabel(stamp, previous);
+                previous = stamp;
+                const role = m.is_self ? group?.bot_member_role : roles.get(m.user_id)?.role || m.member_role;
+                const same = old?.message === m && old.recalled === m.recalled;
+                const node = same ? old.node : create(rowHTML(m,group,bot,role,names));
+                const label = time === old?.time ? old.label : time && create(time);
+                if (same && m.delivery && old.delivery!==m.delivery) {
+                    const status=node.querySelector('[data-delivery]');
+                    status.dataset.delivery=status.textContent=m.delivery;
+                }
+                // Keep the message and all in-flight image loads attached during role lookups.
+                if (same && old.role!==role) {
+                    const sender = node.querySelector('.ec-name');
+                    sender?.querySelector('.ec-role')?.remove();
+                    sender?.insertAdjacentHTML('afterbegin',roleBadge(role));
+                }
+                if (!same) {
+                    // Preserve manually revealed photos if a message's metadata changes.
+                    if (old && !m.recalled) {
+                        const before = old.node.querySelectorAll('[data-image-src]');
+                        node.querySelectorAll('[data-image-src]').forEach((el,i) => {
+                            if (before[i]?.dataset.imageSrc===el.dataset.imageSrc) el.replaceWith(before[i]);
+                        });
+                    }
+                    const board = node.querySelector('.ec-keyboard[data-pending]');
+                    if (board) pending.push(board);
+                }
+                if (label) parts.push(label);
+                parts.push(node);
+                updated.set(key,{key,message:m,role,recalled:m.recalled,delivery:m.delivery,node,label,time});
+            }
+            // Reconcile by message ID so polling and pagination leave existing
+            // images, selection and scrolling momentum intact.
+            for (const [key,old] of entries) {
+                const item = updated.get(key);
+                if (old.node !== item?.node) {
+                    const board = old.node.querySelector('.ec-keyboard');
+                    if (board) { keyObserver?.unobserve(board); keyQueue.delete(board); }
+                    old.node.remove();
+                }
+                if (old.label && old.label !== item?.label) old.label.remove();
+            }
+            let cursor = log.firstElementChild;
+            for (const node of parts) {
+                if (cursor === node) cursor = cursor.nextElementSibling;
+                else log.insertBefore(node,cursor);
+            }
+            entries = updated;
+            ordered = Array.from(entries.values());
+            reflow();
+            for (const board of pending) {
+                if (keyObserver) keyObserver.observe(board);
+                else queueKeys(board);
+            }
+            // Prime visible keys even in a WebView awaiting its first compositor frame.
+            const bounds = scroller.getBoundingClientRect();
+            for (const board of pending) {
+                const rect = board.getBoundingClientRect();
+                if (rect.bottom >= bounds.top-500 && rect.top <= bounds.bottom+500) queueKeys(board);
+            }
+        }
+        let botAdmin=false;
+        async function getRoles(ids) {
+            const result = await api('/api/message/group-roles',{...groupKey,user_ids:ids});
+            if (!alive()) return;
+            const members = result.members || result;
+            botAdmin=result.bot_is_admin===true;
+            if (group && !group.bot_member_role && typeof result.bot_is_admin==='boolean'
+                && (group.is_admin==null || result.bot_is_admin && !group.is_admin)) {
+                group.is_admin = result.bot_is_admin;
+                if (groupPage) ElainaGroup.render(groupPage,group,bot);
+            }
+            let changed = false;
+            for (const id of ids) {
+                const data = members[id];
+                if (roles.get(id)?.role !== data?.role) changed = true;
+                roles.set(id,data || {});
+            }
+            if (changed) redraw();
+            return botAdmin;
+        }
+        async function senderRoles(messages) {
+            const ids = [...new Set(messages.filter(m => !m.is_self && m.user_id && !roles.has(m.user_id)
+                && !pendingRoles.has(m.user_id)).map(m=>m.user_id))];
+            if (!ids.length) return;
+            ids.forEach(id=>pendingRoles.add(id));
+            try { await getRoles(ids); }
+            catch (_) { /* An older server can still display conversations. */ }
+            finally { ids.forEach(id=>pendingRoles.delete(id)); }
+        }
+        // Old stations acknowledge a send without a message ID. Match only newly
+        // arrived outgoing rows, once each, in submission order (even for repeats).
+        function reconcile(added) {
+            if (!outbox.length) return;
+            for (const m of added) {
+                if (!m.is_self || m.recalled || m.event_type) continue;
+                const text = String(m.content || '').replace(/\r\n?/g,'\n').trim();
+                const i = outbox.findIndex(local => {
+                    if (local.delivery==='发送失败') return false;
+                    if (local.message_id && m.message_id) return local.message_id===m.message_id;
+                    if (m.source && m.source!=='web_panel') return false;
+                    if (local.media) {
+                        const tag = text.match(/\[(图片|文件|视频|语音|媒体)\]/);
+                        if (!tag || (tag[1]!==local.media && tag[1]!=='媒体')) return false;
+                        return text.slice(0,tag.index).trim()===local.plain ||
+                            text.slice(tag.index+tag[0].length).trim()===local.plain;
+                    }
+                    return text===local.plain || text===local.display;
+                });
+                if (i>=0) outbox.splice(i,1);
+            }
+        }
+        function merge(messages, older, page) {
+            const incoming = messages.filter(m => !m.appid || String(m.appid) === target.appid);
+            const index = new Map(rows.map((m,i) => [keyOf(m),i]));
+            const added = incoming.filter(m => !index.has(keyOf(m)));
+            // If a whole page arrived while in the background, reset the cursor to avoid a gap.
+            const reset = !older && (!rows.length || (page.has_more && incoming.length && incoming.length === added.length));
+            let dirty = !ready || reset || added.length > 0;
+            if (!older) {
+                replyId = page.last_msg_id || '';
+                if (groupPage) ElainaGroup.renderReply(groupPage,replyId);
+                // A whole newer page must not evict the history being read.
+                gap = !!(reset && rows.length && (!stickBottom || touching));
+                if (gap) { updateJump(); return; }
+                reconcile(added);
+            }
+            if (older && stickBottom && distance()>1) readPosition();
+            if (older || reset) next = page.has_more ? page.next_cursor || '' : '';
+            if (reset) rows = incoming;
+            else {
+                for (const m of incoming) {
+                    const i = index.get(keyOf(m));
+                    if (i !== undefined && JSON.stringify(rows[i]) !== JSON.stringify(m)) {
+                        rows[i] = m;
+                        dirty = true;
+                    }
+                }
+                rows = older ? added.concat(rows) : rows.concat(added);
+            }
+            ready = true;
+            if (groupPage && !older) readUnionId(groupPage);
+            if (!dirty) return;
+            if (!older && !reset && (!stickBottom || touching)) unread += added.length;
+            loadLabel();
+            redraw();
+            if (group) senderRoles(incoming);
+            if (quote && rows.find(m=>keyOf(m)===keyOf(quote))?.recalled) setQuote(null);
+            if (touching) updateJump();
+        }
+
+        function loadLabel() {
+            earlier.hidden = ready && !next && !error && (rows.length > 0 || outbox.length > 0);
+            earlier.disabled = loading || (!error && ready && !next);
+            earlier.textContent = error ? `${error}，点击重试` : !ready ? '正在加载消息…' :
+                next ? (loading ? '正在加载…' : '查看更多消息') : (rows.length ? '没有更早的消息了' : '暂无聊天记录');
+        }
+
+        async function load(older = false) {
+            if (!alive()) return;
+            if (loading) {
+                if (!older) pendingRefresh = true;
+                return;
+            }
+            loading = true;
+            error = '';
+            loadLabel();
+            try {
+                const page = await api('/api/message/history', {...target, include_raw:false, limit:60, cursor:older ? next : ''});
+                if (!alive()) return;
+                if (!page || !Array.isArray(page.messages)) throw new Error('消息数据格式不正确');
+                merge(page.messages, older, page);
+                retryAt = 0;
+            } catch (err) {
+                if (!alive()) return;
+                if (ready && !older) {
+                    if (!retryAt) toast(err.message || '消息同步失败，稍后自动重试');
+                    retryAt = Date.now() + 15000;
+                } else {
+                    error = err.message || '消息加载失败';
+                    retryOlder = older;
+                }
+            } finally {
+                loading = false;
+                if (alive()) {
+                    loadLabel();
+                    updateInput();
+                    if (pendingRefresh) {
+                        pendingRefresh = false;
+                        load();
+                    }
+                }
+            }
+        }
+
+        function refresh() {
+            if (!document.hidden && !loading && !sending && !modal && !selecting && !error && Date.now() >= retryAt) load();
+        }
+
+        let groupPage;
+        function showAnnouncement(item) {
+            if (!item?.content) return;
+            announcement = {name:item.type === 'instruction' ? '入群须知' : '群公告', text:item.content};
+            banner.querySelector('span').textContent = announcement.name + '丨' + announcement.text;
+            if (groupPage) groupPage.querySelector('.ec-announce-summary').textContent = announcement.text;
+        }
+        async function getAnnouncement() {
+            try {
+                const data = await api('/api/message/group-announces', {...groupKey, cursor:'', limit:1});
+                const item = data.announces && data.announces[0];
+                if (!alive() || !item || !item.content) return;
+                showAnnouncement(item);
+                banner.hidden = false;
+                reflow();
+            } catch (_) { /* 群公告是可选权限。 */ }
+        }
+
+        function sheet(name, content) {
+            modal++;
+            const page = App.pushPage(`<div class="ec-shade"><div class="ec-sheet">
+                <h3>${esc(name)}</h3>${content}<button data-cancel>关闭</button></div></div>`,
+                () => { modal--; });
+            page.classList.add('ec-overlay');
+            page.onclick = e => {
+                if (e.target.matches('.ec-shade, [data-cancel]')) App.back();
+            };
+            return page;
+        }
+
+        const meta = items => `<div class="ec-meta">${items.map(([key,val]) =>
+            `<div><span>${esc(key)}</span><span>${esc(val)}</span></div>`).join('')}</div>`;
+        const present = page => page.isConnected && alive();
+        function bind(page,selector,fn) {
+            const button = page.querySelector(selector);
+            button.onclick = async () => {
+                if (button.disabled || !present(page)) return;
+                button.disabled = true;
+                try { await fn(button); }
+                catch (e) { if (alive()) toast(e.message || '操作失败'); }
+                finally { button.disabled = false; }
+            };
+        }
+        function confirmAction(action, description, perform) {
+            const page = sheet(action,`<p>${esc(description)}</p><button class="ec-primary" data-confirm>确认${esc(action)}</button>`);
+            bind(page,'[data-confirm]',async () => {
+                await perform(page);
+                if (present(page)) App.back();
+            });
+        }
+        // Fetch on demand so private records, member lists and raw messages never enter the home model.
+        async function readPage(name,kind,loadContent) {
+            const page = sheet(name,'<section class="ec-result">正在加载…</section>');
+            page.classList.add(kind);
+            const content = page.querySelector('.ec-result');
+            try {
+                const html = await loadContent();
+                if (present(page)) content.innerHTML = html;
+            } catch (e) { if (present(page)) content.textContent = e.message || '加载失败'; }
+        }
+        function userGroups(uid) {
+            readPage('所在群聊','ec-user-groups',async () => {
+                const {groups} = await api('/api/message/user-groups',{appid:target.appid,user_id:uid});
+                return groups.filter(item=>String(item.appid)===target.appid).map(item=>
+                    meta([['群名称',item.group_name || item.chat_id],['群 ID',item.chat_id],
+                        ['成员身份',roleName(item.member_role)],['最近活跃',item.last_active || '暂无记录']])).join('')
+                    || '<p>当前机器人暂无该用户的群记录</p>';
+            });
+        }
+        function canMute(uid) {
+            const member=roles.get(uid);
+            return !!(group && botAdmin && uid && group.in_group!==false && group.in_group!==0 &&
+                member?.is_bot===false && !['owner','admin'].includes(member.role));
+        }
+        function muteControls(page,uid,nickname) {
+            const box=page.querySelector('.ec-moderation');
+            box.innerHTML=`<label class="ec-field">禁言时长（分钟）
+                <input type="number" min="1" max="43200" step="1" value="30" inputmode="numeric"></label>
+                <div class="ec-mute-options"><button data-minutes="10">10 分钟</button>
+                <button data-minutes="60">1 小时</button><button data-minutes="1440">1 天</button></div>
+                <button class="ec-danger" data-mute>禁言</button>`;
+            const field=box.querySelector('input');
+            for (const button of box.querySelectorAll('[data-minutes]'))
+                button.onclick=()=>{field.value=button.dataset.minutes;};
+            bind(page,'[data-mute]',()=>{
+                const minutes=Number(field.value);
+                if (!Number.isInteger(minutes) || minutes<1 || minutes>43200) return toast('请输入 1 至 43200 的整数');
+                confirmAction('禁言',`群聊　${title}\n成员　${nickname || uid}（${uid}）\n禁言 ${minutes} 分钟，当前面板不支持提前解除。`,async confirm => {
+                    await getRoles([uid]);
+                    if (!present(confirm)) return;
+                    if (!canMute(uid)) throw new Error('当前没有权限禁言该成员');
+                    await api('/api/message/group-member/mute',{...groupKey,user_id:uid,minutes});
+                    if (!present(page)) return;
+                    box.textContent=`已禁言 ${minutes} 分钟`;
+                    toast('禁言成功');
+                });
+            });
+        }
+        async function profile(uid,nickname) {
+            const page = sheet(nickname || uid,`<div class="ec-profile-data">正在读取群身份…</div>
+                <button data-user-groups>查看所在群聊</button><div class="ec-moderation"></div>`);
+            page.classList.add('ec-profile');
+            bind(page,'[data-user-groups]',()=>userGroups(uid));
+            const fields = page.querySelector('.ec-profile-data');
+            try {
+                await getRoles([uid]);
+                if (!present(page)) return;
+                const member = roles.get(uid);
+                fields.innerHTML = meta([['用户 ID',uid],['身份',member.is_bot?'机器人':roleName(member.role)]]);
+                if (canMute(uid)) muteControls(page,uid,nickname);
+            } catch (e) { if (present(page)) fields.textContent = e.message || '无法读取成员身份'; }
+        }
+        function membersList(loadMembers) {
+            const page = sheet('群成员',`<input class="ec-member-search" type="search" placeholder="搜索昵称或用户 ID">
+                <div class="ec-members"></div><button data-more>正在加载…</button>`);
+            const list = page.querySelector('.ec-members'), search = page.querySelector('input'), more = page.querySelector('[data-more]');
+            let members, offset = 0, pass = 0;
+            async function nextPage() {
+                const step = ++pass;
+                if (!present(page)) return;
+                if (!members) members = await loadMembers();
+                if (step!==pass || !present(page)) return;
+                const q = search.value.trim().toLowerCase();
+                const matches = members.filter(m=>!q || `${m.nickname} ${m.user_id}`.toLowerCase().includes(q));
+                const chunk = matches.slice(offset,offset+50);
+                if (chunk.length) {
+                    try { await getRoles(chunk.map(m=>m.user_id)); } catch (_) { /* role lookup is optional */ }
+                }
+                if (!present(page) || step!==pass) return;
+                if (!offset) list.textContent = matches.length?'':'未找到成员';
+                list.insertAdjacentHTML('beforeend',chunk.map(m=>{
+                    const role = roles.get(m.user_id), name = m.nickname || m.user_id;
+                    return `<button data-member="${esc(m.user_id)}">${App.avatar({type:'user',chat_id:m.user_id,nickname:name},72)}
+                        <span class="grow">${esc(name)}</span><small>${esc(role?.is_bot?'机器人':roleName(role?.role))}</small></button>`;
+                }).join(''));
+                offset += chunk.length;
+                more.textContent = '查看更多成员';
+                more.hidden = offset>=matches.length;
+            }
+            list.onclick = e => {
+                const id = e.target.closest('[data-member]')?.dataset.member;
+                if (id) profile(id,members.find(m=>m.user_id===id)?.nickname);
+            };
+            let debounce;
+            search.oninput = () => {
+                clearTimeout(debounce);
+                debounce = setTimeout(() => { if (present(page)) { offset=0; nextPage().catch(e=>{ if (present(page)) toast(e.message); }); } },250);
+            };
+            bind(page,'[data-more]',async () => {
+                try { await nextPage(); } catch (e) { more.textContent='重新加载群成员'; throw e; }
+            });
+            more.click();
+        }
+        function notices() {
+            const page = sheet('群公告','<div class="ec-notices"></div><button data-more>正在加载…</button>');
+            let cursor = '';
+            bind(page,'[data-more]',async more => {
+                more.textContent = '重新加载公告';
+                const data = await api('/api/message/group-announces',{...groupKey,cursor,limit:10});
+                if (!present(page)) return;
+                const items = data.announces || [];
+                if (!cursor) showAnnouncement(items[0]);
+                page.querySelector('.ec-notices').insertAdjacentHTML('beforeend',items.map(item=>
+                    `<p>${item.type==='instruction'?'入群须知':'群公告'}\n${esc(item.content)}</p>`).join('') || (cursor?'':'暂无公告'));
+                more.hidden = !data.next_cursor || data.next_cursor===cursor;
+                more.textContent = '查看更多公告';
+                cursor = data.next_cursor;
+            });
+            page.querySelector('[data-more]').click();
+        }
+        // Some stations store the group union ID only on received QQ events.
+        // Inspect at most one event per visit, without refreshing server-side group data.
+        async function readUnionId(page) {
+            if (group.union_group_openid || page.dataset.unionChecked) return;
+            const msg = [...rows].reverse().find(m=>!m.is_self && !m.event_type && !m.recalled &&
+                (m.raw_message || (m.raw_available && m.date && m.id)));
+            if (!msg) return;
+            page.dataset.unionChecked='1';
+            try {
+                const raw=msg.raw_message || (await api('/api/message/history',{...target,date:msg.date,raw_id:msg.id})).raw_message;
+                if (!raw || !present(page) || group.union_group_openid) return;
+                const payload=typeof raw==='string'?JSON.parse(raw):raw;
+                const event=payload?.d || payload;
+                if (String(event?.group_openid || event?.group_id || '')!==target.chat_id ||
+                    typeof event.union_group_openid!=='string' || !event.union_group_openid.trim()) return;
+                group.union_group_openid=event.union_group_openid.trim();
+                ElainaGroup.render(page,group,bot);
+            } catch (_) { /* An unavailable raw event leaves the field marked 未获取. */ }
+        }
+        function groupInfo() {
+            const info = [['当前机器人',bot.name || target.appid],['AppID',target.appid],['群 ID',target.chat_id]];
+            if (group.group_name) info.push(['群名称',group.group_name]);
+            if (group.group_qq) info.push(['群号',group.group_qq]);
+            if (count()) info.push(['群成员',group.group_member_num]);
+            if (group.in_group===false || group.in_group===0) info.push(['接入状态',group.removed?'群已不存在':'已退群']);
+            else if (group.is_full_access) info.push(['群类型','全量群']);
+            return meta(info.concat(ElainaGroup.profile(group)));
+        }
+        function renderGroupSummary(page) {
+            const number = group.group_qq ? '群号：'+group.group_qq : '群 ID：'+target.chat_id;
+            page.querySelector('[data-group-card]').innerHTML = `${App.avatar(group,158)}
+                <span class="grow"><strong class="cut">${esc(title)}</strong><span class="cut">${esc(number)}</span></span>
+                ${window.icon('arrow',34,4)}`;
+            page.querySelector('[data-group-name]').hidden = !group.group_name;
+            page.querySelector('[data-group-name] .cut').textContent = group.group_name || '';
+            page.querySelector('[data-remark] .cut').textContent = group.remark || '未设置';
+            page.querySelector('[data-members] .cut').textContent = count() ? Number(group.group_member_num)+'人' : '';
+            ElainaGroup.render(page,group,bot);
+            ElainaGroup.renderReply(page,replyId);
+        }
+        function updateGroup(fields) {
+            if (!alive()) return;
+            Object.assign(group,fields);
+            title = group.remark || group.group_name || target.chat_id;
+            group.nickname = title;
+            find('.ec-title').innerHTML = heading();
+            App.groupChanged?.(target.chat_id,{...fields,nickname:title});
+            if (groupPage) renderGroupSummary(groupPage);
+        }
+        async function editRemark(detailsPage) {
+            const remarks = await api('/api/message/remarks');
+            if (!present(detailsPage)) return;
+            const current = remarks[target.chat_id];
+            const page = sheet('站点群备注',`<p class="ec-caption">备注和群号对当前站点的所有机器人生效。</p>
+                <label class="ec-field">群备注<input maxlength="128" placeholder="请输入群备注" value="${esc(current?.name || '')}"></label>
+                <label class="ec-field">群号<input inputmode="numeric" maxlength="15" placeholder="用于获取群头像" value="${esc(current?.qq || '')}"></label>
+                <button class="ec-primary" data-save>保存到站点</button>${current?'<button class="ec-danger" data-delete>删除备注和群号</button>':''}`);
+            bind(page,'[data-save]',async () => {
+                const [remark,group_qq] = [...page.querySelectorAll('input')].map(input=>input.value.trim());
+                if (!remark && !group_qq) return toast('请输入备注或群号');
+                if (group_qq && !/^\d{5,15}$/.test(group_qq)) return toast('群号应是 5 至 15 位数字');
+                await api('/api/message/remarks',{...groupKey,remark,group_qq});
+                updateGroup({remark,group_qq});
+                if (present(page)) { App.back(); toast('群备注已保存'); }
+            });
+            if (current) bind(page,'[data-delete]',()=>confirmAction('删除备注',`从当前站点移除「${title}」的群备注及群号？`,async () => {
+                await api('/api/message/remarks/delete',groupKey);
+                updateGroup({remark:'',group_qq:''});
+                if (present(page)) {
+                    page.querySelector('.ec-sheet').innerHTML = '<h3>群备注和群号已删除</h3><button data-cancel>关闭</button>';
+                }
+            }));
+        }
+        async function refreshGroup() {
+            const result = await api('/api/message/group-info/refresh',{...groupKey,allow_left:true});
+            if (!alive()) return;
+            if (result.left_group || result.removed) {
+                updateGroup({in_group:false,removed:!!result.removed});
+                toast(result.message || (result.removed?'群已不存在':'机器人已退群，保留历史资料'));
+                return;
+            }
+            updateGroup(ElainaGroup.refreshed(result));
+            if (alive()) { redraw(); toast(result.group_info && result.bot_state?'群资料已刷新':'已刷新部分群资料'); }
+        }
+        async function autoRefresh(detailsPage) {
+            const path = '/api/message/group-info/auto-refresh';
+            const data = await api(path);
+            if (!present(detailsPage)) return;
+            const page = sheet('全站群资料更新','<div class="ec-refresh"></div>');
+            const controls = page.querySelector('.ec-refresh');
+            function show(state) {
+                const status = state.running?'正在更新':state.enabled?'等待更新':state.last_completed?'已完成':state.has_history?'已暂停':'未开始';
+                controls.innerHTML = `<p class="ec-caption">此操作会更新站点内所有机器人的群资料。</p>
+                    ${meta([['任务状态',status],['进度',`${state.completed || 0} / ${state.total || 0}`],['成功',state.updated || 0],['失败',state.failed || 0]])}
+                    ${state.error?`<p>${esc(state.error)}</p>`:''}
+                    ${state.enabled?'<button data-job="pause">暂停更新</button>':
+                      state.has_history?'<button data-job="resume">继续更新</button><button data-job="restart">重新开始</button>':
+                      '<button class="ec-primary" data-job="start">开始更新</button>'}
+                    <button data-progress>刷新进度</button>`;
+                for (const option of controls.querySelectorAll('[data-job]')) {
+                    option.onclick = () => confirmAction(option.textContent,`${option.textContent}当前站点所有机器人的群资料任务？`,async () => {
+                        const action = option.dataset.job, body = {appid:target.appid,enabled:action!=='pause'};
+                        if (action==='resume' || action==='restart') body.action = action;
+                        const updated = await api(path,body);
+                        if (present(page)) show(updated);
+                    });
+                }
+                bind(page,'[data-progress]',async () => { const updated=await api(path); if (present(page)) show(updated); });
+            }
+            show(data);
+        }
+        function details() {
+            if (!group) {
+                const page = sheet(title,meta([['当前机器人',bot.name || target.appid],['AppID',target.appid],['用户 ID',target.chat_id]])+
+                    '<button data-user-groups>查看所在群聊</button><button data-nickname>刷新昵称</button>');
+                bind(page,'[data-user-groups]',()=>userGroups(target.chat_id));
+                bind(page,'[data-nickname]',async () => {
+                    const {nickname} = await api('/api/message/nickname',{appid:target.appid,user_id:target.chat_id});
+                    if (present(page) && nickname) page.querySelector('h3').textContent = find('.ec-title span').textContent = title = nickname;
+                });
+                return;
+            }
+            const arrow = window.icon('arrow',34,4);
+            modal++;
+            const page = App.pushPage(`<header class="ec-info-toolbar">
+                    <button data-cancel aria-label="返回">${icon('back')}</button><span>聊天信息</span>
+                    <button data-group-more aria-label="更多操作">${window.icon('more',47,5)}</button>
+                </header>
+                <div class="scroll ec-info-content">
+                    <button data-group-card aria-label="查看群资料"></button>
+                    <section class="ec-info-block">
+                        <button class="ec-info-row" data-members>群成员<span class="grow cut"></span>${arrow}</button>
+                        <div class="ec-member-grid" aria-label="群成员预览"></div>
+                    </section>
+                    <section class="ec-info-block">
+                        <button class="ec-info-row" data-group-name>群名称<span class="grow cut"></span>${arrow}</button>
+                        <button class="ec-info-row" data-remark>群备注<span class="grow cut"></span>${arrow}</button>
+                        <button class="ec-info-row" data-notices><span class="grow">群公告
+                            <span class="ec-announce-summary">${esc(announcement?.text)}</span></span>${arrow}</button>
+                        <button class="ec-info-row" data-manage-group>群管理<span class="grow cut">成员管理、机器人权限</span>${arrow}</button>
+                    </section>
+                    <section class="ec-info-block ec-info-values" data-group-profile>
+                        <div class="ec-info-heading">群资料<button data-group-refresh aria-label="刷新群资料">${window.icon('refresh',36)}刷新</button></div>
+                        <div data-group-ids></div>
+                    </section>
+                    <section class="ec-info-block ec-info-values">
+                        <div class="ec-info-heading">群主授权</div>
+                        <div data-group-auth></div>
+                    </section>
+                    <section class="ec-info-block ec-info-values">
+                        <div class="ec-info-heading">最近消息 ID<button data-reply-refresh aria-label="刷新消息 ID">${window.icon('refresh',36)}刷新</button></div>
+                        <div data-last-message></div>
+                    </section>
+                </div>`, () => { modal--; groupPage = null; });
+            page.classList.add('ec-group-details');
+            groupPage = page;
+            renderGroupSummary(page);
+            readUnionId(page);
+            page.addEventListener('click',async e=>{
+                const button=e.target.closest('[data-copy-id]');
+                if (!button || !present(page)) return;
+                const value=button.closest('.ec-id-line').querySelector('.ec-id-value')?.textContent;
+                if (!value) return;
+                try { await App.copyId(value); if (present(page)) toast('ID 已复制'); }
+                catch (err) { if (present(page)) toast(err.message); }
+            });
+            bind(page,'[data-group-refresh]',refreshGroup);
+            bind(page,'[data-reply-refresh]',async ()=>{
+                const data=await api('/api/message/history',{...target,limit:1,include_raw:false});
+                if (!present(page)) return;
+                replyId=data.last_msg_id || '';
+                ElainaGroup.renderReply(page,replyId);
+                toast(replyId?'消息 ID 已刷新':'暂无可用的消息 ID');
+            });
+            // The framework returns one snapshot for all members. Share it between
+            // the preview and search until this page closes, scoped to this robot.
+            let memberRequest;
+            function loadMembers() {
+                if (!memberRequest) memberRequest = api('/api/message/group-members',groupKey).then(data =>
+                    data.members.filter(m=>m.user_id && (!m.appid || String(m.appid)===target.appid))
+                        .map(m=>({user_id:String(m.user_id),nickname:m.nickname || String(m.user_id)}))
+                ).catch(error => { memberRequest = null; throw error; });
+                return memberRequest;
+            }
+            const grid = page.querySelector('.ec-member-grid');
+            loadMembers().then(members => {
+                if (!present(page)) return;
+                grid.innerHTML = members.slice(0,15).map(({user_id,nickname}) =>
+                    `<button data-preview-member="${esc(user_id)}">${App.avatar({type:'user',chat_id:user_id,nickname},87)}
+                        <span class="cut">${esc(nickname)}</span></button>`).join('');
+                grid.onclick = e => {
+                    const button = e.target.closest('[data-preview-member]');
+                    if (button) profile(button.dataset.previewMember,button.querySelector('.cut').textContent);
+                };
+            }).catch(() => { /* The member list can be retried from the row above. */ });
+            bind(page,'[data-cancel]',App.back);
+            bind(page,'[data-group-card]',()=>page.querySelector('[data-group-profile]').scrollIntoView({block:'start'}));
+            bind(page,'[data-group-name]',()=>sheet('群资料',groupInfo()));
+            bind(page,'[data-members]',()=>membersList(loadMembers));
+            bind(page,'[data-notices]',notices);
+            bind(page,'[data-remark]',()=>editRemark(page));
+            bind(page,'[data-manage-group]',()=>{
+                const manage = sheet('群管理',meta(ElainaGroup.permissions(group))+'<button data-manage-members>成员管理</button>');
+                bind(manage,'[data-manage-members]',()=>membersList(loadMembers));
+            });
+            bind(page,'[data-group-more]',()=>{
+                const menu = sheet('群资料更新','<button data-refresh>刷新当前群</button><button data-auto>全站群资料更新</button>');
+                bind(menu,'[data-refresh]',async () => { await refreshGroup(); if (present(menu)) App.back(); });
+                bind(menu,'[data-auto]',()=>autoRefresh(menu));
+            });
+        }
+
+        function showRecord(message) {
+            const record = message && ElainaRecords.parse(message.content);
+            if (!record) return;
+            modal++;
+            const page = App.pushPage(`<header class="page-title">
+                <button class="headbtn" data-act="back" aria-label="返回">${window.icon('back',48)}</button>
+                <span class="grow cut">${esc(record.title)}</span>
+                <button class="headbtn" data-record-more aria-label="更多">${window.icon('more',47)}</button>
+                </header><div class="scroll"></div>`,()=>{modal--;});
+            page.classList.add('ec-record-page');
+            const body = page.querySelector('.scroll');
+            page.addEventListener('click',chatClick);
+            page.addEventListener('error',photoError,true);
+            bind(page,'[data-record-more]',()=>{
+                const menu=sheet(record.title,`<p class="ec-caption">共 ${record.items.length} 条消息</p>
+                    <button data-origin>查看转发原文</button>`);
+                bind(menu,'[data-origin]',()=>{App.back();sheet('转发原文',`<p>${esc(message.content)}</p>`);});
+            });
+            function display(raw) {
+                if (!present(page)) return;
+                if (raw) ElainaRecords.enrich(record,raw);
+                const html=ElainaRecords.details(record,renderPhoto,names);
+                if (!body.childElementCount) { body.innerHTML=html; return; }
+                const old=body.querySelectorAll('.ec-row');
+                const anchor=[...old].find(el=>el.getBoundingClientRect().bottom>body.getBoundingClientRect().top);
+                const top=anchor?.getBoundingClientRect().top;
+                const fragment=document.createElement('template');
+                fragment.innerHTML=html;
+                const updated=fragment.content.querySelectorAll('.ec-row');
+                const idx=[...old].indexOf(anchor);
+                updated.forEach((row,i)=>{
+                    const photos=old[i].querySelectorAll('[data-image-src]');
+                    row.querySelectorAll('[data-image-src]').forEach((photo,j)=>{
+                        if (photos[j]?.dataset.imageSrc===photo.dataset.imageSrc) photo.replaceWith(photos[j]);
+                    });
+                });
+                const y=body.scrollTop;
+                body.replaceChildren(fragment.content);
+                if (idx>=0 && y>0) body.scrollTop+=updated[idx].getBoundingClientRect().top-top;
+            }
+            display(message.raw_message);
+            if (message.raw_available && !message.raw_message && message.id && message.date)
+                api('/api/message/history',{...target,date:message.date,raw_id:message.id})
+                    .then(data=>{if (data?.raw_message) display(data.raw_message);})
+                    .catch(()=>{}); // Keep the parsed text if the station no longer retains raw events.
+        }
+        function setQuote(message) {
+            quote = message;
+            const line = find('.ec-quote');
+            line.hidden = !quote;
+            const preview = quote && (window.ElainaRich?.summary(quote.content) || quote.content);
+            line.querySelector('span').textContent = quote ? `${quote.nickname || quote.user_id}　${preview || '[消息]'}` : '';
+            if (quote) input.focus();
+            reflow();
+        }
+        const validMessage=m=>!m.recalled && !m.event_type && !m.delivery &&
+            !String(m.message_id || '').startsWith('msg_auditid_');
+        const canQuote=m=>validMessage(m) && (m.message_id || m.reference_id);
+        const canRecall=m=>validMessage(m) && m.message_id &&
+            (m.is_self || (group && botAdmin && ElainaGroup.mayRecallOthers(group)));
+        function copyMessage(message) {
+            App.copyText(String(message.content)).then(()=>{if (alive()) toast('已复制');})
+                .catch(err=>{if (alive()) toast(err.message);});
+        }
+        function recall(message) {
+            const who=message.is_self?bot.name:message.nickname || message.user_id;
+            const excerpt=String(window.ElainaRich?.summary(message.content) || message.content || '[消息]').slice(0,180);
+            confirmAction('撤回',`从「${title}」撤回这条消息？\n${who || '发送者'}：${excerpt}`,async confirm=>{
+                if (!message.is_self) await getRoles(message.user_id?[message.user_id]:[]);
+                if (!present(confirm)) return;
+                const current=entries.get(keyOf(message))?.message;
+                if (!current || current.message_id!==message.message_id || !canRecall(current))
+                    throw new Error('这条消息已失效或当前没有撤回权限');
+                await api('/api/message/recall',{...target,message_id:message.message_id});
+                if (!alive()) return;
+                const row=entries.get(keyOf(message))?.message;
+                if (row) row.recalled=true;
+                if (quote && keyOf(quote)===keyOf(message)) setQuote(null);
+                redraw();
+                toast('消息已撤回');
+            });
+        }
+        function messageActions(bubble,y) {
+            if (!alive() || modal || root.hasAttribute('aria-hidden')) return false;
+            const key=bubble.closest('[data-message]')?.dataset.message;
+            const m=entries.get(key)?.message;
+            if (!m || m.recalled || m.event_type || (m.delivery && !m.content)) return false;
+            const uid=m.user_id;
+            function actions() {
+                const result={};
+                if (m.content) result.copy=()=>copyMessage(m);
+                if (canQuote(m)) result.quote=()=>setQuote(m);
+                if (canRecall(m)) result.recall=()=>recall(m);
+                if (!m.is_self && canMute(uid)) result.mute=()=>{
+                    const page=sheet('禁言成员',meta([['群聊',title],['成员',m.nickname || uid]])+'<div class="ec-moderation"></div>');
+                    muteControls(page,uid,m.nickname);
+                };
+                if (!m.delivery) result.more=()=>messageMenu(m);
+                return result;
+            }
+            modal++;
+            const update=ElainaActions.show(bubble,y,actions(),()=>{modal--;});
+            if (group && !m.is_self && uid) {
+                // Show copy and quote immediately, then update any stale roles.
+                getRoles([uid]).then(()=>update(actions())).catch(()=>{ /* Confirmations also recheck access. */ });
+            }
+            return true;
+        }
+        function messageMenu(message) {
+            const mine = message.is_self === true;
+            const name = mine ? bot.name : message.nickname || message.user_id;
+            const page = sheet(name,`<p class="ec-excerpt">${esc(message.content || '[消息]')}</p>
+                ${meta([['发送时间',message.timestamp],['消息 ID',message.message_id || '未记录']])}
+                ${message.content ? '<button data-copy>复制消息</button>' : ''}
+                ${canQuote(message) ? '<button data-quote>引用回复</button>' : ''}
+                ${!mine && message.user_id ? '<button data-person>查看发送者</button>' : ''}
+                ${message.raw_available ? '<button data-raw>查看原始记录</button>':''}
+                ${canRecall(message) ? '<button data-recall class="ec-danger">撤回消息</button>' : ''}`);
+            page.querySelector('.ec-sheet').onclick = event => {
+                const b = event.target.closest('button');
+                if (!b || b.hasAttribute('data-cancel')) return;
+                App.back();
+                if (b.hasAttribute('data-copy')) copyMessage(message);
+                if (b.hasAttribute('data-quote')) setQuote(message);
+                if (b.hasAttribute('data-person')) group ? profile(message.user_id,name) : details();
+                if (b.hasAttribute('data-raw')) readPage('原始记录','ec-raw',async () => {
+                    const data = await api('/api/message/history',{...target,date:message.date,raw_id:message.id});
+                    let raw = data.raw_message;
+                    if (!raw) return '该消息没有原始记录';
+                    try { raw = JSON.stringify(JSON.parse(raw),null,2); } catch (_) { /* Plain text. */ }
+                    return `<pre>${esc(raw)}</pre>`;
+                });
+                if (b.hasAttribute('data-recall')) recall(message);
+            };
+        }
+        function specialMessage() {
+            if (!ready || sending) return toast('请稍后再试');
+            const page = sheet('高级消息',`<p class="ec-caption">接收方　${esc(title)}</p>
+                <label class="ec-field">发送方式<select name="mode"><option value="default">自动</option>
+                    <option value="active">主动</option><option value="passive">被动回复</option></select></label>
+                <label class="ec-field">消息类型<select name="type"><option value="text">文本</option>
+                    <option value="markdown">Markdown</option><option value="ark">ARK</option><option value="card">卡片</option></select></label>
+                <label class="ec-field" hidden>模板 ID<input name="template" value="23" inputmode="numeric"></label>
+                <label class="ec-field" hidden>卡片类型<input name="card" value="tuwen"></label>
+                <textarea class="ec-message-text" rows="4" placeholder="输入消息" aria-label="消息正文"></textarea>
+                <button class="ec-primary" data-special>确认发送</button>`);
+            const type = page.querySelector('[name=type]'), mode = page.querySelector('[name=mode]');
+            const template = page.querySelector('[name=template]'), card = page.querySelector('[name=card]');
+            const text = page.querySelector('textarea');
+            text.value = input.value;
+            type.onchange = () => {
+                template.parentElement.hidden = type.value!=='ark';
+                card.parentElement.hidden = type.value!=='card';
+                text.placeholder = type.value==='ark' ? '输入 ARK kv 数组（JSON）' : type.value==='card' ? '输入卡片内容对象（JSON）' : '输入消息';
+            };
+            bind(page,'[data-special]',async () => {
+                const payload = {content:text.value.trim(),send_mode:mode.value,msg_type:type.value};
+                if (!payload.content) return toast('请输入消息内容');
+                if (payload.send_mode==='passive' && !replyId) return toast('暂无可被动回复的消息');
+                if (type.value==='ark' || type.value==='card') {
+                    let parsed;
+                    try { parsed=JSON.parse(payload.content); } catch (_) { return toast('请检查 JSON 格式'); }
+                    if (type.value==='ark') {
+                        if (!Array.isArray(parsed) || !/^[1-9]\d*$/.test(template.value)) return toast('请输入正确的模板 ID 和 kv 数组');
+                        payload.ark_template_id = template.value;
+                    } else {
+                        if (!parsed || typeof parsed!=='object' || Array.isArray(parsed) || !card.value.trim()) return toast('请输入卡片类型和内容对象');
+                        payload.card_type = card.value.trim();
+                    }
+                }
+                if (await send(null,payload) && present(page)) App.back();
+            });
+        }
+        function updateInput() {
+            const disabled = sending || !ready || !input.value.trim();
+            sendButton.disabled = disabled;
+            sendButton.textContent = sending ? '发送中' : '发送';
+        }
+        function resizeInput() {
+            input.style.height = '0';
+            input.style.height = input.scrollHeight + 'px';
+            updateInput();
+            reflow();
+        }
+        function toolsPanel(value) {
+            panel = panel === value ? '' : value;
+            extra.hidden = !panel;
+            for (const button of root.querySelectorAll('.ec-tools button')) {
+                button.setAttribute('aria-pressed', String(button.dataset.act === panel));
+            }
+            if (!panel) return;
+            input.blur();
+            extra.className = 'ec-extra' + (panel === 'plus' ? ' ec-attachments' : panel === 'faces' ? ' ec-faces' : '');
+            extra.innerHTML = panel === 'plus' ?
+                ['image','camera','audio','file'].map(k => `<button data-act="${k}">${icon(k)}${actions[k]}</button>`).join('')
+                + `<button data-act="special">${icon('announcement')}高级消息</button>` :
+                (panel === 'faces' ? faces : emoji).map(c => `<button data-act="insert">${esc(c)}</button>`).join('');
+        }
+        function syncOutgoing(attempt=0) {
+            clearTimeout(syncTimer);
+            if (!alive() || !outbox.some(m=>m.delivery==='已发送')) return;
+            load();
+            const delays = [300,700,1400,2400];
+            if (attempt<delays.length) syncTimer=setTimeout(()=>syncOutgoing(attempt+1),delays[attempt]);
+        }
+        async function send(attachment,special) {
+            if (!alive() || !ready || sending) return;
+            const draft = input.value;
+            const content = special?.content || draft.trim();
+            if (!content && !attachment) return;
+            const payload = {...target, content, msg_id:replyId, msg_type:'text',...special};
+            const reference = quote;
+            if (reference?.reference_id) payload.message_reference_id = reference.reference_id;
+            else if (reference?.message_id) payload.quote_message_id = reference.message_id;
+            if (attachment) {
+                payload.file_token = attachment.token;
+                payload.media_file_type = attachment.type;
+                payload.msg_type = 'media';
+            }
+            sending = true;
+            const media = attachment && ['','图片','视频','语音','文件'][attachment.type];
+            const preview = attachment?.type===1 ? attachment.preview : '';
+            const plain = content.replace(/\r\n?/g,'\n');
+            const tag = {ark:`[ARK:${payload.ark_template_id}] `,card:`[卡片:${payload.card_type}] `,markdown:'[Markdown] '}[payload.msg_type] || '';
+            const local = {id:'local-'+(++localId),is_self:true,delivery:'发送中',plain,media,preview,
+                content:plain+(media && !preview ? (plain?'\n':'')+'['+media+']' : ''),
+                display:tag+Array.from(plain).slice(0,200).join(''),
+                reference:reference && {author:reference.nickname,text:reference.content},
+                timestamp:new Date(Date.now()-new Date().getTimezoneOffset()*60000).toISOString().slice(0,19).replace('T',' ')};
+            // A failed attempt restores the draft. Dismiss its temporary error
+            // bubble on the next submission so it can't trail a later reply.
+            const failed = outbox.findIndex(m=>m.delivery==='发送失败');
+            if (failed>=0) outbox.splice(failed,1);
+            outbox.push(local);
+            const clearDraft = !special || draft.trim()===content;
+            if (clearDraft) input.value = '';
+            if (reference) setQuote(null);
+            toolsPanel('');
+            resizeInput();
+            loadLabel();
+            redraw();
+            bottom();
+            try {
+                const result = await api('/api/message/send',payload);
+                if (!alive()) return;
+                local.delivery = '已发送';
+                local.message_id = result?.message_id || '';
+                if (outbox.includes(local)) redraw();
+                syncOutgoing();
+                return true;
+            } catch (err) {
+                if (!alive() || !outbox.includes(local)) return;
+                local.delivery = '发送失败';
+                if (!input.value && clearDraft) {
+                    input.value = draft;
+                    if (reference && !quote) setQuote(reference);
+                    resizeInput();
+                }
+                redraw();
+                toast(err.message || '发送失败，请稍后重试');
+            } finally {
+                sending = false;
+                if (alive()) updateInput();
+            }
+        }
+        async function pick(kind) {
+            if (sending || selecting) return;
+            if (!ready) return toast('请先加载聊天记录');
+            selecting = true;
+            try {
+                const file = await App.pickMedia(kind);
+                if (!file || !alive()) return;
+                const type = mediaType(kind,file);
+                const caption = input.value.trim();
+                const name = ['','图片','视频','语音','文件'][type];
+                const confirm = sheet('发送' + name,
+                    `<p>接收方　${esc(title)}</p><p>${esc(file.name || name)}</p>${caption ? `<p>附言　${esc(caption)}</p>` : ''}
+                    <button class="ec-primary">确认发送</button>`);
+                confirm.querySelector('.ec-primary').onclick = () => {
+                    App.back();
+                    send({token:file.token, type, preview:file.preview});
+                };
+            } catch (err) {
+                if (alive()) toast(err.message || '选择附件失败');
+            } finally {
+                selecting = false;
+            }
+        }
+
+        input.addEventListener('input',resizeInput);
+        input.addEventListener('focus', () => toolsPanel(''));
+        input.addEventListener('keydown', e => {
+            if (e.key === 'Enter' && e.ctrlKey && !e.isComposing) { e.preventDefault(); send(); }
+        });
+        function chatClick(e) {
+            const button = e.target.closest('[data-act]');
+            if (!alive()) return;
+            if (!button) {
+                const key = e.target.closest('[data-message]')?.dataset.message;
+                if (!key || !e.target.closest('.face,.ec-bubble,.ec-name')) return;
+                const message = rows.find(m=>keyOf(m)===key);
+                if (!message) return;
+                if (group && e.target.closest('.face,.ec-name') && !message.is_self && message.user_id)
+                    profile(message.user_id,message.nickname);
+                else messageMenu(message);
+                return;
+            }
+            const action = button.dataset.act;
+            switch (action) {
+                case 'back': App.back(); break;
+                case 'record': showRecord(entries.get(button.closest('[data-message]').dataset.message)?.message); break;
+                case 'older': load(error ? retryOlder : !!next); break;
+                case 'latest': bottom(); if (gap) load(); break;
+                case 'command': {
+                    if (sending) break;
+                    const value = button.dataset.value;
+                    if (!value) break;
+                    if (button.closest('.ec-record-page')) App.back();
+                    toolsPanel('');
+                    input.focus({preventScroll:true});
+                    input.setRangeText(value,input.selectionStart,input.selectionEnd,'end');
+                    resizeInput();
+                    break;
+                }
+                case 'link': App.openLink(button.dataset.value).catch(e=>toast(e.message)); break;
+                case 'mention': {
+                    const id = button.dataset.value;
+                    if (group) profile(id,names.get(id));
+                    else sheet(names.get(id) || '提及的用户',meta([['用户 ID',id]]));
+                    break;
+                }
+                case 'label': {
+                    const board = button.closest('.ec-keyboard');
+                    if (board?.matches('[data-pending],[aria-busy]')) {
+                        queueKeys(board);
+                        toast('正在读取按钮');
+                    } else if (board?.hasAttribute('data-retry')) {
+                        board.removeAttribute('data-retry');
+                        board.setAttribute('data-pending','');
+                        queueKeys(board);
+                        toast('正在重新读取按钮');
+                    } else toast('该消息只记录了按钮名称');
+                    break;
+                }
+                case 'qq-only': toast(`请在 QQ 中使用${button.dataset.value}按钮`); break;
+                case 'send': send(); break;
+                case 'special': specialMessage(); break;
+                case 'unquote': setQuote(null); break;
+                case 'menu': case 'details': details(); break;
+                case 'close': banner.hidden = true; reflow(); break;
+                case 'notice':
+                    if (announcement) sheet(announcement.name, `<p>${esc(announcement.text)}</p>`);
+                    break;
+                case 'load-photo': loadPhoto(button); break;
+                case 'photo': {
+                    modal++;
+                    const preview = App.pushPage('<div class="ec-preview"><img referrerpolicy="no-referrer" alt="查看图片"></div>', () => { modal--; });
+                    preview.querySelector('img').src = button.querySelector('img').src;
+                    preview.onclick = () => App.back();
+                    break;
+                }
+                case 'plus': case 'faces': case 'emoji': toolsPanel(action); break;
+                case 'audio': {
+                    if (!ready || sending || selecting) return;
+                    const picker = sheet('语音','<button data-source="record">录制语音</button><button data-source="audio">选择音频文件</button>');
+                    for (const option of picker.querySelectorAll('[data-source]')) {
+                        option.onclick = () => { App.back(); pick(option.dataset.source); };
+                    }
+                    break;
+                }
+                case 'image': case 'camera': case 'file': pick(action); break;
+                case 'insert':
+                    input.setRangeText(button.textContent, input.selectionStart, input.selectionEnd, 'end');
+                    resizeInput();
+                    break;
+            }
+        }
+        root.addEventListener('click',chatClick);
+        releaseHold=ElainaActions.listen(log,messageActions);
+        scroller.addEventListener('click', () => { if (panel) toolsPanel(''); });
+        document.addEventListener('visibilitychange', refresh);
+        load();
+        if (group) getAnnouncement();
+        timer = setInterval(refresh, 5000);
+    };
+})();

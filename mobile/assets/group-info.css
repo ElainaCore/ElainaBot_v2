@@ -1,0 +1,83 @@
+/* Group details follow the same 873-wide design grid as the conversation. */
+.layer.ec-group-details { color:var(--ink) }
+.ec-info-toolbar {
+    display:flex; flex:none; align-items:center; justify-content:space-between;
+    height:1.1rem; font-size:0.36rem; font-weight:650; box-shadow:0 1px var(--edge);
+}
+.ec-info-toolbar button {
+    width:1.16rem; height:100%; display:flex; align-items:center; justify-content:center;
+}
+.ec-info-toolbar [data-cancel] svg { width:0.48rem; height:0.48rem; margin-right:0.20rem }
+.ec-info-content { padding:0 var(--gutter) 0.36rem }
+.ec-info-content [data-group-card] {
+    width:100%; display:flex; align-items:center; gap:0.25rem; padding:0.35rem 0.1rem;
+}
+.ec-info-content [data-group-card] .cut { display:block }
+.ec-info-content [data-group-card] strong { font-size:0.43rem; font-weight:700; line-height:1.3 }
+.ec-info-content [data-group-card] span.cut { margin-top:0.14rem; font-size:0.31rem; color:#665b71 }
+.ec-info-content button>.ico { color:#958b9e }
+.ec-info-block {
+    background:var(--glass); padding:0 0.35rem; border-radius:var(--card-radius); overflow:hidden;
+    box-shadow:var(--card-shadow),inset 0 0 0 1px var(--edge);
+}
+.ec-info-block + .ec-info-block { margin-top:0.25rem }
+.ec-info-row {
+    display:flex; align-items:center; width:100%; min-height:1.22rem;
+    padding:0.28rem 0; font-size:0.36rem; gap:0.10rem;
+}
+.ec-info-row + .ec-info-row { border-top:1px solid var(--edge) }
+.ec-info-row .cut { color:var(--muted); font-size:0.31rem; text-align:right; margin-left:0.15rem }
+.ec-announce-summary {
+    margin-top:0.13rem; display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:3;
+    overflow:hidden; overflow-wrap:anywhere; color:var(--muted); font-size:0.31rem; line-height:1.48;
+}
+.ec-announce-summary:empty, .ec-member-grid:empty { display:none }
+.ec-member-grid {
+    display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:0.28rem 0.16rem; padding:0.1rem 0 0.32rem;
+}
+.ec-member-grid button {
+    display:flex; flex-direction:column; align-items:center; min-width:0; gap:0.04rem;
+    color:#665b71; font-size:0.26rem; text-align:center;
+}
+.ec-member-grid .cut { width:100% }
+.ec-info-values { padding-bottom:0.16rem }
+[data-group-profile] { scroll-margin-top:0.18rem }
+.ec-info-heading {
+    display:flex; align-items:center; justify-content:space-between; min-height:1rem;
+    font-size:0.36rem; font-weight:700; position:relative; padding-left:0.25rem;
+}
+.ec-info-heading::before {
+    content:""; position:absolute; left:0; width:0.11rem; height:0.4rem; border-radius:0.1rem; background:#9266f4;
+}
+[data-group-profile] .ec-info-heading::before { background:#ff76a6 }
+.ec-info-values:last-child .ec-info-heading::before { background:#42a5ee }
+.ec-info-heading button, .ec-id-line button {
+    display:flex; align-items:center; justify-content:center; min-width:0.88rem;
+    min-height:0.9rem; margin-right:-0.18rem; padding:0 0.18rem; flex:none;
+}
+.ec-info-heading button { font-size:0.29rem; font-weight:400; color:var(--accent); gap:0.1rem }
+.ec-info-content .ec-info-heading button .ico { color:inherit }
+.ec-info-heading button:disabled .ico { animation:spin 0.85s linear infinite }
+.ec-id-line { display:flex; gap:0.08rem; align-items:center; padding:0.12rem 0; min-height:0.91rem }
+.ec-id-line+.ec-id-line, [data-group-ids] .ec-info-pair, .ec-info-pair.ec-status { border-top:1px solid var(--edge) }
+.ec-id-label { font-size:0.29rem; color:var(--muted) }
+.ec-id-value {
+    font:0.29rem/1.48 monospace; overflow-wrap:anywhere; word-break:break-all; margin:0.04rem 0;
+    -webkit-user-select:text; user-select:text;
+}
+.ec-id-none { color:var(--muted); font-size:0.29rem }
+.ec-id-empty { display:flex; justify-content:space-between }
+.ec-info-pair {
+    display:flex; justify-content:space-between; align-items:baseline; min-height:0.7rem;
+    gap:0.25rem; padding:0.12rem 0; font-size:0.32rem;
+}
+.ec-info-pair>span:first-child { flex:none; max-width:55%; overflow-wrap:anywhere }
+.ec-info-pair>span:last-child { color:#665b71; text-align:right; overflow-wrap:anywhere; min-width:0 }
+[data-group-ids] .ec-info-pair, .ec-info-pair.ec-status { padding:0.24rem 0 0.16rem }
+.ec-info-pair.ec-status { margin-top:0.16rem }
+.ec-access { display:inline-flex; align-items:center; color:#139663; font-size:0.3rem; white-space:nowrap }
+.ec-access::before { content:""; width:0.14rem; height:0.14rem; border-radius:50%; background:currentColor; margin-right:0.1rem }
+.ec-access.inactive { color:#9297a1 }
+.ec-access.proactive { margin-left:0.28rem; color:#c57906 }
+[data-last-message] .ec-id-line { align-items:flex-start; padding-top:0 }
+[data-last-message] .ec-id-line button { margin-top:-0.15rem }

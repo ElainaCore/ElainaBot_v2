@@ -1,0 +1,322 @@
+package cn.elaina.client;
+
+import android.annotation.SuppressLint;
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
+import android.content.Intent;
+import android.graphics.Color;
+import android.net.ConnectivityManager;
+import android.net.NetworkCapabilities;
+import android.net.Uri;
+import android.os.Bundle;
+import android.view.View;
+import android.view.WindowInsets;
+import android.webkit.CookieManager;
+import android.webkit.JavascriptInterface;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.FrameLayout;
+
+import org.json.JSONObject;
+import java.io.ByteArrayInputStream;
+import java.util.Collections;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+public final class MainActivity extends Activity {
+    static final String HOST = "appassets.androidplatform.net";
+    private final ExecutorService workers = Executors.newFixedThreadPool(5);
+    private WebView view;
+    private SiteClient client;
+    private int picking = -1;
+    private FrameLayout screen, panelArea;
+    private PanelHost panel;
+    private int panelSeq = -1;
+    private boolean paused;
+    private volatile int topInset, bottomInset;
+    private final MediaPicker.Picker picker = new MediaPicker.Picker();
+
+    @Override @SuppressLint("SetJavaScriptEnabled")
+    protected void onCreate(Bundle savedState) {
+        super.onCreate(savedState);
+        client = new SiteClient(getApplicationContext());
+        view = new WebView(this);
+        view.setBackgroundColor(0xfffff2f8);
+        view.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        view.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
+        WebSettings web = view.getSettings();
+        web.setJavaScriptEnabled(true);
+        web.setDomStorageEnabled(true);
+        web.setTextZoom(100);
+        web.setAllowFileAccess(false);
+        web.setAllowContentAccess(false);
+        web.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+        web.setJavaScriptCanOpenWindowsAutomatically(false);
+        CookieManager.getInstance().setAcceptCookie(false);
+        view.setWebViewClient(new Assets());
+        view.addJavascriptInterface(new Bridge(), "Elaina");
+        screen = new FrameLayout(this);
+        screen.addView(view,new FrameLayout.LayoutParams(-1,-1));
+        setContentView(screen);
+        view.setOnApplyWindowInsetsListener((v, bars) -> {
+            WindowInsets root = v.getRootWindowInsets();
+            if (root != null) {
+                topInset = root.getStableInsetTop();
+                bottomInset = root.getStableInsetBottom();
+            }
+            return v.onApplyWindowInsets(bars);
+        });
+        view.loadUrl("https://" + HOST + "/index.html");
+    }
+
+    static boolean imageHost(String host) {
+        return host.equals("multimedia.nt.qq.com.cn") || host.equals("qqbot.ugcimg.cn")
+                || host.matches("[A-Za-z0-9.-]+\\.(qq\\.com|qpic\\.cn|qlogo\\.cn|myqcloud\\.com|gtimg\\.cn)");
+    }
+
+    // Only bundled code can reach the native bridge. Remote content is limited to images.
+    private final class Assets extends WebViewClient {
+        private WebResourceResponse blocked() {
+            return new WebResourceResponse("text/plain","utf-8",403,"Forbidden",
+                Collections.emptyMap(),new ByteArrayInputStream(new byte[0]));
+        }
+        @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest request) {
+            return true;
+        }
+        @Override public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest request) {
+            Uri uri = request.getUrl();
+            String host = uri.getHost(), path = uri.getPath();
+            if (!"https".equals(uri.getScheme()) || host == null || path == null ||
+                !"GET".equals(request.getMethod()) || uri.getUserInfo() != null || uri.getPort() != -1) return blocked();
+            if (!HOST.equals(host)) {
+                if (!request.isForMainFrame() && imageHost(host))
+                    return null;
+                return blocked();
+            }
+            try {
+                if (path.matches("/[a-z0-9-]+\\.(html|js|css|png|svg)")) {
+                    String kind = path.substring(path.lastIndexOf('.') + 1);
+                    String mime = kind.equals("png") ? "image/png" : kind.equals("svg") ? "image/svg+xml" :
+                            kind.equals("js") ? "application/javascript" : "text/" + kind;
+                    return new WebResourceResponse(mime, kind.equals("png") ? null : "utf-8",
+                            getAssets().open(path.substring(1)));
+                }
+                if (path.matches("/sites/[A-Za-z0-9_-]+/api/media/[0-9a-fA-F]{32}\\.(jpg|jpeg|png|gif|webp)")) {
+                    int begin = path.indexOf("/api/");
+                    byte[] bytes = client.image(path.substring(7,begin), path.substring(begin));
+                    if (bytes != null) return new WebResourceResponse("image/" +
+                        path.substring(path.lastIndexOf('.') + 1).replace("jpg","jpeg"), null,
+                        200, "OK", Collections.singletonMap("Cache-Control","no-store"),new ByteArrayInputStream(bytes));
+                }
+            } catch (Exception ignored) { }
+            return blocked();
+        }
+    }
+
+    private void deliver(int seq, String result) {
+        runOnUiThread(() -> {
+            if (!isDestroyed()) view.evaluateJavascript("window.receive(" + seq + "," +
+                JSONObject.quote(result).replace("\u2028","\\u2028").replace("\u2029","\\u2029") + ")", null);
+        });
+    }
+    // Keep external pages out of the WebView that holds the app bridge.
+    private void openExternal(int seq, String args) {
+        final String failure = "{\"ok\":false,\"message\":\"该链接无法打开\"}";
+        final String done = "{\"ok\":true}";
+        try {
+            Uri uri = Uri.parse(new JSONObject(args).getString("url"));
+            deliver(seq, !paused && panel == null && LinkActivity.open(this,uri,null) ? done : failure);
+        } catch (Exception e) { deliver(seq, failure); }
+    }
+    // The local shell owns the header and bottom bar. Measure their margins
+    // in its actual CSS pixel scale, including the device's system insets.
+    private void positionPanel(JSONObject rect) throws Exception {
+        double scale = view.getWidth() / rect.getDouble("width");
+        if (!Double.isFinite(scale) || scale <= 0) throw new IllegalArgumentException();
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-1,-1);
+        lp.setMargins((int)Math.round(rect.getDouble("left")*scale),
+                      (int)Math.round(rect.getDouble("top")*scale),
+                      (int)Math.round(rect.getDouble("right")*scale),
+                      (int)Math.round(rect.getDouble("bottom")*scale));
+        if (lp.leftMargin < 0 || lp.rightMargin < 0 || lp.topMargin < 1 || lp.bottomMargin < 1)
+            throw new IllegalArgumentException();
+        panelArea.setLayoutParams(lp);
+    }
+    private void startPanel(int seq, String args) {
+        final String failure = "{\"ok\":false,\"message\":\"无法打开内嵌页面，请检查站点登录状态\"}";
+        if (panelSeq != -1 || isFinishing() || isDestroyed()) { deliver(seq,failure); return; }
+        panelSeq = seq;
+        try {
+            JSONObject params = new JSONObject(args);
+            panelArea = new FrameLayout(this);
+            positionPanel(params.getJSONObject("bounds"));
+            workers.execute(() -> {
+                try {
+                    PanelSession session = client.panel(params.getString("id"));
+                    runOnUiThread(() -> {
+                        if (panelSeq != seq || isFinishing() || isDestroyed()) return;
+                        try {
+                            screen.addView(panelArea);
+                            panel = new PanelHost(this,panelArea,session,params.optString("route"),
+                                params.optBoolean("allBots"),new PanelHost.Listener() {
+                                    @Override public void onTitle(String title) {
+                                        if (panelSeq == seq && !isDestroyed()) {
+                                            String text = JSONObject.quote(title).replace("\u2028","\\u2028").replace("\u2029","\\u2029");
+                                            view.evaluateJavascript("window.panelTitle("+seq+","+text+")",null);
+                                        }
+                                    }
+                                    @Override public void onClose(String appid) {
+                                        finishPanel(seq,"{\"ok\":true,\"data\":{\"appid\":"+JSONObject.quote(appid)+"}}");
+                                    }
+                                });
+                            if (paused) panel.pause();
+                        } catch (Exception e) {
+                            session.close();
+                            finishPanel(seq,failure);
+                        }
+                    });
+                } catch (Exception e) { runOnUiThread(() -> finishPanel(seq,failure)); }
+            });
+        } catch (Exception e) { finishPanel(seq,failure); }
+    }
+    private void removePanel() {
+        panelSeq = -1;
+        if (panel != null) panel.destroy();
+        if (panelArea != null) screen.removeView(panelArea);
+        panel = null;
+        panelArea = null;
+    }
+    private void finishPanel(int seq, String response) {
+        if (panelSeq != seq) return;
+        removePanel();
+        deliver(seq,response);
+    }
+    private void panelCommand(int seq, String action, String args) {
+        if (panelSeq != seq || panelArea == null || isFinishing() || isDestroyed()) return;
+        boolean exit = "close".equals(action) || "back".equals(action);
+        if ("resize".equals(action)) {
+            try { positionPanel(new JSONObject(args)); } catch (Exception ignored) {}
+        } else if ("dismiss".equals(action) || (panel == null && exit)) {
+            finishPanel(seq,"{\"ok\":true}");
+        } else if (panel == null) {
+            return;
+        } else if (exit) {
+            panel.requestExit("close".equals(action));
+        } else if ("refresh".equals(action)) {
+            panel.navigate(false);
+        } else if ("more".equals(action)) {
+            new AlertDialog.Builder(this).setItems(new String[]{"返回仪表盘","查看站点地址","关闭页面"},(dialog,item) -> {
+                if (panelSeq != seq || panel == null) return;
+                if (item == 0) panel.navigate(true);
+                if (item == 1) new AlertDialog.Builder(this).setTitle("站点地址").setMessage(args)
+                    .setPositiveButton("知道了",null).show();
+                if (item == 2) panel.requestExit(true);
+            }).show();
+        }
+    }
+    private final class Bridge {
+        @JavascriptInterface public void panelControl(int seq, String action, String args) {
+            runOnUiThread(() -> panelCommand(seq,action,args));
+        }
+        @JavascriptInterface public void call(int seq, String action, String args) {
+            if ("external".equals(action)) {
+                runOnUiThread(() -> openExternal(seq, args));
+            } else if ("copyId".equals(action) || "copyText".equals(action)) {
+                runOnUiThread(() -> {
+                    try {
+                        boolean id = "copyId".equals(action);
+                        String value = new JSONObject(args).getString("value");
+                        if (paused || panel != null || value.isEmpty() || value.length()>(id ? 8192 : 131072))
+                            throw new IllegalArgumentException();
+                        getSystemService(ClipboardManager.class).setPrimaryClip(
+                            ClipData.newPlainText(id ? "Elaina ID" : "Elaina 消息",value));
+                        deliver(seq,"{\"ok\":true}");
+                    } catch (Exception e) {
+                        deliver(seq,"{\"ok\":false,\"message\":\"复制失败，请尝试手动选择文字\"}");
+                    }
+                });
+            } else if ("panel".equals(action)) {
+                runOnUiThread(() -> startPanel(seq,args));
+            } else if ("pick".equals(action)) {
+                runOnUiThread(() -> {
+                    try {
+                        if (picking != -1) throw new IllegalStateException();
+                        picker.start(MainActivity.this, new JSONObject(args).getString("kind"));
+                        picking = seq;
+                    } catch (Exception e) {
+                        deliver(seq,"{\"ok\":false,\"message\":\"未找到可用的系统应用\"}");
+                    }
+                });
+            } else {
+                workers.execute(() -> {
+                    try { deliver(seq,client.call(action,args)); }
+                    catch (Exception ex) { deliver(seq,"{\"ok\":false,\"message\":\"请求未完成，请重试\"}"); }
+                });
+            }
+        }
+        @JavascriptInterface public String insets() { return topInset + "," + bottomInset; }
+        @JavascriptInterface public String network() {
+            ConnectivityManager mgr = (ConnectivityManager)getSystemService(Context.CONNECTIVITY_SERVICE);
+            NetworkCapabilities nc = mgr.getNetworkCapabilities(mgr.getActiveNetwork());
+            if (nc == null) return "";
+            if (nc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return "WiFi";
+            if (nc.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) return "移动网络";
+            if (nc.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) return "以太网";
+            return "网络";
+        }
+        @JavascriptInterface public void bars(boolean chat) {
+            runOnUiThread(() -> {
+                getWindow().setStatusBarColor(Color.parseColor(chat ? "#ffedf5" : "#fff2f8"));
+                getWindow().setNavigationBarColor(Color.parseColor(chat ? "#faf8ff" : "#f5f6ff"));
+            });
+        }
+    }
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        if (panel != null && panel.onActivityResult(request,result,data)) return;
+        super.onActivityResult(request,result,data);
+        if (request != MediaPicker.REQUEST || picking < 0) return;
+        int seq = picking;
+        workers.execute(() -> {
+            String response;
+            try {
+                JSONObject picked = picker.complete(this,result,data);
+                response = new JSONObject().put("ok",true).put("data",picked).toString();
+            } catch (Exception failure) {
+                response = "{\"ok\":false,\"message\":\"无法读取附件，请选择 10 MB 以内的文件\"}";
+            }
+            String reply = response;
+            runOnUiThread(() -> { picking = -1; deliver(seq,reply); });
+        });
+    }
+    @Override public void onBackPressed() {
+        view.evaluateJavascript("!!(window.App && App.back())", result -> {
+            if (!"true".equals(result)) moveTaskToBack(true);
+        });
+    }
+    @Override protected void onResume() {
+        super.onResume();
+        paused = false;
+        view.onResume();
+        if (panel != null) panel.resume();
+    }
+    @Override protected void onPause() {
+        paused = true;
+        if (panel != null) panel.pause();
+        view.onPause();
+        super.onPause();
+    }
+    @Override protected void onDestroy() {
+        removePanel();
+        workers.shutdownNow();
+        view.removeJavascriptInterface("Elaina");
+        screen.removeView(view);
+        view.destroy();
+        super.onDestroy();
+    }
+}

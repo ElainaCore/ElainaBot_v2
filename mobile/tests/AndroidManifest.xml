@@ -1,0 +1,17 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="cn.elaina.client.test" android:versionCode="1">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34"/>
+    <uses-permission android:name="android.permission.INTERNET"/>
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+    <application android:label="Elaina integration tests" android:testOnly="true"
+        android:allowBackup="false" android:usesCleartextTraffic="true">
+        <activity android:name="cn.elaina.client.MainActivity" android:exported="false"
+            android:theme="@android:style/Theme.Material.Light.NoActionBar"/>
+        <activity android:name="cn.elaina.client.LinkActivity" android:exported="false"
+            android:theme="@android:style/Theme.Material.Light.NoActionBar"/>
+        <activity android:name="cn.elaina.client.LinkActivity$Isolated" android:exported="false"
+            android:process=":links" android:theme="@android:style/Theme.Material.Light.NoActionBar"/>
+    </application>
+    <instrumentation android:name="cn.elaina.client.IntegrationTest"
+        android:targetPackage="cn.elaina.client.test"/>
+</manifest>

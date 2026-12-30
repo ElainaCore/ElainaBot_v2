@@ -1,0 +1,12 @@
+.platform-page .platform-pair{display:flex;gap:10px}
+.platform-pair .btn{flex:1}
+.platform-page .input{margin:16px 0 12px}
+.platform-page .sub{font-size:13px}
+.platform-page>.sub.pad{padding:3px 12px 12px}
+.platform-account p{font-size:14px;color:#554965;margin:17px 0}
+.platform-page canvas{display:block;width:min(100%,270px);height:auto;margin:8px auto}
+.platform-page textarea{resize:vertical}
+.platform-page [data-plat=authorize]{width:100%}
+.platform-page .platform-text{font-size:14px;white-space:pre-wrap;line-height:1.7}
+.platform-page .platform-text:not(:empty){margin-top:10px}
+.platform-page [data-qr]{text-align:center}

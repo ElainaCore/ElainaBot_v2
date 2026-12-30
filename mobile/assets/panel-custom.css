@@ -1,0 +1,211 @@
+/* Independent extension documents use their own event handlers and components. */
+html[data-ec-mobile] {
+  color-scheme:light!important;
+  background:radial-gradient(ellipse 95% 65vh at 10% 12vh,#fbd0e7,transparent 90%),
+    radial-gradient(ellipse 85% 70vh at 96% 62vh,#e6dcff,transparent),
+    linear-gradient(#fff2f8,#faf9ff 65vh,#f5f6ff 100vh)!important;
+  min-width:0!important; height:auto!important; overflow:auto!important;
+  -webkit-text-size-adjust:100%; -webkit-tap-highlight-color:transparent;
+}
+html[data-ec-mobile],html[data-ec-mobile] body {
+  --bg:#fbf6fc!important; --bg2:#fff!important; --bg3:#f8f4fb!important;
+  --host-bg:#fbf6fc!important; --host-bg2:#fff!important; --host-bg3:#f8f4fb!important;
+  --float:#fff!important; --card:#fff!important; --surface:#fff!important; --market-card:#fff!important;
+  --text:#302a34!important; --text2:#62586e!important; --text3:#746c80!important; --muted:#746c80!important;
+  --accent:#7950df!important; --primary:#7950df!important; --pri:#7950df!important; --host-accent:#7950df!important;
+  --accent-soft:#f0eaff!important; --accent-hover:#6742bf!important; --soft:#f0eaff!important; --lightprimary:#f0eaff!important;
+  --border:#ece5f0!important; --border-light:#f0eaf4!important; --message-line:#ece5f0!important;
+  --radius:12px!important; --radius-lg:15px!important; --shadow:none!important;
+}
+html[data-ec-mobile] body {
+  color:#302a34!important; background:transparent!important;
+  min-width:0!important; max-width:640px!important; width:100%!important;
+  height:auto!important; min-height:0!important; margin:0 auto!important;
+  box-sizing:border-box!important; padding:0 0 max(14px,env(safe-area-inset-bottom))!important;
+  font:15px/1.5 Roboto,"PingFang SC","Microsoft YaHei",sans-serif!important;
+  overflow:visible!important; overflow-wrap:anywhere; display:block!important;
+}
+[data-ec-mobile] body :is(div,section,form,article,main,header,nav,aside,label,input,textarea,select,button) {box-sizing:border-box}
+[data-ec-mobile] body :is(h1,h2,h3,h4,p,small,label) {overflow-wrap:anywhere}
+[data-ec-mobile] body h1 {font-size:18px!important; line-height:1.4!important; font-weight:700!important}
+[data-ec-mobile] body h2,[data-ec-mobile] body .card-title {font-size:16px!important; line-height:1.4!important; font-weight:700!important}
+[data-ec-mobile] body h3 {font-size:15px!important; line-height:1.4!important}
+[data-ec-mobile] body :is(img,video) {max-width:100%}
+[data-ec-mobile] body pre {max-width:100%; box-sizing:border-box; overflow:auto; font-size:13px}
+[data-ec-mobile] body :is(button,a[href],[role=button]) {touch-action:manipulation}
+[data-ec-mobile] body button {font-family:inherit!important; font-size:14px; min-height:38px; border-radius:11px}
+[data-ec-mobile] body :is(button,select,input,textarea):focus-visible {outline:2px solid #7950df; outline-offset:2px}
+[data-ec-mobile] body button:active {opacity:.68}
+[data-ec-mobile] body [hidden] {display:none!important}
+[data-ec-mobile] body :is(input:not([type=hidden],[type=checkbox],[type=radio],[type=color],[type=range],[type=file],[type=button],[type=submit]),textarea,select):not(.group-picker *, .bot-picker *) {
+  max-width:100%!important; min-width:0!important; min-height:42px!important;
+  background-color:#f8f4fb!important; color:#302a34!important; font-size:15px!important;
+  border:1px solid #ece5f0!important; border-radius:11px!important; line-height:1.45;
+}
+[data-ec-mobile] body :is(input[type=checkbox],input[type=radio],input[type=range]) {accent-color:#7950df}
+[data-ec-mobile] body textarea {width:100%!important; resize:vertical; padding:11px; min-height:96px!important}
+[data-ec-mobile] body :is(.btn,.ui-button,.v-btn,.icon-btn,button.primary) {
+  font-size:14px!important; min-height:40px!important; border-radius:12px!important; box-shadow:none!important;
+}
+[data-ec-mobile] body :is(.btn.primary,.btn.pri,.btn.btn-primary,button.primary,.v-btn.flat,.ui-button.primary) {
+  background:#7950df!important; color:white!important; border-color:#7950df!important;
+}
+[data-ec-mobile] body :is(.toolbar,.actions,.action-buttons,.header-actions,.top-actions,.head-actions,.filter-bar,
+  .filters,.form-actions,.header-right,.overview-toolbar,.bar,.btnrow,.hero-actions,.section-head,.panel-head,
+  .audit-toolbar,.audit-filters,.records-tools,.records-head,.page-head,.page-header,.topbar,.eb-header,.between,
+  .ext-actions,.chart-controls,.page-title,.summary-row,.rule-controls) {
+  flex-wrap:wrap!important; gap:9px!important; height:auto!important; min-width:0!important; max-width:100%!important;
+}
+[data-ec-mobile] body :is(.toolbar,.actions,.header-actions,.top-actions,.filters,.panel-head,.field,.topbar,.form-row,
+  .form-grid,.toggle-row,.form-actions,.inline-actions,.item-head,.inline-form,.editor-main,.header-right)>* {
+  min-width:0; max-width:100%;
+}
+[data-ec-mobile] body :is(.topbar,.page-header,.page-head,.eb-header,.workspace-heading,header.top) {
+  margin:0 0 12px!important; padding:14px!important; border-radius:16px!important;
+  box-shadow:inset 0 0 0 1px #6a4b7615!important; border:0!important; background:#ffffffcd!important; color:#302a34!important;
+}
+[data-ec-mobile] body :is(.hint,.sub,.caption,.field-note,.toggle-desc,.metric-note,.muted,.subtitle,.note) {font-size:13px; line-height:1.5}
+
+/* Move navigation into the scrolling phone layout. No fixed desktop rail. */
+html[data-ec-mobile] body :is([data-ec-layout],.app,.eb-page,.ab-app,.panel-layout,.frame,.wrap) {
+  min-width:0!important; width:100%!important; max-width:100%!important; height:auto!important;
+  min-height:0!important; margin:0!important; padding:0!important; overflow:visible!important;
+  border:0!important; box-shadow:none!important; background:transparent!important; display:block!important;
+}
+html[data-ec-mobile] body :is(.workspace,.eb-main,.ab-main,.panel-layout>main,.content,.eb-content,.ab-content,.page-wrap,.workspace-content) {
+  position:relative!important; inset:auto!important; margin:0!important; padding:0!important; overflow:visible!important;
+  min-width:0!important; max-width:100%!important; width:100%!important; min-height:0!important; height:auto!important;
+  background:transparent!important; box-shadow:none!important; border:0!important;
+}
+html[data-ec-mobile] body :is(main,.workspace,.eb-main,.ab-main,.panel-layout>main,.panel-main,.frame,.wrap),
+html[data-ec-mobile] body>.page {
+  max-width:100%!important; min-width:0!important; width:100%!important; padding:12px!important; margin:0!important;
+}
+html[data-ec-mobile] body :is(.workspace,.eb-main,.ab-main,.panel-layout>main,.panel-main) {padding:12px 13px!important}
+html[data-ec-mobile] body :is(.ab-main,.ab-content,.workspace,.topbar,.content,.app,.panel,.card,.ab-app,.eb-page,.eb-main,[data-ec-source]) {transition:none!important}
+html[data-ec-mobile] body [data-ec-source] {
+  transform:none!important; min-width:0!important; width:100%!important; max-width:100%!important;
+  min-height:0!important; height:auto!important; padding:0!important; margin:0!important;
+  overflow:visible!important; display:block!important; border:0!important; background:transparent!important;
+  position:static!important; box-shadow:none!important;
+}
+html[data-ec-mobile] body [data-ec-source] :is(.sidebar-title,.sidebar-brand,.side-header,.brand,.nav-caption,.collapse-btn,
+  [data-ec-nav-item],.nav-divider,.nav-label),[data-ec-mobile] [data-ec-layout] :is(#sidebar-toggle,.sidebar-toggle,.menu-btn,.sidebar-scrim,.eb-overlay,.scrim) {display:none!important}
+html[data-ec-mobile] body [data-ec-source] :is(nav,.eb-nav,.sidebar-footer,.side-footer) {
+  min-height:0!important; height:auto!important; border:0!important; margin:0!important; padding:0!important;
+}
+html[data-ec-mobile] body [data-ec-source] .service-state {
+  padding:9px 14px 0!important; font-size:12px!important; gap:6px!important; justify-content:flex-start!important;
+  color:#746c80!important; border:0!important; margin:0!important; display:flex!important;
+}
+html[data-ec-mobile] body [data-ec-source] .service-state span:last-child {display:inline!important}
+[data-ec-mobile] body [data-ec-tabs] {
+  color:#302a34; display:flex; align-items:flex-start; position:sticky; top:0; z-index:12;
+  box-sizing:border-box; max-width:100%; background:#fff7fc; border-radius:0 0 16px 16px;
+  box-shadow:0 2px 8px #683c7b0a;padding:5px 0;
+}
+[data-ec-mobile] [data-ec-strip] {
+  flex:1; display:flex; gap:4px; padding:0 8px; overflow:auto; min-width:0; scrollbar-width:none;
+  overscroll-behavior-x:contain; -webkit-overflow-scrolling:touch;
+}
+[data-ec-strip]::-webkit-scrollbar {display:none}
+[data-ec-open] [data-ec-strip] {flex-wrap:wrap; max-height:55vh}
+[data-ec-mobile] body [data-ec-tabs] button {
+  display:flex!important; box-sizing:border-box; flex:1 0 auto; justify-content:center; align-items:center;
+  height:40px!important; margin:0!important; padding:0 11px!important; background:transparent!important; box-shadow:none!important;
+  width:auto!important; min-width:0!important; border-radius:12px!important; border:none!important;
+  color:#62586e!important; font-size:15px!important; font-weight:400; white-space:nowrap;
+  position:relative; cursor:pointer;
+}
+[data-ec-mobile] body [data-ec-tabs] button[aria-current=true] {
+  font-weight:700; color:#683ac6!important; background:#eee7ff!important;
+}
+[data-ec-mobile] body [data-ec-tabs] button[data-ec-expand] {flex:0 0 42px; border-left:1px solid #f0eaf4!important}
+[data-ec-mobile] body [data-ec-tabs] button[data-ec-expand][hidden] {display:none!important}
+[data-ec-expand]::after {content:""; width:8px; height:8px; border-right:2px solid #786b87; border-bottom:2px solid #786b87; transform:rotate(45deg) translateY(-2px)}
+[data-ec-open] [data-ec-expand]::after {transform:rotate(225deg) translateY(-2px)}
+
+/* Single-column editors, paired metrics and readable section surfaces. */
+[data-ec-mobile] body :is(.card,.panel,.ui-card,.surface,.panel-box,.ext-card,.management-pane,.v-dialog,.settings-section,
+  .reminder-editor,.chart-panel,.item,.modal-body,.car-card,.pack-card) {
+  min-width:0!important; max-width:100%!important; width:auto; border:0!important; box-shadow:inset 0 0 0 1px #6a4b7615!important;
+  border-radius:16px!important; background:#ffffffd9!important; color:#302a34!important;
+}
+[data-ec-mobile] body :is(.v-dialog,.modal-body) {background:white!important}
+[data-ec-mobile] body :is(.card,.surface,.ui-card-content,.panel-body,.panel-box,.ext-card,.settings-section,.item) {padding:15px!important}
+[data-ec-mobile] body :is(.panel-head,.ui-card-header) {padding:14px 15px!important}
+[data-ec-mobile] body :is(.card,.panel,.surface,.ui-card,.settings-section)+:is(.card,.panel,.surface,.ui-card,.settings-section) {margin-top:12px}
+[data-ec-mobile] body :is(.form-grid,.grid,.fields,.grid-2,.grid-3,.grid-4,.grid2,.split,.layout,.management-workspace,.editor-layout,
+  .analytics-grid,.template-layout,.template-meta-grid,.reminder-editor,.schedule-fields,.cfg-grid,.config-workspace,.config-groups,
+  .content-grid,.filter-grid,.switch-grid,.welcome-layout,.page-wrap,.setgrid,.setwrap,.page-head,.rule-row,.switches) {
+  grid-template-columns:minmax(0,1fr)!important; gap:12px!important; max-width:100%!important; min-width:0!important; flex-wrap:wrap!important;
+}
+[data-ec-mobile] body :is(.form-grid,.grid,.fields,.grid-2,.grid-3,.grid-4,.grid2,.split,.layout,.management-workspace,.editor-layout,
+  .analytics-grid,.template-layout,.reminder-editor,.cfg-grid,.config-workspace,.config-groups,.content-grid,.filter-grid,.setgrid)>* {
+  min-width:0!important; max-width:100%!important; grid-column:1/-1!important;
+}
+[data-ec-mobile] body :is(.grid,.grid-2,.grid-3,.grid-4,.split,.layout,.content-grid)>:is(.card,.panel,.ui-card,.surface) {margin:0!important}
+[data-ec-mobile] body :is(.metrics,.stats,.panel-layout .summary) {
+  display:grid!important; grid-template-columns:repeat(2,minmax(0,1fr))!important; gap:10px!important; margin-bottom:12px!important;
+}
+[data-ec-mobile] body :is(.metrics,.stats,.panel-layout .summary)>* {
+  min-width:0!important; max-width:100%!important; height:auto!important; padding:13px!important;
+  background:#ffffffbe!important; color:#62586e!important; border:none!important; border-radius:16px!important;
+  box-shadow:none!important; margin:0!important; font-size:13px;
+}
+[data-ec-mobile] body :is(.metric,.stat) :is(b,.n,.num,.metric-value,.stat-value) {color:#302a34!important; font-size:23px!important; font-weight:700!important}
+[data-ec-mobile] body .panel-layout .summary>.metric {padding:12px 10px!important}
+[data-ec-mobile] body .metric caption {font-size:14px!important}
+[data-ec-mobile] body .metric :is(th,td) {font-size:12px}
+[data-ec-mobile] body :is(.metric,.field,.switch,.item-head,.stat,.actions) :is(label,small,.l,.hint,.muted,.desc,.help) {font-size:13px}
+[data-ec-mobile] body .field>label,[data-ec-mobile] body .switch>span {font-size:14px}
+[data-ec-mobile] body :is(.field,.section-head,.editor-buttons,.template-list,.form-row,.management-pane,.editor-pane,.preview-pane) {min-width:0!important; max-width:100%!important}
+[data-ec-mobile] body :is(.v-tabs,.filters,.agent-tabs,.mode-tabs,.subtabs,.toolbar,.palette) {max-width:100%!important; overflow-x:auto; scrollbar-width:none}
+[data-ec-mobile] body :is(.mode-tabs,.subtabs,.v-tabs,.agent-tabs)>button {flex-shrink:0; min-height:39px}
+[data-ec-mobile] body :is(.setting-row,.toggle-row,.switch-row,.switch-field,.rule-row,.list-row) {min-height:52px; gap:10px}
+[data-ec-mobile] body :is(.modal,.v-dialog,.template-variable-dialog,dialog) {max-width:calc(100vw - 24px)!important; max-height:90vh!important; border-radius:18px!important; overflow:auto}
+[data-ec-mobile] body :is(.table-wrap,.tbl-wrap,.logs,.console-term) {max-width:100%!important; overflow:auto}
+
+/* The original cells remain the event targets, and the original headings remain
+   accessible to a screen reader. */
+html[data-ec-mobile] body table:is([data-ec-cards],[data-ec-scroll]) {
+  width:100%!important; max-width:100%!important; min-width:0!important; display:block!important;
+  border:0!important; margin:0; padding:0; box-sizing:border-box;
+}
+[data-ec-scroll] {overflow:auto}
+[data-ec-cards] :is([data-ec-head],thead) {position:absolute!important; width:1px!important; height:1px!important; clip-path:inset(100%); overflow:hidden!important}
+[data-ec-cards] tbody {display:grid!important; grid-template-columns:minmax(0,1fr)!important; gap:10px}
+html[data-ec-mobile] body [data-ec-cards] tr:not([data-ec-head],[hidden]) {
+  display:block; min-width:0!important; border:1px solid #ece5f0!important; background:white!important;
+  border-radius:14px!important; padding:6px 13px!important; color:#302a34!important;
+}
+html[data-ec-mobile] body [data-ec-label] {
+  width:auto!important; min-width:0!important; max-width:none!important; display:flex;
+  align-items:center; flex-wrap:wrap; gap:6px; min-height:42px!important; height:auto!important;
+  box-sizing:border-box!important; text-align:left!important; border:0!important; padding:7px 0!important;
+  white-space:normal!important; overflow-wrap:anywhere; font-size:14px!important; line-height:1.5!important;
+}
+[data-ec-label]:not([data-ec-label=""])::before {content:attr(data-ec-label); color:#746c80; font-size:13px; flex:0 0 30%}
+[data-ec-label]:not([data-ec-controls],[data-ec-label=""],[hidden]) {display:grid!important;grid-template-columns:30% minmax(0,1fr)}
+[data-ec-label]:not([data-ec-controls])>:not(:first-child) {grid-column:2}
+[data-ec-label]>* {max-width:100%}
+
+/* Preserve absolute node positions and scrolling in the workflow editor. */
+[data-ec-flow] .side,[data-ec-flow] .main {width:100%!important; min-width:0!important; min-height:0!important; border:0!important; border-radius:15px; overflow:hidden}
+[data-ec-flow] .side {height:auto!important; margin-bottom:12px}
+[data-ec-flow] .wf-list {max-height:26vh; flex:auto!important}
+[data-ec-flow] .main {height:78vh!important}
+[data-ec-flow] .canvas-wrap {min-height:290px!important; width:100%!important}
+[data-ec-flow] .canvas .nh {touch-action:none}
+[data-ec-flow] .canvas .port::after {content:""; position:absolute; inset:-8px}
+[data-ec-flow] .modal-body {flex-direction:column; overflow:auto!important}
+[data-ec-flow] .dsel {width:auto!important; max-height:42vh}
+[data-ec-flow] .topbar {overflow:auto; max-height:32vh}
+[data-ec-mobile] body>.topbar,[data-ec-mobile] body>header {margin:10px 12px 0!important}
+[data-ec-mobile] body>.topbar .nav,[data-ec-mobile] body>header nav {display:flex; max-width:100%; overflow-x:auto; min-width:0}
+[data-ec-mobile] body>.topbar .nav button,[data-ec-mobile] body>header nav button {flex-shrink:0}
+[data-ec-mobile] body>h1,[data-ec-mobile] body>h2 {margin:13px 13px 0; padding:17px 16px 8px; background:#fff; border-radius:15px 15px 0 0}
+[data-ec-mobile] body>p {margin:0 13px; padding:5px 16px 17px; background:#fff; color:#62586e; border-radius:0 0 15px 15px}
+@media(max-width:359px) {
+  [data-ec-mobile] body .panel-layout .summary {grid-template-columns:minmax(0,1fr)!important}
+}

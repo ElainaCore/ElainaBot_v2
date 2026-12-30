@@ -1,0 +1,29 @@
+/* The detail sheet remains selectable. Only chat bubbles own the hold gesture. */
+.ec-log .ec-bubble, .ec-log .ec-record-card, .ec-log .ec-bubble * {
+    -webkit-user-select:none; user-select:none; -webkit-touch-callout:none; -webkit-user-drag:none;
+}
+.ec-log .ec-selected { box-shadow:inset 0 0 0 10rem #8e59f324 }
+.ec-selected .ec-photo img { filter:brightness(.82) }
+/* Keep WebView from flattening the fixed chrome into the popup's drawing layer. */
+.ec-holding .ec-toolbar, .ec-holding .ec-todo { transform:translateZ(0) }
+.layer.ec-action-layer { background:transparent; touch-action:none; z-index:2; display:block; contain:strict }
+.ec-action-menu {
+    position:absolute; top:0; left:0; display:flex; padding:0.08rem 0.14rem; max-width:calc(100% - 20px);
+    --menu-color:#453c53;
+    color:#fff; background:var(--menu-color); border-radius:var(--card-radius); box-shadow:0 0.09rem 0.3rem #34204630;
+}
+.ec-action-menu::before {
+    content:""; position:absolute; left:var(--tip); top:1px; transform:translate(-50%,-100%);
+    border:0.13rem solid transparent; border-top:0; border-bottom:0.16rem solid var(--menu-color);
+}
+.ec-action-menu.ec-above::before { top:auto; bottom:1px; transform:translate(-50%,100%) rotate(180deg) }
+.ec-action-menu button {
+    width:1.34rem; min-height:1.28rem; display:flex; flex-direction:column; gap:0.14rem;
+    align-items:center; justify-content:center; border-radius:0.17rem;
+    font-size:0.29rem; line-height:1.1; font-weight:400;
+}
+.ec-action-menu button:active { background:#ffffff21; opacity:1 }
+.ec-action-menu svg { width:0.43rem; height:0.43rem; fill:currentColor; color:#efe4ff }
+.ec-action-menu [data-action=recall] svg, .ec-action-menu [data-action=mute] svg { color:#ffc7df }
+.ec-mute-options { display:flex; gap:0.14rem }
+.ec-mute-options button { font-size:0.3rem; padding:0.19rem 0; color:var(--accent) }
