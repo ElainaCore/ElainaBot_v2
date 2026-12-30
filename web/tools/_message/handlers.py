@@ -562,6 +562,8 @@ async def handle_send_message(request: web.Request):
         err_msg = data.get('message', '发送失败') if isinstance(data, dict) else str(data)
         return web.json_response({'success': False, 'message': err_msg})
 
+    except web.HTTPRequestEntityTooLarge:
+        return web.json_response({'success': False, 'message': '消息数据过大，单个附件不能超过 20 MB'}, status=413)
     except Exception as e:
         traceback.print_exc()
         return web.json_response({'success': False, 'message': str(e)}, status=500)

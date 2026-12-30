@@ -103,11 +103,11 @@ async def _send_media_bytes(sender, file_bytes, *, file_type=1, file_name='', co
     if not file_bytes:
         return False, {'message': '文件数据为空'}, {}
     upload_ep, _ = _media_endpoints(group_id, user_id)
-    if file_type == 1 and len(file_bytes) > media.CHUNK_THRESHOLD:
-        # 大截图也只取普通媒体的 file_info，不依赖图床模块。
+    if len(file_bytes) > media.CHUNK_THRESHOLD:
+        # 所有大附件都走框架的分片上传，避免将整份文件编码为 Base64。
         file_info = await media.upload_media_bytes(sender, bytes(file_bytes), file_type, upload_ep, file_name=file_name)
         if not file_info:
-            return False, {'message': '图片分片上传失败'}, {}
+            return False, {'message': '附件分片上传失败'}, {}
     else:
         upload_payload = {
             'srv_send_msg': False,
