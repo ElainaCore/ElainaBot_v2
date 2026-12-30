@@ -76,6 +76,7 @@
     home.setAttribute('aria-hidden',String(!!stack.length));
   }
   function pushPage(html,close) {
+    resetChatSwipe();
     closeDialogSwipe();
     $('#toast').hidden = true;
     document.activeElement?.blur();
@@ -89,6 +90,7 @@
     return el;
   }
   function pop() {
+    resetChatSwipe();
     const last = stack.pop();
     if (!last) return;
     last.el.remove();
@@ -114,6 +116,95 @@
     }
     return true;
   }
+  // Slide the whole chat layer over the mounted home page, preserving its scroll position.
+  let swipe;
+  function resetChatSwipe() {
+    const s = swipe;
+    swipe = null;
+    if (!s?.shade) return;
+    clearTimeout(s.timer);
+    s.layer.removeEventListener('transitionend',s.finish);
+    s.shade.remove();
+    s.shell.classList.remove('chat-sliding','chat-settling');
+    s.layer.style.transform = home.style.transform = '';
+    if (s.layer.hasPointerCapture(s.id)) s.layer.releasePointerCapture(s.id);
+  }
+  function slideChat(s,x) {
+    const offset = Math.max(0,Math.min(s.width,x));
+    s.layer.style.transform = `translate3d(${offset}px,0,0)`;
+    home.style.transform = `translate3d(${(offset-s.width)*.20}px,0,0)`;
+    s.shade.style.opacity = String(.16*(1-offset/s.width));
+  }
+  function settleChat(close) {
+    const s = swipe;
+    if (!s?.shade) return resetChatSwipe();
+    if (s.finish) return;
+    s.finish = event => {
+      if (swipe!==s || (event && (event.target!==s.layer || event.propertyName!=='transform'))) return;
+      resetChatSwipe();
+      if (close && pages.lastElementChild===s.layer) {
+        back(); // Normal chat cleanup, read marker and list refresh.
+        clearPages(); // A search or notification list may be underneath the chat.
+      }
+    };
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) return s.finish();
+    // Flush the last drag position even if the flick began and ended in one frame.
+    s.layer.getBoundingClientRect();
+    s.shell.classList.add('chat-settling');
+    slideChat(s,close ? s.width : 0);
+    s.layer.addEventListener('transitionend',s.finish);
+    s.timer = setTimeout(s.finish,270); // WebView may skip the final transition event.
+  }
+  document.addEventListener('pointerdown',e => {
+    if (swipe) {
+      if (swipe.id!==e.pointerId) settleChat(false);
+      return;
+    }
+    // Some Android WebViews report an empty pointer type for touchscreen input.
+    if (!e.isPrimary || e.button!==0 || (e.pointerType && e.pointerType!=='touch')) return;
+    const layer = e.target.closest('.ec-chat')?.parentElement;
+    if (!layer || layer!==pages.lastElementChild || e.target.closest('.ec-compose,pre,.ec-table,.ec-tex-math')) return;
+    swipe = {id:e.pointerId,layer,shell:pages.parentElement,x:e.clientX,y:e.clientY,
+      start:e.timeStamp,last:e.timeStamp,dx:0,speed:0};
+  },true);
+  pages.addEventListener('pointermove',e => {
+    const s = swipe;
+    if (!s || s.finish || s.id!==e.pointerId) return;
+    const dx = e.clientX-s.x, dy = e.clientY-s.y;
+    if (!s.shade) {
+      if (Math.hypot(dx,dy)<12) return;
+      // Lock the first direction. Scrolling or a long press cannot turn into a back swipe.
+      if (dx<Math.abs(dy)*1.35 || e.timeStamp-s.start>440) return resetChatSwipe();
+      s.width = s.layer.offsetWidth;
+      s.shade = document.createElement('div');
+      s.shade.className = 'chat-shade';
+      s.shell.append(s.shade);
+      s.shell.classList.add('chat-sliding');
+      if (e.isTrusted) s.layer.setPointerCapture(s.id);
+    }
+    const elapsed = e.timeStamp-s.last;
+    if (elapsed>0) s.speed = (dx-s.dx)/elapsed;
+    s.dx = dx;
+    s.last = e.timeStamp;
+    slideChat(s,dx);
+  },{passive:true});
+  pages.addEventListener('pointerup',e => {
+    const s = swipe;
+    if (!s || s.finish || s.id!==e.pointerId) return;
+    if (!s.shade) return resetChatSwipe();
+    const speed = e.timeStamp-s.last<100 ? s.speed : 0;
+    settleChat(speed>-.5 && (s.dx>=s.width/3 || (s.dx>=48 && speed>.7)));
+  });
+  pages.addEventListener('pointercancel',e => {
+    if (swipe?.id===e.pointerId) settleChat(false);
+  });
+  pages.addEventListener('click',e => {
+    if (swipe?.shade) { e.preventDefault(); e.stopPropagation(); }
+  },true);
+  window.addEventListener('blur',resetChatSwipe);
+  window.addEventListener('resize',resetChatSwipe);
+  document.addEventListener('visibilitychange',resetChatSwipe);
+
   function sheet(title, choices) {
     const el = pushPage(`<div class="sheet"><div class="sheet-title">${esc(title)}</div>
       ${choices.map(([name,,style=''],i) => `<button data-option="${i}" class="${style}">${esc(name)}</button>`).join('')}

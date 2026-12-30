@@ -4,6 +4,18 @@
     background:#f0f0f2; color:#19191b; font-size:0.36rem;
 }
 .ec-chat [hidden], .ec-sheet [hidden] { display:none !important }
+/* The WebView owns vertical scrolling. Nested tables and code keep their own horizontal scroll. */
+.ec-toolbar, .ec-todo, .ec-scroll { touch-action:pan-y pinch-zoom }
+.chat-sliding #home { --sky:#eff3ff; pointer-events:none; will-change:transform }
+.chat-sliding #pages > .layer:not(:last-child) { visibility:hidden }
+.chat-sliding #pages > .layer:last-child {
+    box-shadow:-4px 0 18px #15233a26; will-change:transform;
+}
+.chat-shade { position:absolute; inset:0; z-index:1; background:#172236; will-change:opacity }
+.chat-settling #home, .chat-settling #pages > .layer:last-child {
+    transition:transform 220ms cubic-bezier(.2,.75,.2,1); pointer-events:none;
+}
+.chat-settling .chat-shade { transition:opacity 220ms cubic-bezier(.2,.75,.2,1) }
 .ec-chat button, .ec-overlay button { cursor:pointer; user-select:none; text-align:center }
 .ec-chat button:active, .ec-overlay button:active { opacity:.6 }
 .ec-chat button:disabled { cursor:default; opacity:1 }

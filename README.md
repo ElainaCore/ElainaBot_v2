@@ -12,6 +12,8 @@
 
 在消息列表左滑会话可置顶或取消置顶。聊天时长按头像可提及对方，长按消息可复制、引用或查看详情。
 
+在群聊或私聊的消息区域向右滑动，聊天页会跟随手指移动。滑过约三分之一屏或快速右甩即可回到主界面，短距离慢拖后松手会回弹。
+
 ## 构建 APK
 
 在 Windows 上安装 JDK 17、Android SDK Platform 34 和 Build Tools 34.0.0，设置 `JAVA_HOME` 和 `ANDROID_HOME`。切到 `mobile` 分支，在仓库根目录用 PowerShell 构建。

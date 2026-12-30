@@ -1116,6 +1116,29 @@ final class WebViewSmoke {
         feed("冷曦Elaina");
     }
 
+    private void checkPrivateSwipe() throws Exception {
+        click("#feed .msg-search");
+        click(".search-page .contact-main[data-key='user.U1000010']");
+        expect("Private conversation above search", "document.querySelector('.ec-log .ec-bubble')");
+        eval("window.chatPointer=(type,x,y,selector='.ec-scroll',primary=true)=>document.querySelector(selector)"
+                + ".dispatchEvent(new PointerEvent(type,{pointerType:'touch',pointerId:primary?31:32,isPrimary:primary,"
+                + "button:0,bubbles:true,clientX:x,clientY:y}))");
+        for (String gesture : new String[]{
+                "chatPointer('pointerdown',70,150);chatPointer('pointermove',62,210);chatPointer('pointermove',280,230)",
+                "chatPointer('pointerdown',210,150);chatPointer('pointermove',20,145)",
+                "chatPointer('pointerdown',40,200,'.ec-draft');chatPointer('pointermove',230,200,'.ec-draft')"}) {
+            eval(gesture+";chatPointer('pointerup',240,210)");
+            expect("Vertical scrolling, left drags and editing stay in chat",
+                    "document.querySelector('.ec-chat') && !document.querySelector('.chat-sliding')");
+        }
+        eval("chatPointer('pointerdown',30,200);chatPointer('pointermove',245,201);"
+                + "chatPointer('pointerdown',290,200,'.ec-scroll',false);chatPointer('pointerup',245,201)");
+        expect("A second finger cancels the swipe","!document.querySelector('.chat-sliding') && document.querySelector('.ec-chat')");
+        eval("chatPointer('pointerdown',50,200);chatPointer('pointermove',260,201);chatPointer('pointerup',260,201)");
+        expect("Swipe bypasses search and restores the home page","!document.querySelector('#pages .layer,.chat-shade')"
+                + " && document.querySelector('#feed .dialog-row') && !document.querySelector('#home').style.transform");
+    }
+
     private void checkBotMentions(boolean screenshots) throws Exception {
         String chat = "#feed .dialog-row[data-key='group.G1000016']";
         expect("Group preview uses the active bot name", "document.querySelector("+JSONObject.quote(chat)+")?.textContent.includes('@冷曦Elaina 查询积分')");
@@ -1365,6 +1388,7 @@ final class WebViewSmoke {
             checkRecords(screenshots);
             checkLatex(screenshots);
             checkBotMentions(screenshots);
+            checkPrivateSwipe();
             checkMessageActions(screenshots);
             expect("Search leads directly to conversations without helper, host row or verification icons",
                     "document.querySelector('#feed .msg-search + .dialog-swipe > .dialog-row[data-do=chat]') && "

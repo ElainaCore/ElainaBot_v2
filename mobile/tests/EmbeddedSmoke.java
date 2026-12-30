@@ -421,6 +421,54 @@ final class EmbeddedSmoke {
                 +"return !document.querySelector('#pages .layer') && r.right<=document.documentElement.clientWidth+1"
                 +" && r.width>=48 && b===document.elementFromPoint(r.left+r.width/2,r.top+r.height/2)})()");
     }
+    private void dragChat(float distance, int end, boolean screenshot) throws Exception {
+        Thread.sleep(150);
+        JSONArray point = new JSONArray(eval(shell,"(()=>{const r=document.querySelector('.ec-scroll').getBoundingClientRect();"
+                +"return [(r.left+r.width*.16)*devicePixelRatio,(r.top+r.height*.59)*devicePixelRatio,r.width*devicePixelRatio]})()"));
+        long down = SystemClock.uptimeMillis();
+        for (int i=0;i<=9;i++) {
+            int action = i==0 ? MotionEvent.ACTION_DOWN : i==9 ? end : MotionEvent.ACTION_MOVE;
+            float x = (float)(point.getDouble(0)+point.getDouble(2)*distance*Math.min(i,8)/8);
+            ui(() -> {
+                MotionEvent event = MotionEvent.obtain(down,SystemClock.uptimeMillis(),action,x,(float)point.getDouble(1),0);
+                event.setSource(android.view.InputDevice.SOURCE_TOUCHSCREEN);
+                try { root.dispatchTouchEvent(event); } finally { event.recycle(); }
+                return null;
+            });
+            Thread.sleep(26);
+            if (i==8) {
+                expect(shell,"Chat tracks the finger and exposes the real list",
+                        "(()=>{const r=document.querySelector('.ec-chat').getBoundingClientRect(),"
+                        +"h=document.querySelector('#home').getBoundingClientRect();"
+                        +"return Math.abs(r.left/r.width-"+distance+")<.05 && h.left<0 && h.left>-.22*h.width"
+                        +" && document.querySelector('.chat-shade') && !document.querySelector('.ec-action-menu')})()");
+                if (screenshot) capture("chat-swipe");
+                Thread.sleep(120);
+            }
+        }
+    }
+
+    private void swipeBackFromChat(boolean screenshots) throws Exception {
+        eval(shell,"{const feed=document.querySelector('#feed');feed.scrollTop=48;window.beforeSwipe=feed.scrollTop}");
+        click(shell,"#feed .dialog-row[data-key='group.G1000010']");
+        expect(shell,"Swipe test chat is ready","document.querySelector('.ec-log .ec-bubble')");
+        eval(shell,"document.querySelector('.ec-draft').textContent='草稿保留'");
+        String restored = "!document.querySelector('.chat-shade,.ec-sheet,.ec-action-layer')"
+                +" && document.querySelector('.ec-draft')?.textContent==='草稿保留'"
+                +" && Math.abs(document.querySelector('.ec-chat').getBoundingClientRect().left)<1"
+                +" && !document.querySelector('#home').style.transform";
+        dragChat(.18f,MotionEvent.ACTION_UP,false);
+        expect(shell,"Short swipe rebounds without opening a message",restored);
+        dragChat(.54f,MotionEvent.ACTION_CANCEL,false);
+        expect(shell,"Cancelled swipe keeps the conversation and draft",restored);
+        dragChat(.56f,MotionEvent.ACTION_UP,screenshots);
+        expect(shell,"Completed chat swipe returns to the same scroll position",
+                "!document.querySelector('#pages .layer,.chat-shade,.chat-sliding') && !document.body.classList.contains('talking')"
+                +" && document.querySelector('#home').getAttribute('aria-hidden')==='false' && !document.querySelector('#home').style.transform"
+                +" && Math.abs(document.querySelector('#feed').scrollTop-beforeSwipe)<1");
+        eval(shell,"document.querySelector('#feed').scrollTop=0");
+    }
+
     private void pinDialogs(boolean screenshots) throws Exception {
         String first = "document.querySelector('#feed .dialog-row').dataset.key";
         swipeDialog("group.G1000012");
@@ -718,6 +766,7 @@ final class EmbeddedSmoke {
             runner.runOnMainSync(activity::onBackPressed);
             expect(shell,"Dismiss picker without switching", "!document.querySelector('#pages .layer') && App.bot.appid==='100001'");
             pinDialogs(screenshots);
+            swipeBackFromChat(screenshots);
             statistics(screenshots);
             click(shell,".nav [data-idx='2']");
             click(shell,".shortcuts [data-do=notices]");
