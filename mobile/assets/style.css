@@ -19,6 +19,8 @@ body.talking{--sky:#f1f1f1}
 #home,.layer{position:absolute;inset:0;display:flex;flex-direction:column;overflow:hidden;background:var(--sky)}
 .layer{background:#f4f5f9;z-index:2}
 .layer:not(:last-child){pointer-events:none}
+.layer.departing,.layer.departing *{pointer-events:none!important}
+#shell:not(.swipe-closing) #home[aria-hidden=true]{pointer-events:none}
 #toast{position:absolute;left:50%;bottom:18%;max-width:88%;width:max-content;transform:translateX(-50%);padding:0.22rem 0.38rem;border-radius:0.25rem;color:white;font-size:0.3rem;text-align:center;background:rgba(20,24,30,.88);z-index:9999;pointer-events:none;overflow-wrap:anywhere}
 .scroll{flex:1;min-height:0;overflow-x:hidden;overflow-y:auto;overscroll-behavior-y:contain}
 .centered{display:flex;align-items:center;justify-content:center}
@@ -110,11 +112,12 @@ body.talking{--sky:#f1f1f1}
 .contact-pages{min-height:100%;border-radius:0.38rem;background:white}
 .contact-controls{position:sticky;top:0;z-index:1;background:white;border-radius:0.38rem 0.38rem 0 0}
 .pinned .contact-controls{box-shadow:0 0.06rem 0.15rem #2439560b}
-.tabline{height:1.15rem;display:flex;align-items:stretch;border-bottom:1px solid #eef0f5}
+.tabline{position:relative;height:1.15rem;display:flex;align-items:stretch;border-bottom:1px solid #eef0f5}
 .tabline button{position:relative;flex:1;text-align:center;font-size:0.34rem;white-space:nowrap;color:#1c1c1d}
-.tabline button.selected{font-weight:700}
-.tabline button.selected::after{content:"";position:absolute;bottom:0;left:50%;transform:translateX(-50%);background:var(--blue);border-radius:0.08rem;height:0.06rem;width:0.69rem}
-.tabline button:first-child.selected::after{width:1.03rem}
+.tabline button.selected{font-weight:700;color:#007bd4}
+.tabline i{position:absolute;bottom:0;left:0;width:25%;transform:translateX(calc(var(--tab)*100%));pointer-events:none}
+.tabline i::after{content:"";display:block;margin:auto;background:var(--blue);border-radius:0.08rem;height:0.06rem;width:0.69rem}
+.tabline button:first-child.selected~i::after{transform:scaleX(1.49)}
 .contact-pager{display:flex;align-items:center;white-space:nowrap;color:#788399;font-size:0.27rem;height:0.95rem;padding:0 0.08rem 0 0.32rem;font-variant-numeric:tabular-nums;border-bottom:1px solid #f1f4f8}
 .contact-pager button{flex:none;height:100%;width:0.96rem;display:grid;place-items:center;color:#008aed}
 .contact-pager button .ico{box-sizing:content-box;padding:0.17rem;border-radius:50%;background:#e8f5ff}
@@ -181,8 +184,15 @@ body.talking{--sky:#f1f1f1}
 .bot-picker .setting .sub{color:#78879a;font-size:0.28rem}
 .bot-picker .setting .active{color:#fff;background:var(--blue);border-radius:50%;padding:0.06rem}
 .bot-picker .active .ico{transform:scale(.78)}
-.sheet{width:100%;max-height:84%;padding-bottom:max(0.16rem,var(--bottom));background:#f2f3f7;border-radius:0.36rem 0.36rem 0 0;overflow:auto;animation:rise .18s ease-out}
+.sheet{width:100%;max-height:84%;padding-bottom:max(0.16rem,var(--bottom));background:#f2f3f7;border-radius:0.36rem 0.36rem 0 0;overflow:auto}
 @keyframes rise{from{transform:translateY(0.8rem);opacity:.76}}
+@media (prefers-reduced-motion:no-preference){
+  .tabline i,.tabline i::after{transition:transform .24s cubic-bezier(.2,.78,.2,1)}
+  .tabline button{transition:color .16s}
+  #toast:not([hidden]),#embedded-panel .panel-bar,#embedded-panel .panel-slot{animation:appear .15s ease-out}
+  .ec-extra:not([hidden]){animation:rise .18s ease-out}
+}
+@keyframes appear{from{opacity:0}}
 .sheet-title{font-size:0.28rem;padding:0.28rem 0.45rem;background:#fff;text-align:center;color:#868c98;overflow-wrap:anywhere}
 .sheet button,.sheet .field{width:100%;display:flex;align-items:center;justify-content:center;gap:0.2rem;background:white;min-height:1.12rem;padding:0.17rem 0.35rem;border-top:1px solid #eee;text-align:center}
 .sheet button:last-child{margin-top:0.16rem}

@@ -36,7 +36,7 @@
     display:flex; flex-direction:column; align-items:center; min-width:0; gap:0.04rem;
     color:#727278; font-size:0.26rem; text-align:center;
 }
-.ec-member-grid .cut { width:100% }
+.ec-grid-name { display:flex; align-items:center; gap:0.05rem; max-width:100% }
 .ec-info-values { padding-bottom:0.16rem }
 [data-group-profile] { scroll-margin-top:0.18rem }
 .ec-info-heading {

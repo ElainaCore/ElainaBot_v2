@@ -3,6 +3,16 @@
 // Chats use typed JSON. The searchable directory also contains raw data.db rows.
 window.ElainaGroup = (() => {
     const {esc} = App;
+    function roleBadge(role) {
+        if (role==='owner') return '<b class="ec-role owner">群主</b>';
+        if (role==='admin') return '<b class="ec-role admin">管理员</b>';
+        return '';
+    }
+    const botBadge = `<svg class="ec-bot-badge" viewBox="0 0 36 40" role="img" aria-label="机器人" focusable="false">
+        <circle cx="18" cy="4.5" r="4.4" fill="currentColor"/>
+        <path d="M18 7v5M2 28a16 16 0 0 1 32 0v3a7 7 0 0 1-7 7H9a7 7 0 0 1-7-7Z M13.3 21v4m9.4-4v4"
+            fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round"/>
+    </svg>`;
     const ids = [['chat_id','群 ID'],['union_group_openid','群互联统一 ID'],
         ['owner_openid','群主 ID'],['owner_union_openid','群主互联统一 ID']];
     const permissionNames = new Map([['remove_member','移除成员'],['recall_others_message','撤回他人消息'],
@@ -102,5 +112,5 @@ window.ElainaGroup = (() => {
         return flag(group.in_group)!==false && !list(group.admin_permissions)
             .some(p=>p?.permission==='recall_others_message' && flag(p.group_authorized)===false);
     }
-    return {profile,permissions,avatarStatus,render,renderReply,refreshed,mayRecallOthers};
+    return {profile,permissions,avatarStatus,roleBadge,botBadge,render,renderReply,refreshed,mayRecallOthers};
 })();

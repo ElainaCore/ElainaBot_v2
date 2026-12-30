@@ -93,4 +93,5 @@
 }
 @media (prefers-reduced-motion:reduce) {
     #shell .nav button { transition:none }
+    #shell .nav .gliding::before { animation:none }
 }

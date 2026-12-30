@@ -517,6 +517,38 @@ final class EmbeddedSmoke {
         expect(shell,"Downward drag also closes text faces",closed);
     }
 
+    private void navigationMotion() throws Exception {
+        // Seek to a known in-between frame even when this WebView is offscreen.
+        String result = eval(shell,"(()=>{const $=s=>document.querySelector(s),home=$('#home'),"
+                +"page=App.pushPage('<div class=scroll><div style=height:200vh></div></div>'),list=page.firstChild;"
+                +"if(document.hidden || matchMedia('(prefers-reduced-motion: reduce)').matches || !page.animate){"
+                +"const still=!page.getAnimations?.().length;App.back();return still && !$('.departing')?'ok':'unexpected animation'}"
+                +"const seek=(el,t)=>{const a=el.getAnimations()[0];a.pause();a.currentTime=t};"
+                +"seek(page,60);seek(home,60);list.scrollTop=110;"
+                +"const x=el=>el.getBoundingClientRect().left,before=x(page),under=x(home);App.back();"
+                +"const out=$('.departing');if(!out || page.isConnected || $('#pages .layer') || !out.hasAttribute('inert'))return 'stack';"
+                +"seek(out,0);seek(home,0);"
+                +"if(before<=0 || before>=innerWidth || under>=0 || Math.abs(x(out)-before)>1 || Math.abs(x(home)-under)>1)"
+                +"return [before,under,x(out),x(home)];"
+                +"if(list.scrollTop!==110)return 'lost scroll: '+list.scrollTop;"
+                +"const sheet=App.pushPage('<div class=sheet>菜单</div>');sheet.classList.add('sheet-wrap');"
+                +"if(out.isConnected || !sheet.firstChild.getAnimations().length)return 'interrupted';"
+                +"seek(sheet,70);seek(sheet.firstChild,70);App.back();"
+                +"return $('.departing .sheet') && !$('#pages .layer')?'ok':'sheet exit'})()");
+        if (!"\"ok\"".equals(result)) throw new AssertionError("Interrupted page transition "+result);
+        checks++;
+        expect(shell,"Exit finishes without an extra tap",
+                "!document.querySelector('.departing') && getComputedStyle(document.querySelector('#home')).transform==='none'");
+        eval(shell,"{const nav=document.querySelectorAll('#home .nav button');nav[3].click();nav[0].click();"
+                +"queueMicrotask(()=>{const pane=document.querySelector('#home .home-content');"
+                +"const a=pane.getAnimations?.()[0];window.tabReversed=!ElainaMotion.enabled() || !!a && "
+                +"a.effect.getKeyframes()[0].transform.includes('-')})}");
+        expect(shell,"Rapid selection animates toward the last tab and settles",
+                "window.tabReversed && document.querySelector('#home .nav .current').dataset.idx==='0'"
+                +" && document.querySelector('#feed .dialog-row') && !document.querySelector('.departing')"
+                +" && getComputedStyle(document.querySelector('#home .home-content')).transform==='none'");
+    }
+
     private void swipeBackFromChat(boolean screenshots) throws Exception {
         eval(shell,"{const feed=document.querySelector('#feed');feed.scrollTop=48;window.beforeSwipe=feed.scrollTop}");
         click(shell,"#feed .dialog-row[data-key='group.G1000010']");
@@ -534,7 +566,7 @@ final class EmbeddedSmoke {
         expect(shell,"Cancelled swipe keeps the conversation and draft",restored);
         dragChat(.56f,MotionEvent.ACTION_UP,screenshots);
         expect(shell,"Completed chat swipe returns to the same scroll position",
-                "!document.querySelector('#pages .layer,.chat-shade,.chat-sliding') && !document.body.classList.contains('talking')"
+                "!document.querySelector('#pages .layer,.chat-shade,.chat-sliding,.departing') && !document.body.classList.contains('talking')"
                 +" && document.querySelector('#home').getAttribute('aria-hidden')==='false' && !document.querySelector('#home').style.transform"
                 +" && Math.abs(document.querySelector('#feed').scrollTop-beforeSwipe)<1");
         touch("#home .top-plus",50);
@@ -657,7 +689,7 @@ final class EmbeddedSmoke {
 
     private void voiceMessages(boolean screenshots) throws Exception {
         click(shell,"#feed .dialog-row[data-key='group.G1000017']");
-        expect(shell,"Three voice attachments, no media paths","document.querySelectorAll('.ec-log .ec-voice').length===3"
+        expect(shell,"Four voice attachments, no media paths","document.querySelectorAll('.ec-log .ec-voice').length===4"
                 +" && document.querySelector('.ec-log').textContent.includes('手机录音')"
                 +" && !document.querySelector('.ec-log').textContent.includes('/api/media/')");
         String wav=".ec-voice[data-voice*='aaaa']", silk=".ec-voice[data-voice*='bbbb']";
@@ -674,6 +706,11 @@ final class EmbeddedSmoke {
         expect(shell,"Voice finishes by itself","document.querySelector(\""+silk+"\").dataset.state==='idle'");
         click(shell,".ec-voice[data-voice*='cccc']");
         expect(shell,"Expired attachment can retry","document.querySelector('.ec-voice[data-state=error]')");
+        String legacy=".ec-mine .ec-voice[data-voice='']";
+        click(shell,legacy);
+        expect(shell,"Old outgoing label uses the original SILK when its WAV preview is unavailable",
+                "document.querySelector('.ec-mine .ec-voice[data-state=playing]')?.closest('.ec-bubble').textContent.includes('以前发的语音')");
+        expect(shell,"Keep the working URL for replay", "document.querySelector('.ec-mine .ec-voice[data-state=playing]').dataset.voice.includes('bbbb')");
         click(shell,wav);
         expect(shell,"Recording replays","document.querySelector(\""+wav+"\").dataset.state==='playing'");
         eval(shell,"window.previousVoice=document.querySelector(\""+wav+"\")");
@@ -691,7 +728,7 @@ final class EmbeddedSmoke {
                 .put("token",MediaPicker.issue(android.net.Uri.fromFile(sample))).toString();
         String conversation="#feed .dialog-row[data-key='group.G1000017']";
         click(shell,conversation);
-        expect(shell,"Recording chat ready","document.querySelectorAll('.ec-log .ec-voice').length===3");
+        expect(shell,"Recording chat ready","document.querySelectorAll('.ec-log .ec-voice').length===4");
         eval(shell,"window.realPicker=App.pickMedia;App.pickMedia=async kind=>kind==='record'?("+selection+"):null");
         click(shell,".ec-tools [data-act=audio]");
         click(shell,".ec-sheet [data-source=record]");
@@ -703,14 +740,20 @@ final class EmbeddedSmoke {
         click(shell,last);
         expect(shell,"Play recording immediately","document.querySelector('"+last+"').dataset.state==='playing'");
         expect(shell,"History reconciled one playable message","!document.querySelector('.ec-log [data-delivery]')"
-                +" && document.querySelectorAll('.ec-log .ec-voice').length===4 && document.querySelector('"+last+"')?.dataset.voice.endsWith('.silk')");
+                +" && document.querySelectorAll('.ec-log .ec-voice').length===5 && document.querySelector('"+last+"')?.dataset.voice.endsWith('.silk')");
         runner.runOnMainSync(activity::onBackPressed);
         expect(shell,"Close after sending","!document.querySelector('.ec-chat')");
         click(shell,conversation);
-        expect(shell,"Reopened recording has a station source","document.querySelector('"+last+"')?.dataset.recording===''"
+        expect(shell,"Reopened recording keeps both local and station sources","document.querySelector('"+last+"')?.dataset.recording"
                 +" && document.querySelector('"+last+"')?.dataset.voice.endsWith('.silk')");
+        eval(shell,"window.sentVoice=document.querySelector('"+last+"');window.stationVoice=sentVoice.dataset.voice;"
+                +"sentVoice.dataset.voice=''");
+        click(shell,".ec-log .ec-row:last-child .ec-bubble");
+        expect(shell,"The whole recording bubble plays without a station URL","sentVoice.dataset.state==='playing' && !document.querySelector('.ec-sheet')");
         click(shell,last);
-        expect(shell,"Reopened recording plays","document.querySelector('"+last+"').dataset.state==='playing'");
+        eval(shell,"sentVoice.dataset.voice=stationVoice;sentVoice.dataset.recording='00000000-0000-0000-0000-000000000000'");
+        click(shell,last);
+        expect(shell,"An evicted recording falls back to the station","sentVoice.dataset.state==='playing'");
         runner.runOnMainSync(activity::onBackPressed);
         expect(shell,"Recording chat closed","!document.querySelector('.ec-chat')");
     }
@@ -871,17 +914,26 @@ final class EmbeddedSmoke {
             until("Keyboard still visible after choosing a member",keyboardVisible);
             eval(shell,"document.activeElement.blur()");
             until("Keyboard hidden before return gesture",()->!keyboardVisible.call());
-            eval(shell,"window.returnTrace={frames:0,flash:false};"
-                    +"window.addEventListener('pointerup',()=>{const page=document.querySelector('.ec-chat'),t=performance.now();"
-                    +"requestAnimationFrame(function frame(){if(!page.isConnected){returnTrace.elapsed=Math.round(performance.now()-t);return}"
-                    +"returnTrace.frames++;if(page.getBoundingClientRect().left<innerWidth*.25)returnTrace.flash=true;"
-                    +"requestAnimationFrame(frame)})},{once:true})");
-            dragChat(.58f,MotionEvent.ACTION_UP,false);
-            expect(shell,"No outgoing chat frame at origin after release","returnTrace.elapsed>0 && !returnTrace.flash");
-            touch("#home .top-plus",50);
-            expect(shell,"First tap after animated return","document.querySelector('.sheet')");
-            measurements.append(" returnMs=").append(eval(shell,"returnTrace.elapsed"))
-                    .append(" frames=").append(eval(shell,"returnTrace.frames"));
+            float[] swipes = {.58f,.40f,.72f};
+            for (int i=0;i<swipes.length;i++) {
+                eval(shell,"window.returnTrace={frames:0,flash:false,maxGap:0};"
+                        +"window.addEventListener('pointerup',()=>{const page=document.querySelector('.ec-chat'),t=performance.now();"
+                        +"let previous=t,left=innerWidth*.25;requestAnimationFrame(function frame(){"
+                        +"const now=performance.now();returnTrace.maxGap=Math.max(returnTrace.maxGap,Math.round(now-previous));previous=now;"
+                        +"if(!page.isConnected){returnTrace.elapsed=Math.round(now-t);return}"
+                        +"const x=page.getBoundingClientRect().left;if(x<left-1)returnTrace.flash=true;"
+                        +"left=x;returnTrace.frames++;requestAnimationFrame(frame)})},{once:true})");
+                dragChat(swipes[i],MotionEvent.ACTION_UP,false);
+                expect(shell,"No outgoing frame jumps back after release",
+                        "returnTrace.elapsed>0 && !returnTrace.flash && !document.querySelector('.chat-shade,.chat-sliding')");
+                boolean last = i==swipes.length-1;
+                touch(last ? "#home .top-plus" : group,50);
+                expect(shell,"First tap after animated return",
+                        last ? "document.querySelector('.sheet')" : "document.querySelector('.ec-chat .ec-scroll')");
+                measurements.append(" returnMs=").append(eval(shell,"returnTrace.elapsed"))
+                        .append(" frames=").append(eval(shell,"returnTrace.frames"))
+                        .append(" maxGapMs=").append(eval(shell,"returnTrace.maxGap"));
+            }
             return checks;
         } finally {
             if (activity!=null) {
@@ -962,6 +1014,7 @@ final class EmbeddedSmoke {
             runner.runOnMainSync(activity::onBackPressed);
             expect(shell,"Dismiss picker without switching", "!document.querySelector('#pages .layer') && App.bot.appid==='100001'");
             until("Closing picker restores the Android status bar",()->ui(()->activity.getWindow().getStatusBarColor()==normalBar));
+            navigationMotion();
             pinDialogs(screenshots);
             swipeBackFromChat(screenshots);
             statistics(screenshots);

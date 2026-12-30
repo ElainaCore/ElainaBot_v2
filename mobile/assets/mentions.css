@@ -23,14 +23,10 @@
     padding:.09rem .12rem; color:#737e90; text-align:center; line-height:1.1rem; font-size:.29rem;
 }
 .ec-at-list button {
-    display:flex; align-items:center; gap:.23rem; width:100%; height:1.06rem;
+    display:flex; align-items:center; gap:.1rem; width:100%; height:1.06rem;
     padding:0 .18rem; font-size:.35rem; line-height:1.32; color:#191c22; border-radius:.2rem;
 }
 .ec-at-list button:active { background:#e3f1ff }
-.ec-at-badges { display:flex; gap:.09rem; flex:none }
-.ec-at-badges small { color:white; background:#369fcf; padding:.025rem .11rem; border-radius:.08rem; font-size:.22rem }
-.ec-at-badges .owner { background:#e6a225 }
-.ec-at-badges .bot { background:#e0eeff; color:#1674bf }
 @media (prefers-reduced-motion:no-preference) {
     .ec-at-picker section { animation:rise .16s ease-out }
 }

@@ -301,11 +301,13 @@ final class WebViewSmoke {
                 +" && document.querySelector('.ec-profile [data-user-groups]')");
     }
 
-    private void checkMessageStream() throws Exception {
+    private void checkMessageStream(boolean screenshots) throws Exception {
         String send="text=>App.api('/api/message/send',{appid:App.bot.appid,chat_type:'group',"
                 +"chat_id:'G1000014',msg_type:'text',content:text})";
         String row=".dialog-row[data-key='group.G1000014']";
-        eval("window.pushFixture="+send+";window.started=performance.now();pushFixture('实时预览测试')");
+        eval("(()=>{const receive=window.receiveMessages;window.receiveMessages=(token,json)=>{"
+                +"if(typeof json==='string'){window.feedToken=token;window.receiveMessages=receive}receive(token,json)}})();"
+                +"window.pushFixture="+send+";window.started=performance.now();pushFixture('实时预览测试')");
         expect("A bot reply preserves the unread badge before the database flush",
                 "document.querySelector(\""+row+"\")?.textContent.includes('自动引用回复')"
                 +" && document.querySelector(\""+row+" .badge\") && !document.body.textContent.includes('其他机器人推送')");
@@ -314,6 +316,9 @@ final class WebViewSmoke {
         expect("Opening a new preview retains its message and quoted reply across the initial history response",
                 "document.querySelector('.ec-log .ec-mine:last-child blockquote')?.textContent.includes('实时预览测试')"
                 +" && !document.querySelector('.ec-earlier').textContent.includes('正在加载')");
+        click(".ec-log .ec-mine:last-child blockquote > button");
+        expect("Jump to a live message before its database row arrives",
+                "document.querySelector('.ec-located .ec-bubble')?.textContent==='实时预览测试'");
         click(".ec-log [data-message*='/live-']:not(.ec-mine) > .face");
         expectMemberMenu("U1000010");
         click(".ec-profile [data-private-chat]");
@@ -336,6 +341,10 @@ final class WebViewSmoke {
                 +" && document.querySelectorAll('.ec-log [data-message*=\"/live-\"]').length===3"
                 +" && !document.body.textContent.includes('其他机器人推送')");
         long chatMs=Math.round(Double.parseDouble(eval("performance.now()-started")));
+        String album = "(()=>{const b=[...document.querySelectorAll('.ec-log .ec-bubble')].find(b=>b.textContent.includes('实时聊天测试'));"
+                +"return b && b.textContent.trim()==='实时聊天测试' && [...b.querySelectorAll('.ec-photo img')]"
+                +".map(img=>new URL(img.src).searchParams.get('fileid')).join(',')==='album1,album2'})()";
+        expect("Live attachments keep order and caption without duplicating the first image",album);
         expect("Group push does not enter the private chat",
                 "!document.querySelector('#pages > :last-child .ec-log').textContent.includes('实时聊天测试')");
         click("#pages > :last-child .ec-toolbar [data-act=back]");
@@ -348,9 +357,53 @@ final class WebViewSmoke {
                 "!document.querySelector('.ec-log [data-message*=\"/live-\"]')"
                 +" && [...document.querySelectorAll('.ec-log blockquote')].some(b=>b.textContent.includes('实时预览测试'))"
                 +" && ['自动引用回复','实时聊天测试'].every(s=>document.querySelector('.ec-log').textContent.split(s).length===2)");
+        expect("Both images survive promotion to compact history",album);
         click(".ec-toolbar [data-act=back]");
         expect("Read state survives replacement by the database ID",
                 "document.querySelector(\""+row+"\")?.textContent.includes('实时聊天测试') && !document.querySelector(\""+row+" .badge\")");
+        click(row);
+        expect("Reopening legacy history recovers the full album from raw_id",album);
+        eval("document.querySelectorAll('.ec-log .ec-photo img').forEach(img=>img.loading='eager')");
+        expect("Both album images load in the same bubble",
+                "[...document.querySelectorAll('.ec-log img[src*=album]')].filter(img=>img.naturalWidth>0).length===2");
+        if (screenshots) capture("photo-album");
+        for (String id : new String[]{"album1","album2"}) {
+            click(".ec-log img[src*="+id+"]");
+            expect("Preview opens the selected attachment "+id,
+                    "document.querySelector('.ec-preview img')?.src.endsWith('fileid="+id+"&rkey=test%2Bkey%3D&spec=0')");
+            eval("App.back()");
+        }
+        click(".ec-toolbar [data-act=back]");
+        checkFeedUpdates(row);
+    }
+
+    private void checkFeedUpdates(String selector) throws Exception {
+        // Deliver on the same bridge as the stream. No network or sleep between the pushes.
+        eval("(()=>{const row=()=>document.querySelector(\""+selector+"\"),button=row(),face=button.querySelector('.face'),"
+                +"tab=document.querySelector('.nav [data-idx=\"2\"]'),height=button.offsetHeight;"
+                +"const push=i=>receiveMessages(feedToken,JSON.stringify([{log_type:'message',appid:App.bot.appid,"
+                +"group_id:'G1000014',user_id:'U1000010',timestamp:'2099-01-01 18:23:00',message_id:'burst-'+i,content:'实时聊天测试 #'+i}]));"
+                +"const stats=window.feedStats={removed:0},observer=new MutationObserver(records=>{for(const r of records)"
+                +"for(const n of r.removedNodes)if(n.matches?.('.dialog-swipe'))stats.removed++});"
+                +"observer.observe(document.querySelector('#feed'),{childList:true});"
+                +"const t=performance.now();for(let i=1;i<=40;i++)push(i);stats.syncMs=Math.round(performance.now()-t);"
+                +"const painted=()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done)));"
+                +"(async()=>{await painted();observer.disconnect();stats.latest=row().textContent.includes('#40') && !!row().querySelector('.badge');"
+                +"stats.stable=button===row() && face.isConnected && tab.isConnected && height===row().offsetHeight;"
+                +"const wrap=row().parentElement,scroll=x=>{wrap.scrollLeft=x;wrap.dispatchEvent(new Event('scroll'))};"
+                +"scroll(wrap.scrollWidth);stats.open=wrap.scrollLeft>0;push(41);await painted();"
+                +"stats.held=wrap.isConnected && wrap.scrollLeft>0 && !row().textContent.includes('#41');scroll(0);"
+                +"await painted();stats.resumed=row().textContent.includes('#41');"
+                +"const press=type=>row().dispatchEvent(new PointerEvent(type,{pointerId:97,pointerType:'touch',isPrimary:true,bubbles:true}));"
+                +"press('pointerdown');push(42);await painted();stats.pressed=row().textContent.includes('#41');"
+                +"press('pointerup');await painted();stats.released=row().textContent.includes('#42');stats.done=true})()})()");
+        expect("Feed stress probe completed","feedStats.done");
+        android.util.Log.i("ElainaStreamTest","feed="+eval("feedStats"));
+        expect("Batched preview keeps the latest message, pressed controls and avatars",
+                "feedStats.latest && feedStats.stable && feedStats.removed===0");
+        expect("Reveal actions hold updates until closed, then repaint without a poll",
+                "feedStats.open && feedStats.held && feedStats.resumed");
+        expect("Hold the tapped row in place until pointer release", "feedStats.pressed && feedStats.released");
     }
 
     private void checkGroupAvatars() throws Exception {
@@ -863,6 +916,9 @@ final class WebViewSmoke {
         expect("Plugin and sent quotes survive reopening from ID-only history",
                 "[...document.querySelectorAll('.ec-log .ec-mine .ec-bubble > blockquote')].map(el=>el.textContent).join('|')"
                 +"==='江山雾笼烟雨瑶　打劫|江山雾笼烟雨瑶　打劫 ID'");
+        click(".ec-log .ec-mine blockquote > button");
+        expect("REFIDX selects the exact command without opening its reply menu",
+                "document.querySelector('.ec-located .ec-bubble')?.textContent==='打劫' && !document.querySelector('.ec-sheet')");
         click(".ec-toolbar [data-act=back]");
         runner.runOnMainSync(()->sizeInDp(360,640));
         feed("冷曦Elaina");
@@ -1374,6 +1430,9 @@ final class WebViewSmoke {
                 + "return check([{is_you:true}]) && check([{bot:true,id:'other'}]) && check([{is_you:'true',id:'other'}])"
                 + " && check([{is_you:true,id:'other'}],'other-group') && !ElainaRich.botMentions('{','<@other>','G').length})()");
         if (screenshots) capture("bot-mention");
+        click(".ec-log .ec-bubble > blockquote > button");
+        expect("A text-only quote never guesses the target from matching text",
+                "document.querySelector('#toast').textContent.includes('无法定位') && !document.querySelector('.ec-located,.ec-sheet')");
         click(".ec-log [data-act=mention][data-value=LATE100001]");
         expect("The active bot has no private chat action",
                 "document.querySelector('.ec-profile .ec-meta') && !document.querySelector('.ec-profile [data-private-chat]')");
@@ -1440,9 +1499,31 @@ final class WebViewSmoke {
                     +"document.querySelector('.ec-action-layer').getBoundingClientRect(),document.querySelector('.ec-scroll').scrollTop]})()"));
     }
 
+    private void checkRoleBadges(String area, String name) throws Exception {
+        expect("Role badges precede nicknames in "+area,
+                "(()=>{const valid=(role,label,color)=>{"
+                +"const badge=document.querySelector('"+area+" .ec-role.'+role),nick=badge?.nextElementSibling;"
+                +"if(!nick?.matches('"+name+"') || badge.textContent!==label) return false;"
+                +"const style=getComputedStyle(badge),b=badge.getBoundingClientRect(),n=nick.getBoundingClientRect();"
+                +"return style.backgroundColor===color && style.color==='rgb(255, 255, 255)'"
+                +" && b.width>b.height && b.right<n.left && Math.abs(b.top+b.height/2-n.top-n.height/2)<2};"
+                +"return valid('owner','群主','rgb(255, 197, 46)') && valid('admin','管理员','rgb(80, 214, 200)')})()");
+        expect("Only the bot admin has an icon immediately after its name in "+area,
+                "(()=>{const icon=document.querySelector('"+area+" .ec-role.admin + "+name+" + svg.ec-bot-badge');"
+                +"if(!icon || icon.getAttribute('aria-label')!=='机器人' || document.querySelector('"+area+" .owner ~ .ec-bot-badge')) return false;"
+                +"const nick=icon.previousElementSibling,r=icon.getBoundingClientRect(),n=nick.getBoundingClientRect();"
+                +"return getComputedStyle(icon).color==='rgb(0, 133, 255)' && r.width>0 && r.left>=n.right"
+                +" && r.left-n.right<r.width && Math.abs(r.top+r.height/2-n.top-n.height/2)<2})()");
+    }
+
     private void checkMentionPicker(boolean screenshots) throws Exception {
         click("#feed .dialog-row[data-key='group.G1000015']");
         expect("Group history ready for picker","document.querySelector('.ec-log .ec-bubble')");
+        checkRoleBadges(".ec-log .ec-name",".ec-nick");
+        expect("Own group messages and incoming bots both show icons",
+                "document.querySelector('.ec-log .ec-mine .ec-nick + .ec-bot-badge')"
+                +" && [...document.querySelectorAll('.ec-log .ec-nick')].some(n=>n.textContent==='晚风' && n.nextElementSibling?.matches('.ec-bot-badge'))"
+                +" && ![...document.querySelectorAll('.ec-log .ec-nick')].some(n=>n.textContent==='江山雾笼烟雨瑶' && n.nextElementSibling)");
         String field=".ec-draft";
         eval("window.atBox=document.querySelector('.ec-draft');window.typeAt=text=>document.execCommand('insertText',false,text);"
                 +"atBox.focus();typeAt('@')");
@@ -1454,6 +1535,11 @@ final class WebViewSmoke {
                 +" && !document.querySelector('.ec-at-list button:nth-child(n+3) :is(.owner,.admin)')";
         expect("Owner and admin from beyond the first 50 precede ordinary members",
                 "document.querySelector('.ec-at-list').childElementCount===50 && "+roleOrder);
+        checkRoleBadges(".ec-at-list",".cut");
+        expect("Long names truncate before the robot icon","(()=>{const n=document.querySelector('.ec-at-list .admin + .cut'),old=n.textContent;"
+                +"try{n.textContent=old.repeat(20);const r=n.nextElementSibling.getBoundingClientRect();"
+                +"return n.scrollWidth>n.clientWidth && r.width>0 && r.right<=n.parentElement.getBoundingClientRect().right}"
+                +"finally{n.textContent=old}})()");
         if(screenshots) {
             eval("document.querySelector('.ec-at-picker section').getAnimations().forEach(a=>a.finish())");
             capture("mention-picker");
@@ -1673,12 +1759,18 @@ final class WebViewSmoke {
         expect("Recalled incoming message replaced with notice","document.querySelector('.ec-log').textContent.includes('撤回了一条消息')"
                 +" && !document.querySelector('.ec-log').textContent.includes('"+text+"')");
         expect("Recall also hides the quoted text",sentQuote+".includes('[原消息已撤回]')");
+        click(".ec-log .ec-row:last-child blockquote > button");
+        expect("Recalled target stays hidden", "document.querySelector('#toast').textContent==='原消息已撤回'"
+                +" && !document.querySelector('.ec-located,.ec-sheet')");
         click(".ec-toolbar [data-act=menu]");
         String topMembers = "'U1000012,U1000011,U1000010'";
         expect("Owner and admin precede members in the 15 previews",
                 "[...document.querySelectorAll('[data-preview-member]')].slice(0,3).map(el=>el.dataset.previewMember).join(',')==="+topMembers);
+        expect("Group preview labels the bot after its nickname",
+                "document.querySelector('[data-preview-member=U1000011] .cut + .ec-bot-badge')");
         click("[data-preview-member=U1000011] .face");
         expectMemberMenu("U1000011");
+        expect("Profile title keeps the robot icon","document.querySelector('.ec-profile h3 .ec-bot-badge')");
         expect("Administrator profile offers private chat without moderation","!document.querySelector('.ec-profile [data-mute]')");
         click(".ec-profile [data-private-chat]");
         expect("Preview avatar selects the right member",
@@ -1695,6 +1787,9 @@ final class WebViewSmoke {
         click("[data-members]");
         String order="[...document.querySelectorAll('.ec-members [data-member]')].slice(0,3).map(el=>el.dataset.member).join(',')==="+topMembers;
         expect("Role sort precedes pagination", "document.querySelectorAll('.ec-members [data-member]').length===50 && "+order);
+        checkRoleBadges(".ec-members",".grow");
+        expect("No duplicate role labels or badges on ordinary members",
+                "document.querySelectorAll('.ec-members .ec-role').length===2 && !document.querySelector('.ec-members .ec-role ~ small')");
         if (screenshots) capture("member-order");
         click(".ec-members + [data-more]");
         expect("No duplicate members across pages","new Set([...document.querySelectorAll('.ec-members [data-member]')].map(el=>el.dataset.member)).size===63");
@@ -1764,7 +1859,7 @@ final class WebViewSmoke {
         expect("Unloaded quote still has a preview", quote+"==='引用消息　[原消息未加载]'");
         click(".ec-earlier");
         expect("Reading position after prepending history", "chatScroll.textContent.includes('历史记录 60') && " + sameRow);
-        expect("Older page resolves quote by message ID", quote+"==='江山雾笼烟雨瑶　历史记录 60'");
+        expect("Quote is still beyond the manually loaded page", quote+"==='引用消息　[原消息未加载]'");
         // Simulate a second client writing to the in-memory group, then foreground the chat.
         eval("App.api('/api/message/send',{appid:App.bot.appid,chat_type:'group',chat_id:'G1000010',"
                 + "msg_type:'text',content:'翻看历史期间的新消息'}).then(()=>{"
@@ -1773,6 +1868,17 @@ final class WebViewSmoke {
         expect("Refresh keeps old messages visible", "chatScroll.textContent.includes('翻看历史期间的新消息') && " + sameRow);
         click(".ec-float");
         expect("Explicit jump to latest", "chatScroll.scrollHeight-chatScroll.clientHeight-chatScroll.scrollTop<2");
+        String reference = ".ec-log .ec-mine .ec-bubble > blockquote > button";
+        eval("document.querySelector('"+reference+"').scrollIntoView({block:'center'})");
+        visible(reference,60,12,100);
+        click(reference);
+        expect("Quote loads older pages by message ID", quote+"==='江山雾笼烟雨瑶　历史记录 180'");
+        expect("The highlighted original is visible below the announcement", "(()=>{"
+                +"const el=chatScroll.querySelector('.ec-located .ec-bubble'),r=el?.getBoundingClientRect();"
+                +"return el?.textContent==='历史记录 180' && r.top>=document.querySelector('.ec-todo').getBoundingClientRect().bottom"
+                +" && r.bottom<=chatScroll.getBoundingClientRect().bottom && !document.querySelector('.ec-sheet')})()");
+        click(".ec-float");
+        expect("Return to latest after locating a quote", "chatScroll.scrollHeight-chatScroll.clientHeight-chatScroll.scrollTop<2");
     }
 
     int run(boolean screenshots) throws Exception {
@@ -1856,7 +1962,7 @@ final class WebViewSmoke {
                     +" && !document.querySelector('.ec-log .ec-row:last-child [data-delivery]')");
             checkPhotoSend(screenshots);
             click(".ec-toolbar [data-act=back]");
-            checkMessageStream();
+            checkMessageStream(screenshots);
             click(".nav [data-idx='2']");
             expect("Shortcuts above tabs", "document.querySelector('.tabline').getBoundingClientRect().top > document.querySelector('#feed').getBoundingClientRect().top");
             openFriendGroups();

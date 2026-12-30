@@ -19,11 +19,6 @@ window.ElainaMentions = ({root,input,editor,names,fetchMembers,insertDraft}) => 
         dismissed=picker?.token.range;
         return close();
     }
-    function badges({role,is_bot}) {
-        const tag=role==='owner'?'<small class="owner">群主</small>':
-            role==='admin'?'<small class="admin">管理员</small>':'';
-        return tag+(is_bot?'<small class="bot">机器人</small>':'');
-    }
     function append(p) {
         const start=p.shown, rows=p.matches.slice(start,start+50);
         if (!rows.length) return;
@@ -31,7 +26,8 @@ window.ElainaMentions = ({root,input,editor,names,fetchMembers,insertDraft}) => 
         p.list.insertAdjacentHTML('beforeend',rows.map((row,i)=>
             '<button type="button" role="option" data-at-index="'+(start+i)+'">'+
             avatar({type:'user',chat_id:row.id,nickname:row.name},72)+
-            '<span class="cut">'+esc(row.name)+'</span><span class="ec-at-badges">'+badges(row)+'</span></button>'
+            ElainaGroup.roleBadge(row.role)+'<span class="cut">'+esc(row.name)+'</span>'+
+            (row.is_bot?ElainaGroup.botBadge:'')+'</button>'
         ).join(''));
     }
     function filter(p) {

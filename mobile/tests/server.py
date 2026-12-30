@@ -133,8 +133,8 @@ class Robot:
             if preview is None:
                 continue
             if not i:
-                # Exercise a real history cursor, including the disappearance of the "older" button.
-                for n in range(60, 0, -1):
+                # Leave two more pages to scan for the quote after a manual page load.
+                for n in range(180, 0, -1):
                     self.add('group', gid, f'历史记录 {n}', False, 7 + n)
                 for n, line in enumerate(('电脑上怎么玩这个？', '必须要下个模拟器吗？', '有没有PC端', '嗯', '好吧')):
                     self.add('group', gid, line, n == 3, 6 - n)
@@ -257,6 +257,10 @@ class Robot:
                 self.add('group', gid, '刚刚拍的小视频\n\n[视频]' + video, False, 20)
                 self.messages['group', gid][-1]['reference'] = dict(author='星海', text='[视频]' + video)
             if i == 7 and appid == '100001' and prefix:
+                self.add('group', gid, '以前发的语音\n[语音]', True, 21)
+                self.messages['group', gid][-1]['raw_message'] = json.dumps({
+                    'd': {'media': {'voice_wav_url': '/api/media/' + 'c'*32 + '.silk',
+                                    'raw_url': '/api/media/' + 'b'*32 + '.silk'}}})
                 self.add('group', gid, '[语音]/api/media/' + 'c'*32 + '.silk', False, 20)
                 self.add('group', gid, '手机录音\n[语音]/api/media/' + 'a'*32 + '.silk', True, 19)
                 self.add('group', gid, '[语音]/api/media/' + 'b'*32 + '.silk', True, 18)
@@ -888,7 +892,8 @@ def site(index, starrail=None):
                 users = [dict(user_id=key, nickname=bot.names[key]) for group_id, key in bot.blacklisted if group_id == gid]
                 return ok(dict(users=users, next_cursor=''))
             if path == 'message/group-roles' or path.startswith('message/group-member/'):
-                roles = {k: dict(role={1: 'admin', 2: 'owner'}.get(i, 'member'), is_bot=i == 3)
+                roles = {k: dict(role={1: 'admin', 2: 'owner'}.get(i, 'member'),
+                                 is_bot=i == 3 or (gid == 'G1000015' and i == 1))
                          for i, k in enumerate(bot.names) if (gid, k) not in bot.removed}
                 admin = bool(group['is_admin'])
                 can_remove = admin and any(p['permission'] == 'remove_member' and p['group_authorized']
@@ -950,6 +955,17 @@ def site(index, starrail=None):
             pending_messages.append(row)
             data = dict(log_type='message', appid=bot.appid, group_id=key[1], direction='receive',
                         user_id=row['user_id'], message_id=row['message_id'], timestamp=row['timestamp'], content=row['content'])
+            if body['content'] == '实时聊天测试':
+                # An older station kept just the first image in the compact log.
+                base = 'https://multimedia.nt.qq.com.cn/download?appid=1407&fileid='
+                first, second = (base + key + '&rkey=test%2Bkey%3D&spec=0' for key in ('album1', 'album2'))
+                data['content'] = row['content'] = row['content'] + '<' + first + '>'
+                data['raw_message'] = row['raw_message'] = json.dumps({'d': {'attachments': [
+                    {'content_type': 'image/jpeg', 'url': first.replace('&', '&amp;')},
+                    {'content_type': 'video/mp4', 'url': base + 'ignored'},
+                    None, {'content_type': 'image/png', 'url': 'https://example.org/ignored.png'},
+                    {'content_type': 'image/jpeg', 'url': second},
+                ]}})
             events = [dict(data, appid='999999', content='其他机器人推送'), data, data]
             if body['content'] == '实时预览测试':
                 bot.add(*key, '自动引用回复', True)

@@ -2,6 +2,7 @@
 (() => {
   const $ = sel => document.querySelector(sel);
   const home = $('#home'), pages = $('#pages');
+  const motion = window.ElainaMotion;
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c =>
     ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'})[c]);
   let seq = 0, toastId, model, embedded, section = 0, tab = 0;
@@ -86,22 +87,30 @@
     const el = document.createElement('div');
     el.className = 'layer';
     el.innerHTML = html;
-    if (stack.length) stack[stack.length-1].el.setAttribute('aria-hidden','true');
+    const under = pages.lastElementChild || home;
+    under.setAttribute('aria-hidden','true');
     pages.append(el);
     stack.push({el,close,chatKey:chat && ref(chat)});
     barStyle();
+    motion.show(el,under);
     return el;
   }
-  function pop() {
+  function pop(animate=true) {
     resetSwipe();
     const last = stack.pop();
     if (!last) return;
+    const state = animate && motion.capture(last.el);
     last.el.remove();
     last.close?.();
     if (stack.length) stack[stack.length-1].el.removeAttribute('aria-hidden');
     barStyle();
+    if (animate) motion.hide(last.el,pages.lastElementChild || home,state);
+    resumeFeed();
   }
-  function clearPages() { while (stack.length) pop(); }
+  function clearPages() {
+    motion.reset();
+    while (stack.length) pop(false);
+  }
   // A private conversation can sit above a group and its member list.
   function openChatKey(end=stack.length) {
     while (end>0) {
@@ -136,6 +145,7 @@
     releaseSwipe(s);
   }
   function releaseSwipe(s) {
+    resumeFeed();
     if (!s?.shade) return;
     clearTimeout(s.timer);
     s.layer.removeEventListener('transitionend',s.finish);
@@ -155,6 +165,9 @@
     else resetSwipe();
   }
   function beginSwipe(s) {
+    // Take over at the visible edge if a finger catches a page still sliding in.
+    s.startX = Math.max(0,s.layer.getBoundingClientRect().left);
+    motion.reset();
     s.width = s.layer.offsetWidth;
     if (s.tab) {
       const preview = document.createElement('div');
@@ -162,8 +175,8 @@
       preview.setAttribute('aria-hidden','true');
       const rows = model.bot ? messageRows() : null;
       s.html = header(0)+'<div class="home-content">'+(rows ? messages(rows) : noBot())+'</div>';
-      s.nav = bottomNav(0);
-      preview.innerHTML = s.html+s.nav;
+      preview.innerHTML = s.html+bottomNav(0);
+      updateNavBadge(preview);
       const feed = preview.querySelector('.scroll');
       feed.id = 'preview-feed';
       if (rows) renderMessages(feed,rows);
@@ -206,7 +219,6 @@
           home.replaceChildren(...s.under.childNodes);
           if (model.bot) feed.id = 'feed';
           model.rendered = s.html;
-          model.nav = s.nav;
           feed.scrollTop = model.positions[0];
           barStyle();
         } else {
@@ -217,7 +229,7 @@
         releaseSwipe(s);
       }
     };
-    if ((close && s.dx>=s.width-1) || matchMedia('(prefers-reduced-motion: reduce)').matches) return s.finish();
+    if ((close && s.startX+s.dx>=s.width-1) || matchMedia('(prefers-reduced-motion: reduce)').matches) return s.finish();
     s.layer.getBoundingClientRect();
     s.shell.classList.add('chat-settling');
     s.shell.classList.toggle('swipe-closing',close);
@@ -255,7 +267,7 @@
     if (elapsed>0) s.speed = (dx-s.dx)/elapsed;
     s.dx = dx;
     s.last = e.timeStamp;
-    slide(s,dx);
+    slide(s,s.startX+dx);
   },{capture:true,passive:true});
   document.addEventListener('pointerup',e => {
     const s = swipe;
@@ -509,6 +521,7 @@
     const scope = model;
     if (!scope || scope.panelOpen || embedded) return;
     resetSwipe();
+    motion.reset();
     scope.panelOpen = true;
     const allBots = section===1 && !reopen && route==='statistics' && scope.overview.filters.scope==='all';
     const name = label || panelEntries.find(p=>p[0]===route)?.[1] ||
@@ -560,6 +573,7 @@
       page.remove();
       shell.classList.remove('embedded');
       home.setAttribute('aria-hidden',String(!!stack.length));
+      resumeFeed();
     }
     if (scope!==model) return;
     // Keep the original list, its filters and scroll offset mounted. Only an
@@ -624,7 +638,7 @@
   async function quickSwitch(picker,appid) {
     if (model.bot?.appid===appid) return pop();
     const bots = await picker.latest;
-    if (!picker.isConnected) return;
+    if (!pages.contains(picker)) return;
     if (!bots) return toast('请重新长按头像获取机器人列表');
     if (!bots.some(b=>b.appid===appid && readyBot(b))) return toast('该机器人当前不可用');
     await enter(model.site,appid,{...model.overview.filters,scope:'current'},bots);
@@ -839,6 +853,43 @@
     const feed = $('#feed.contacts');
     if (feed) feed.scrollTop = Math.min(feed.scrollTop,feed.querySelector('.shortcuts').offsetHeight);
   }
+  // Apply data immediately, but move rows only between gestures. A deferred
+  // frame is resumed by the corresponding close/release, never by a busy loop.
+  let homePointer;
+  function feedBlocked() {
+    return document.hidden || stack.length || model.panelOpen || swipe || openSwipe || homePointer!=null;
+  }
+  function resumeFeed() {
+    const scope = model;
+    if (!scope?.feedDirty || scope.feedFrame || feedBlocked()) return;
+    scope.feedFrame = requestAnimationFrame(() => {
+      scope.feedFrame = null;
+      if (scope!==model || !scope.feedDirty || feedBlocked()) return;
+      // Live previews don't change the toolbar, charts or contacts. Only a
+      // first message can replace the empty state. A pending poll takes priority.
+      const feed = section===0 && home.querySelector('#feed');
+      if (scope.feedDirty==='refresh' || (section===0 && !feed?.dialogs?.size)) return render();
+      scope.feedDirty = null;
+      if (feed) renderMessages(feed,messageRows(),true);
+      updateNavBadge(home);
+    });
+  }
+  function queueFeed(change) {
+    if (model.feedDirty!=='refresh') model.feedDirty = change;
+    resumeFeed();
+  }
+  home.addEventListener('pointerdown',e => {
+    if (e.isPrimary && e.button===0) homePointer = e.pointerId;
+  },true);
+  function releaseHome(e) {
+    if (e.pointerId!=null && e.pointerId!==homePointer) return;
+    homePointer = null;
+    resumeFeed();
+  }
+  for (const event of ['pointerup','pointercancel','visibilitychange'])
+    document.addEventListener(event,releaseHome,true);
+  window.addEventListener('blur',releaseHome);
+
   function livePreviews(batch) {
     const scope = model, {read,pinned} = scope.prefs;
     const latest = new Map(), all = new Map(scope.chats.map(item=>[ref(item),item]));
@@ -854,11 +905,16 @@
       latest.set(key,row);
       delete scope.prefs.deleted[key];
       if (key===openChatKey()) read[key]=stamp(row);
-      else read[key] ||= 'new';
+      else {
+        // A refresh started on leaving the chat must not acknowledge a later push.
+        scope.justRead.delete(key);
+        read[key] ||= 'new';
+      }
     }
+    if (!latest.size) return;
     scope.chats = [...Array.from(latest.values()).reverse(),...scope.chats.filter(row=>!latest.has(ref(row)))]
       .sort((a,b)=>String(b.last_time).localeCompare(String(a.last_time)));
-    if (!stack.length && !scope.panelOpen && !openSwipe && !swipe) render();
+    queueFeed('preview');
   }
   function mergeChats(scope,rows,replace=false) {
     const now = Date.now();
@@ -910,8 +966,13 @@
     } catch (e) {
       if (model === scope) scope.error = e.message;
     } finally {
+      const initial = scope.loading;
       scope.fetching = scope.loading = false;
-      if (model === scope) render();
+      // Switching bots can immediately reopen management above the new home.
+      if (model===scope) {
+        if (initial) render();
+        else queueFeed('refresh');
+      }
     }
   }
   async function moreMessages() {
@@ -992,7 +1053,14 @@
     const key = ref(item);
     delete model.prefs.deleted[key];
     const latest = model.chats.find(c => ref(c)===key);
-    if (latest) { model.prefs.read[key] = stamp(latest); save(); }
+    if (latest) {
+      model.prefs.read[key] = stamp(latest);
+      save();
+      // The mounted home is visible beneath a back swipe, before the next poll.
+      const entry = home.querySelector('#feed')?.dialogs?.get(key);
+      if (entry) updateDialog(entry,latest);
+      updateNavBadge(home);
+    }
     window.openChat({...item,...latest});
   }
 
@@ -1023,11 +1091,20 @@
   function bottomNav(index=section) {
     return `<nav class="nav">${labels.map((label,i) => {
       const selected = index===i;
-      const count = i===0 ? model.chats.filter(c => unread(c) && !model.prefs.muted[ref(c)]).length : 0;
       const glyph = icons[i] + (selected && (i===0 || i===2)?'On':'');
       return `<button data-do="section" data-idx="${i}" class="${selected?'current':''}" aria-current="${selected?'page':'false'}">
-        <span>${icon(glyph,47,5.5)}${count?`<b class="badge">${count>99?'99+':count}</b>`:''}</span>${label}</button>`;
+        <span>${icon(glyph,47,5.5)}</span>${label}</button>`;
     }).join('')}</nav>`;
+  }
+  function updateNavBadge(root) {
+    const target = root.querySelector('.nav [data-idx="0"] > span');
+    if (!target) return;
+    const count = model.chats.filter(c => unread(c) && !model.prefs.muted[ref(c)]).length;
+    const badge = target.querySelector('.badge');
+    const text = count>99?'99+':String(count);
+    if (!count) badge?.remove();
+    else if (!badge) target.insertAdjacentHTML('beforeend','<b class="badge">'+text+'</b>');
+    else if (badge.textContent!==text) badge.textContent = text;
   }
   function timeText(timestamp) {
     const s = String(timestamp || '');
@@ -1042,22 +1119,44 @@
   function dialogRow(item) {
     const key = ref(item), muted = model.prefs.muted[key], pinned = model.prefs.pinned[key];
     const name = item.nickname || item.chat_id, action = pinned?'取消置顶':'置顶';
-    const preview = item.last_time ? previewText(item) : '点击查看聊天记录';
-    const mention = preview.startsWith('[@全体成员]');
     return `<div class="dialog-swipe">
       <button class="dialog-row${pinned?' is-pinned':''}" data-do="chat" data-key="${esc(key)}">
-      <span class="dialog-face">${avatar(item,113)}${unread(item)?`<i class="badge ${muted?'quiet':''}">1</i>`:''}</span>
+      <span class="dialog-face">${avatar(item,113)}</span>
       <span class="dialog-meta"><span>
         <span class="dialog-title cut">${esc(name)}</span>
         ${pinned?`<span class="dialog-pin-mark" role="img" aria-label="已置顶">${icon('pin',32,4.5)}</span>`:''}
-        <time>${esc(timeText(item.last_time))}</time></span>
-        <span><span class="cut">${mention?'<span class="mention-all">[@全体成员] </span>':''}${esc(mention?preview.substring(7):preview)}</span>
+        <time></time></span>
+        <span><span class="dialog-preview cut"></span>
         ${muted?`<span class="muted">${icon('mute',29,3.9)}</span>`:''}</span>
       </span></button>
       <button class="dialog-action dialog-pin" data-do="pin" data-key="${esc(key)}" aria-label="${action}${esc(name)}">${action}</button>
       <button class="dialog-action dialog-read" data-do="read" data-key="${esc(key)}">标为已读</button>
       <button class="dialog-action dialog-delete" data-do="delete-dialog" data-key="${esc(key)}">删除</button>
       </div>`;
+  }
+  // Only the timestamp, preview and badge change on most pushes. Leave the
+  // original touch targets and the decoded avatar attached to the same row.
+  function updateDialog(entry,item) {
+    const {node} = entry, time = timeText(item.last_time);
+    const preview = item.last_time ? previewText(item) : '点击查看聊天记录';
+    if (entry.time!==time) {
+      node.querySelector('time').textContent = time;
+      entry.time = time;
+    }
+    if (entry.preview!==preview) {
+      const text = node.querySelector('.dialog-preview');
+      if (preview.startsWith('[@全体成员]'))
+        text.innerHTML = '<span class="mention-all">[@全体成员] </span>'+esc(preview.substring(7));
+      else text.textContent = preview;
+      entry.preview = preview;
+    }
+    const show = unread(item);
+    if (show!==!!entry.unread) {
+      const face = node.querySelector('.dialog-face');
+      if (show) face.insertAdjacentHTML('beforeend',`<i class="badge ${model.prefs.muted[ref(item)]?'quiet':''}">1</i>`);
+      else face.querySelector('.badge')?.remove();
+      entry.unread = show;
+    }
   }
   function messageRows() {
     // Keep both sections in message time order. Live rows supersede saved profiles.
@@ -1078,8 +1177,8 @@
       ${more.user || more.group?'<button class="load" data-do="more">加载更多会话</button>':''}
       </div>`;
   }
-  function renderMessages(feed,rows) {
-    feed.dialogs = syncRows(feed,feed.dialogs,rows,dialogRow);
+  function renderMessages(feed,rows,previewOnly=false) {
+    feed.dialogs = syncRows(feed,feed.dialogs,rows,dialogRow,previewOnly);
     if (openSwipe && !openSwipe.isConnected) openSwipe = null;
   }
   function contactRow(item) {
@@ -1124,9 +1223,11 @@
     if (!list) return;
     const error = model.dirError.user;
     const notice = error ? `<button class="load" data-do="directory">${esc(error)} · 重试</button>` : '';
-    const pos = list.scrollTop;
-    list.innerHTML = model.dirReady.user ? friendGroups()+notice :
+    const html = model.dirReady.user ? friendGroups()+notice :
       notice || '<div class="note">正在同步通讯录…</div>';
+    if (list.rendered===html) return;
+    const pos = list.scrollTop;
+    list.innerHTML = list.rendered = html;
     list.scrollTop = pos;
   }
   function device() {
@@ -1146,7 +1247,7 @@
       </div>
       <div class="contact-pages"><div class="contact-controls">
         <div class="tabline">${contactTabs.map(([,name],i) =>
-          `<button data-do="tab" data-idx="${i}">${name}</button>`).join('')}</div>
+          `<button data-do="tab" data-idx="${i}">${name}</button>`).join('')}<i aria-hidden="true"></i></div>
         <div class="contact-pager">
           <span class="grow cut"></span>
           <button data-do="contact-page" aria-label="上一页" disabled>${icon('back',26,6)}</button>
@@ -1166,6 +1267,7 @@
       loaded && !rows.length && !indexing ? blank(contactTabs[tab][2],'','','people') : '';
     const previous = feed.contactsView || {};
     if (previous.tab!==tab) {
+      feed.querySelector('.tabline').style.setProperty('--tab',tab);
       feed.querySelectorAll('.tabline button').forEach((button,i) => {
         button.classList.toggle('selected',i===tab);
         button.setAttribute('aria-pressed',String(i===tab));
@@ -1182,20 +1284,38 @@
       next.disabled = !loaded || busy || page>=pages;
     }
     if (previous.status!==status) feed.querySelector('.contact-status').innerHTML = status;
-    const entries = syncRows(feed.querySelector('.contact-list'),previous.entries,rows,contactRow);
-    feed.contactsView = {tab,label,number,busy,status,entries};
+    const body = feed.querySelector('.contact-list');
+    const entries = syncRows(body,previous.entries,rows,contactRow);
+    if (feed.contactsView && !stack.length && !swipe && !embedded) {
+      const direction = tab-previous.tab || page-previous.page;
+      // Don't start an animation on an empty list. A delayed response should
+      // paint at its final position, just like an ordinary background refresh.
+      if (direction) motion.shift(rows.length ? body : null,direction,4);
+    }
+    feed.contactsView = {tab,page,label,number,busy,status,entries};
   }
   // A reply or read badge may arrive between pointerdown and click. Do not
   // replace the entire feed, scroll surface and navigation for a single row.
-  function syncRows(body,previous,rows,renderRow) {
+  function syncRows(body,previous,rows,renderRow,previewOnly=false) {
     const entries = new Map();
     for (const item of rows) {
-      const key = ref(item), html = renderRow(item), old = previous?.get(key);
+      const key = ref(item), old = previous?.get(key);
+      // livePreviews replaces changed items, so unchanged rows need no HTML or rich text parsing.
+      if (previewOnly && old?.item===item) {
+        entries.set(key,old);
+        continue;
+      }
+      const html = renderRow(item);
       if (old?.html===html) entries.set(key,old);
       else {
         const template = document.createElement('template');
         template.innerHTML = html;
         entries.set(key,{html,node:template.content.firstElementChild});
+      }
+      if (renderRow===dialogRow) {
+        const entry = entries.get(key);
+        entry.item = item;
+        updateDialog(entry,item);
       }
     }
     for (const [key,old] of previous || []) {
@@ -1278,6 +1398,7 @@
   }
   function render() {
     if (!model?.ready) return;
+    model.feedDirty = null;
     renderFriendGroups();
     const old = $('#feed');
     const previous = old?.scrollTop || 0;
@@ -1285,11 +1406,17 @@
     const content = isOverview() ? model.overview.html(section) :
       !model.bot ? noBot() :
       section === 0 ? messages(rows) : addressBook();
-    const html = header()+`<div class="home-content">${content}</div>`;
-    const nav = bottomNav();
+    const heading = header(), body = `<div class="home-content">${content}</div>`;
+    const html = heading+body;
     if (model.rendered !== html) {
       openSwipe = null;
-      home.innerHTML = html+nav;
+      // Keep the animated container and navigation intact when the active tab's
+      // data arrives. A header-only update also leaves the scroll surface alone.
+      const pane = home.querySelector('.home-content');
+      if (pane && home.querySelector('.nav .current')?.dataset.idx===String(section)) {
+        if (!model.rendered.startsWith(heading)) home.firstElementChild.outerHTML = heading;
+        if (!model.rendered.endsWith(body)) pane.innerHTML = content;
+      } else home.innerHTML = html+bottomNav();
       model.rendered = html;
       const feed = $('#feed');
       if (feed) {
@@ -1304,10 +1431,9 @@
       }
     } else {
       if (rows && old) renderMessages(old,rows);
-      if (model.nav!==nav) home.querySelector('.nav').outerHTML = nav;
       if (section===2 && old) renderContacts(old);
     }
-    model.nav = nav;
+    updateNavBadge(home);
   }
   function go(index) {
     if (!model?.ready) return;
@@ -1317,7 +1443,8 @@
     section = index;
     barStyle();
     render();
-    if (!repeated && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    if (!repeated && motion.enabled()) {
+      motion.shift(home.querySelector('.home-content'),index-previous);
       const lens = home.querySelector('.nav .current');
       lens.style.setProperty('--from',(previous-index)*100+'%');
       lens.classList.add('gliding');
@@ -1455,7 +1582,17 @@
       case 'web': await openPanel(btn.dataset.route,false,btn.dataset.label); break;
       case 'overview-refresh': await model.overview.load(section,true); break;
       case 'trend-jump': $('#feed .'+btn.dataset.target)?.scrollIntoView({block:'start'}); break;
-      case 'overview-filter': await model.overview.select(section,btn.dataset); break;
+      case 'overview-filter': {
+        const {kind,scope,period} = btn.dataset;
+        const buttons = [...(btn.closest('.overview-switch')?.children || [])];
+        const direction = buttons.indexOf(btn)-buttons.findIndex(b=>b.classList.contains('selected'));
+        const loading = model.overview.select(section,btn.dataset);
+        if (direction && (kind || scope || period)) {
+          motion.shift($('#feed '+(kind?'.registry':period?'.daily-plots':'.today')),direction,3);
+        }
+        await loading;
+        break;
+      }
       case 'rank-detail': {
         const name = btn.querySelector('.rank-name').textContent;
         const unit = btn.closest('.ranking').querySelector('.rank-unit').textContent;
@@ -1545,6 +1682,7 @@
     if (!openSwipe) return false;
     openSwipe.scrollLeft = 0;
     openSwipe = null;
+    resumeFeed();
     return true;
   }
   home.addEventListener('scroll',e => {
@@ -1554,7 +1692,10 @@
     if (row.scrollLeft>0) {
       if (row!==openSwipe) closeDialogSwipe();
       openSwipe = row;
-    } else if (row===openSwipe) openSwipe = null;
+    } else if (row===openSwipe) {
+      openSwipe = null;
+      resumeFeed();
+    }
   },true);
   home.addEventListener('click',e => {
     if (e.target.closest('.dialog-action')) return;

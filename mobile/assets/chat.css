@@ -70,10 +70,14 @@
     gap:0.1rem; font-size:0.26rem; line-height:0.34rem; color:#8e8e91;
 }
 .ec-role {
-    font-size:0.21rem; font-weight:500; color:white; background:#ffc94e; border-radius:0.07rem;
-    padding:0 0.09rem; flex:none;
+    display:inline-flex; flex:none; align-items:center; justify-content:center;
+    height:0.35rem; padding:0 0.09rem; border-radius:0.08rem;
+    color:#fff; font-size:0.215rem; font-weight:600; line-height:1; letter-spacing:0; white-space:nowrap;
 }
-.ec-role.ec-admin { background:#54b6e8 }
+.ec-role.owner { background-color:#ffc52e }
+.ec-role.admin { background-color:#50d6c8 }
+.ec-bot-badge { display:inline-block; flex:none; width:0.84em; height:0.94em; color:#0085ff; pointer-events:none }
+.ec-profile h3 .ec-bot-badge { margin-left:0.1rem; vertical-align:-0.1em }
 .ec-bubble {
     max-width:100%; border-radius:0.23rem; background:white; color:#19191e;
     font-size:0.36rem; line-height:0.5rem; padding:0.2rem; letter-spacing:0.01rem;
@@ -130,6 +134,15 @@
 .ec-bubble blockquote {
     font-size:0.27rem; line-height:0.38rem; color:#777a81; margin:0 0 0.14rem;
     border-left:0.05rem solid #cbd1db; padding-left:0.15rem;
+}
+.ec-chat blockquote[data-act=locate] > button {
+    display:block; position:relative; width:100%; text-align:inherit; letter-spacing:inherit; overflow-wrap:anywhere;
+}
+/* Extend the tap area into the padding above the quote and the gap below it. */
+blockquote[data-act=locate] > button::after { content:""; position:absolute; inset:-0.14rem -0.12rem }
+blockquote[data-act=locate][aria-busy] { color:#1679ba; border-color:#56b3fa }
+.ec-located :is(.ec-bubble,.ec-record-card), .ec-notice.ec-located {
+    box-shadow:0 0 0 0.05rem #52aff7, 0 0 0.24rem #168bff55;
 }
 .ec-photo { display:block; margin-top:0.12rem; max-width:100% }
 .ec-photo:first-child { margin-top:0 }
@@ -300,6 +313,10 @@
     margin:0.18rem 0; border-radius:0.2rem; resize:none;
 }
 .ec-members button { display:flex; gap:0.2rem; align-items:center; padding:0.18rem 0.24rem; margin-top:0.08rem; text-align:left }
+.ec-members button[data-member] { gap:0.1rem }
+.ec-members [data-member] .grow { flex:0 1 auto }
+.ec-members [data-member] small { flex:none; margin-left:auto }
+.ec-members [data-member] .face, .ec-at-list .face { margin-right:0.16rem }
 .ec-members small { font-size:0.25rem; color:#768295 }
 .ec-quote { display:flex; align-items:center; margin:0 0.35rem 0.1rem; padding-left:0.2rem; border-left:0.05rem solid #b9c4d5; color:#758195; font-size:0.28rem }
 .ec-quote .cut { flex:1 }
