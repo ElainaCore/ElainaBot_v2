@@ -1403,9 +1403,7 @@
                 case 'load-photo': loadPhoto(button); break;
                 case 'photo': {
                     modal++;
-                    const preview = App.pushPage('<div class="ec-preview"><img referrerpolicy="no-referrer" alt="查看图片"></div>', () => { modal--; });
-                    preview.querySelector('img').src = button.querySelector('img').src;
-                    preview.onclick = () => App.back();
+                    previewPhoto(button.querySelector('img').src,()=>{ modal--; });
                     break;
                 }
                 case 'faces': case 'emoji': toolsPanel(action); break;

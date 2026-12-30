@@ -116,7 +116,7 @@ try {
                 }
             }
             foreach ($page in @('catalog','module-original','module','manager','market-updating','voice-playing','bot-picker','notices','contacts','remarks','groups','private','contacts-page2','contacts-scrolled','message-member',
-                    'messages','message-pin','chat-swipe','statistics','stats-messages','stats-scenes','stats-active','stats-groups','stats-friends','stats-hourly','stats-recent')) {
+                    'messages','message-pin','chat-swipe','photo-zoom','statistics','stats-messages','stats-scenes','stats-active','stats-groups','stats-friends','stats-hourly','stats-recent')) {
                 Invoke-TestAdb pull "/sdcard/Android/data/$package/files/$page.png" "$PSScriptRoot\build\$page.png"
             }
         }

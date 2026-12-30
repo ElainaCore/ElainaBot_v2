@@ -72,11 +72,11 @@
   function barStyle() {
     const chat = !!pages.querySelector('.ec-chat');
     document.body.classList.toggle('talking',chat);
-    Elaina.bars(chat);
+    Elaina.bars(chat,!stack.length && section===0);
     home.setAttribute('aria-hidden',String(!!stack.length));
   }
   function pushPage(html,close) {
-    resetChatSwipe();
+    resetSwipe();
     closeDialogSwipe();
     $('#toast').hidden = true;
     document.activeElement?.blur();
@@ -90,7 +90,7 @@
     return el;
   }
   function pop() {
-    resetChatSwipe();
+    resetSwipe();
     const last = stack.pop();
     if (!last) return;
     last.el.remove();
@@ -116,94 +116,115 @@
     }
     return true;
   }
-  // Slide the whole chat layer over the mounted home page, preserving its scroll position.
+  // Keep the real previous layer mounted. A tab switch only needs a temporary
+  // view of Messages because the four tabs share the same DOM container.
   let swipe;
-  function resetChatSwipe() {
+  function resetSwipe() {
     const s = swipe;
     swipe = null;
     if (!s?.shade) return;
     clearTimeout(s.timer);
     s.layer.removeEventListener('transitionend',s.finish);
     s.shade.remove();
-    s.shell.classList.remove('chat-sliding','chat-settling');
-    s.layer.style.transform = home.style.transform = '';
+    s.shell.classList.remove('chat-sliding','chat-settling','return-home');
+    s.layer.classList.remove('slide-front');
+    s.layer.style.transform = '';
+    if (s.under) {
+      s.under.style.transform = '';
+      s.under.classList.remove('slide-under');
+      if (s.tab) s.under.remove();
+    }
     if (s.layer.hasPointerCapture(s.id)) s.layer.releasePointerCapture(s.id);
   }
-  function slideChat(s,x) {
-    const offset = Math.max(0,Math.min(s.width,x));
-    s.layer.style.transform = `translate3d(${offset}px,0,0)`;
-    home.style.transform = `translate3d(${(offset-s.width)*.20}px,0,0)`;
-    s.shade.style.opacity = String(.16*(1-offset/s.width));
+  function beginSwipe(s) {
+    s.width = s.layer.offsetWidth;
+    if (s.tab) {
+      const preview = document.createElement('div');
+      preview.className = 'home-preview';
+      preview.setAttribute('aria-hidden','true');
+      preview.innerHTML = header(0)+'<div class="home-content">'+messages(true)+'</div>'+bottomNav(0);
+      s.shell.prepend(preview);
+      preview.querySelector('.scroll').scrollTop = model.positions[0];
+      s.under = preview;
+    } else if (!s.layer.matches('.sheet-wrap,.ec-overlay,.ec-action-layer')) {
+      s.under = s.chat ? home : s.layer.previousElementSibling || home;
+    }
+    s.under?.classList.add('slide-under');
+    s.shade = document.createElement('div');
+    s.shade.className = 'chat-shade';
+    s.shell.append(s.shade);
+    s.shell.classList.add('chat-sliding');
+    if (s.chat) s.shell.classList.add('return-home');
+    s.layer.classList.add('slide-front');
   }
-  function settleChat(close) {
+  function slide(s,x) {
+    const offset = Math.max(0,Math.min(s.width,x));
+    s.layer.style.transform = 'translate3d('+offset+'px,0,0)';
+    if (s.under) s.under.style.transform = 'translate3d('+((offset-s.width)*.20)+'px,0,0)';
+    s.shade.style.opacity = String((s.under ? .16 : 0)*(1-offset/s.width));
+  }
+  function settleSwipe(close) {
     const s = swipe;
-    if (!s?.shade) return resetChatSwipe();
+    if (!s?.shade) return resetSwipe();
     if (s.finish) return;
     s.finish = event => {
       if (swipe!==s || (event && (event.target!==s.layer || event.propertyName!=='transform'))) return;
-      resetChatSwipe();
-      if (close && pages.lastElementChild===s.layer) {
-        back(); // Normal chat cleanup, read marker and list refresh.
-        clearPages(); // A search or notification list may be underneath the chat.
-      }
+      resetSwipe();
+      if (!close || (s.tab ? stack.length || section!==s.tab : pages.lastElementChild!==s.layer)) return;
+      back();
+      if (s.chat) clearPages(); // A chat opened via search still goes directly home.
     };
     if (matchMedia('(prefers-reduced-motion: reduce)').matches) return s.finish();
-    // Flush the last drag position even if the flick began and ended in one frame.
     s.layer.getBoundingClientRect();
     s.shell.classList.add('chat-settling');
-    slideChat(s,close ? s.width : 0);
+    slide(s,close ? s.width : 0);
     s.layer.addEventListener('transitionend',s.finish);
-    s.timer = setTimeout(s.finish,270); // WebView may skip the final transition event.
+    s.timer = setTimeout(s.finish,270);
   }
   document.addEventListener('pointerdown',e => {
     if (swipe) {
-      if (swipe.id!==e.pointerId) settleChat(false);
+      if (swipe.id!==e.pointerId) resetSwipe();
       return;
     }
-    // Some Android WebViews report an empty pointer type for touchscreen input.
-    if (!e.isPrimary || e.button!==0 || (e.pointerType && e.pointerType!=='touch')) return;
-    const layer = e.target.closest('.ec-chat')?.parentElement;
-    if (!layer || layer!==pages.lastElementChild || e.target.closest('.ec-compose,pre,.ec-table,.ec-tex-math')) return;
+    if (embedded || !e.isPrimary || e.button!==0 || (e.pointerType && e.pointerType!=='touch')) return;
+    const layer = pages.lastElementChild || (section && model?.ready ? home : null);
+    if (!layer?.contains(e.target) || e.target.closest('input,textarea,select,[contenteditable],.ec-compose,pre,.ec-table,.ec-tex-math,.ec-preview.zoomed,.dialog-swipe')) return;
     swipe = {id:e.pointerId,layer,shell:pages.parentElement,x:e.clientX,y:e.clientY,
+      chat:!!layer.querySelector('.ec-chat'),tab:layer===home?section:0,
       start:e.timeStamp,last:e.timeStamp,dx:0,speed:0};
   },true);
-  pages.addEventListener('pointermove',e => {
+  document.addEventListener('pointermove',e => {
     const s = swipe;
     if (!s || s.finish || s.id!==e.pointerId) return;
     const dx = e.clientX-s.x, dy = e.clientY-s.y;
     if (!s.shade) {
       if (Math.hypot(dx,dy)<12) return;
-      // Lock the first direction. Scrolling or a long press cannot turn into a back swipe.
-      if (dx<Math.abs(dy)*1.35 || e.timeStamp-s.start>440) return resetChatSwipe();
-      s.width = s.layer.offsetWidth;
-      s.shade = document.createElement('div');
-      s.shade.className = 'chat-shade';
-      s.shell.append(s.shade);
-      s.shell.classList.add('chat-sliding');
-      if (e.isTrusted) s.layer.setPointerCapture(s.id);
+      if (dx<Math.abs(dy)*1.35 || e.timeStamp-s.start>440) return resetSwipe();
+      beginSwipe(s);
+      if (e.isTrusted && !s.layer.querySelector('.ec-preview')) s.layer.setPointerCapture(s.id);
     }
     const elapsed = e.timeStamp-s.last;
     if (elapsed>0) s.speed = (dx-s.dx)/elapsed;
     s.dx = dx;
     s.last = e.timeStamp;
-    slideChat(s,dx);
-  },{passive:true});
-  pages.addEventListener('pointerup',e => {
+    slide(s,dx);
+  },{capture:true,passive:true});
+  document.addEventListener('pointerup',e => {
     const s = swipe;
     if (!s || s.finish || s.id!==e.pointerId) return;
-    if (!s.shade) return resetChatSwipe();
+    if (!s.shade) return resetSwipe();
     const speed = e.timeStamp-s.last<100 ? s.speed : 0;
-    settleChat(speed>-.5 && (s.dx>=s.width/3 || (s.dx>=48 && speed>.7)));
-  });
-  pages.addEventListener('pointercancel',e => {
-    if (swipe?.id===e.pointerId) settleChat(false);
-  });
-  pages.addEventListener('click',e => {
+    settleSwipe(speed>-.5 && (s.dx>=s.width/3 || (s.dx>=48 && speed>.7)));
+  },true);
+  document.addEventListener('pointercancel',e => {
+    if (swipe?.id===e.pointerId) settleSwipe(false);
+  },true);
+  document.addEventListener('click',e => {
     if (swipe?.shade) { e.preventDefault(); e.stopPropagation(); }
   },true);
-  window.addEventListener('blur',resetChatSwipe);
-  window.addEventListener('resize',resetChatSwipe);
-  document.addEventListener('visibilitychange',resetChatSwipe);
+  window.addEventListener('blur',resetSwipe);
+  window.addEventListener('resize',resetSwipe);
+  document.addEventListener('visibilitychange',resetSwipe);
 
   function sheet(title, choices) {
     const el = pushPage(`<div class="sheet"><div class="sheet-title">${esc(title)}</div>
@@ -284,7 +305,9 @@
     <span class="grow"><span class="cut">${esc(title)}</span>${desc?`<span class="sub cut">${esc(desc)}</span>`:''}</span>${right}</button>`;
   const arrow = icon('arrow',34,3.8);
   const readyBot = b => b.enabled !== false && b.connection_type !== '-';
-  const botStatus = b => !readyBot(b) ? '未启动' : b.connection_status || (b.connected?'已连接':'未连接');
+  const botStatus = b => !readyBot(b) ? '未启动' :
+    b.connection_type==='Webhook' && (!b.connection_status || b.connection_status.endsWith('接收中')) ?
+      'Webhook' : b.connection_status || (b.connected?'已连接':'未连接');
   function botNames(bot) {
     const names = new Map();
     const ids = Array.isArray(bot.bot_openids) ? bot.bot_openids : [];
@@ -316,6 +339,7 @@
     const page = overlay ? pushPage(html) : home;
     if (!overlay) {
       section = 0;
+      barStyle();
       home.innerHTML = html;
       call('sites').then(({sites}) => {
         const btn = home.querySelector('.sites-link');
@@ -425,6 +449,7 @@
   async function openPanel(route='',reopen=false,label='') {
     const scope = model;
     if (!scope || scope.panelOpen || embedded) return;
+    resetSwipe();
     scope.panelOpen = true;
     const allBots = section===1 && !reopen && route==='statistics' && scope.overview.filters.scope==='all';
     const name = label || panelEntries.find(p=>p[0]===route)?.[1] ||
@@ -601,6 +626,7 @@
       tab = 0;
     }
     home.className = '';
+    barStyle();
     const scope = model = {site,bots:[],chats:[],friends:[],groups:[],expanded:new Set(),
       contactLists:{},
       more:{},dirReady:{},dirError:{},positions:[0,0,0,0],prefs:{},ready:false};
@@ -623,6 +649,7 @@
       const p = scope.prefs;
       initGroups(p);
       p.read = p.read || {};
+      p.deleted ||= {};
       p.muted = p.muted || {};
       p.pinned = p.pinned || {};
       p.groupNumbers = p.groupNumbers || {};
@@ -655,6 +682,7 @@
   }
   function togglePin(item) {
     const key = ref(item), pinned = model.prefs.pinned;
+    delete model.prefs.deleted[key];
     if (pinned[key]) delete pinned[key];
     else pinned[key] = pinProfile(item);
     if (section!==0 || stack.length) toast(pinned[key]?'已置顶到消息列表':'已取消置顶');
@@ -663,6 +691,28 @@
     if (section===0 && pinned[key]) {
       home.querySelector(`.dialog-row[data-key="${CSS.escape(key)}"]`)?.scrollIntoView({block:'nearest'});
     }
+  }
+  function markRead(item) {
+    const key = ref(item);
+    if (item.last_time) model.prefs.read[key] = stamp(item);
+    closeDialogSwipe();
+    save();
+    render();
+  }
+  function deleteDialog(item) {
+    const key = ref(item), scope = model;
+    const last = item.last_time ? stamp(item) : scope.prefs.read[key];
+    sheet('从本机消息列表删除「'+(item.nickname || item.chat_id)+'」？聊天记录会保留，有新消息时会再次显示。',[
+      ['确认删除',() => {
+        if (scope!==model) return;
+        const current = scope.chats.find(c=>ref(c)===key);
+        if (current && stamp(current)!==last) return toast('已收到新消息，请重新确认');
+        delete scope.prefs.pinned[key];
+        if (last) scope.prefs.deleted[key] = scope.prefs.read[key] = last;
+        save();
+        render();
+      },'danger']
+    ]);
   }
   function unread(item) {
     const key = ref(item), seen = model.prefs.read[key];
@@ -733,6 +783,7 @@
     for (const item of rows) {
       const key = ref(item);
       all.set(key,item);
+      if (item.last_time && scope.prefs.deleted[key]!==stamp(item)) delete scope.prefs.deleted[key];
       if (scope.prefs.pinned[key]) scope.prefs.pinned[key] = pinProfile(item);
     }
     scope.chats = Array.from(all.values()).sort((a,b) => String(b.last_time).localeCompare(String(a.last_time)));
@@ -844,15 +895,16 @@
   function onChat(item) {
     if (!item || !model.bot) return;
     model.openKey = ref(item);
+    delete model.prefs.deleted[model.openKey];
     const latest = model.chats.find(c => ref(c)===ref(item));
     if (latest) { model.prefs.read[ref(item)] = stamp(latest); save(); }
     window.openChat({...item,...latest});
   }
 
   const isOverview = () => section === 1 || section === 3;
-  function header() {
+  function header(index=section) {
     const {bot,error} = model;
-    if (isOverview()) {
+    if (index===1 || index===3) {
       const name = section === 1 ? '可视统计' : '插件与模块';
       const all = section===1 && model.overview.filters.scope==='all';
       const sub = botSubtitle(bot,all);
@@ -866,17 +918,16 @@
     const online = bot && !error && (bot.connected || bot.connection_type === 'Webhook');
     const net = Elaina.network();
     const status = error?'连接失败':online?'在线':'离线';
-    const title = section || !bot ? esc(labels[section]) :
-      `<span class="grow"><span class="top-name"><span class="cut">${esc(bot.name || bot.appid)}</span>
-        <span class="bot-receive">(${online?'<i class="wheel"></i>接收中':esc(botStatus(bot))})</span></span>
+    const title = index || !bot ? esc(labels[index]) :
+      `<span class="grow"><span class="top-name"><span class="cut">${esc(bot.name || bot.appid)}</span></span>
         <span class="top-status"><i class="online-light ${online?'':'offline'}"></i>${status}${net?' - '+esc(net):''}</span></span>`;
     return `<header class="top"><button class="top-left" aria-label="切换站点或机器人，长按头像快速切换机器人" data-do="sites">
       <span class="top-face">${avatar(bot || {name:'Elaina'},76)}</span>${title}</button>
-      <button class="top-plus" aria-label="更多操作" data-do="plus">${section===2?icon('friend',45,5):icon('plus',48,4.6)}</button></header>`;
+      <button class="top-plus" aria-label="更多操作" data-do="plus">${index===2?icon('friend',45,5):icon('plus',48,4.6)}</button></header>`;
   }
-  function bottomNav() {
+  function bottomNav(index=section) {
     return `<nav class="nav">${labels.map((label,i) => {
-      const selected = section===i;
+      const selected = index===i;
       const count = i===0 ? model.chats.filter(c => unread(c) && !model.prefs.muted[ref(c)]).length : 0;
       const glyph = icons[i] + (selected && (i===0 || i===2)?'On':'');
       return `<button data-do="section" data-idx="${i}" class="${selected?'current':''}" aria-current="${selected?'page':'false'}">
@@ -908,19 +959,22 @@
         <span><span class="cut">${mention?'<span class="mention-all">[@全体成员] </span>':''}${esc(mention?preview.substring(7):preview)}</span>
         ${muted?`<span class="muted">${icon('mute',29,3.9)}</span>`:''}</span>
       </span></button>
-      <button class="dialog-pin" data-do="pin" data-key="${esc(key)}" aria-label="${action}${esc(name)}">${action}</button>
+      <button class="dialog-action dialog-pin" data-do="pin" data-key="${esc(key)}" aria-label="${action}${esc(name)}">${action}</button>
+      <button class="dialog-action dialog-read" data-do="read" data-key="${esc(key)}">标为已读</button>
+      <button class="dialog-action dialog-delete" data-do="delete-dialog" data-key="${esc(key)}">删除</button>
       </div>`;
   }
-  function messages() {
+  function messages(preview=false) {
     const {chats,loading,more,error,indexing} = model;
     // Keep both sections in message time order. Live rows supersede saved profiles.
     const missing = new Map(Object.entries(model.prefs.pinned)), pinned = [], regular = [];
     for (const chat of chats) {
+      if (model.prefs.deleted[ref(chat)]===stamp(chat)) continue;
       if (missing.delete(ref(chat))) pinned.push(chat);
       else regular.push(chat);
     }
     const rows = [...pinned,...missing.values(),...regular];
-    return `<div class="scroll" id="feed">
+    return `<div class="scroll" id="${preview?'preview-feed':'feed'}">
       <button class="msg-search" data-do="search">${icon('search',34,4.5)}搜索</button>
       ${error?blank(error,'reload','重新连接','pc'):''}
       ${rows.map(dialogRow).join('')}
@@ -1146,10 +1200,17 @@
   }
   function go(index) {
     if (!model?.ready) return;
+    resetSwipe();
     model.positions[section] = $('#feed')?.scrollTop || 0;
-    const repeated = section === index;
+    const previous = section, repeated = section === index;
     section = index;
+    barStyle();
     render();
+    if (!repeated && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      const lens = home.querySelector('.nav .current');
+      lens.style.setProperty('--from',(previous-index)*100+'%');
+      lens.classList.add('gliding');
+    }
     if ($('#feed')) $('#feed').scrollTop = repeated ? 0:model.positions[index];
     if (section === 2) run(loadContacts)();
     if (isOverview()) run(model.overview.load)(section,repeated);
@@ -1251,10 +1312,12 @@
         save(); render(); toast('已移至'+name);
       }]),['新建分组并移入',()=>editGroups(-1,item)]])]);
     choices.push([prefs.pinned[key]?'取消置顶':'置顶',() => togglePin(item)]);
+    if (section===0) choices.push(['标为已读',() => markRead(item)]);
     choices.push([prefs.muted[key]?'取消消息免打扰':'消息免打扰',() => {
       prefs.muted[key] = !prefs.muted[key]; save(); render();
       toast(prefs.muted[key]?'已关闭此会话的角标提醒':'已开启此会话的角标提醒');
     }]);
+    if (section===0) choices.push(['删除会话',() => deleteDialog(item),'danger']);
     sheet(item.nickname || item.chat_id,choices);
   }
   function plus() {
@@ -1322,11 +1385,13 @@
       case 'friends': await notifications('user'); break;
       case 'notices': await notifications('group'); break;
       case 'search': search(); break;
-      case 'pin': case 'options': case 'chat': case 'event-chat': {
+      case 'pin': case 'read': case 'delete-dialog': case 'options': case 'chat': case 'event-chat': {
         const key = btn.dataset.key || btn.dataset.idx;
         const item = allRows().find(c => ref(c)===key);
         if (!item) break;
         if (btn.dataset.do==='pin') togglePin(item);
+        else if (btn.dataset.do==='read') markRead(item);
+        else if (btn.dataset.do==='delete-dialog') deleteDialog(item);
         else if (btn.dataset.do==='options') options(item);
         else onChat(item);
         break;
@@ -1381,7 +1446,7 @@
     } else if (row===openSwipe) openSwipe = null;
   },true);
   home.addEventListener('click',e => {
-    if (e.target.closest('.dialog-pin')) return;
+    if (e.target.closest('.dialog-action')) return;
     if (closeDialogSwipe() && e.target.closest('.dialog-row')) e.stopPropagation();
   });
 

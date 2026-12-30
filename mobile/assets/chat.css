@@ -4,15 +4,17 @@
     background:#f0f0f2; color:#19191b; font-size:0.36rem;
 }
 .ec-chat [hidden], .ec-sheet [hidden] { display:none !important }
-/* The WebView owns vertical scrolling. Nested tables and code keep their own horizontal scroll. */
-.ec-toolbar, .ec-todo, .ec-scroll { touch-action:pan-y pinch-zoom }
-.chat-sliding #home { --sky:#eff3ff; pointer-events:none; will-change:transform }
-.chat-sliding #pages > .layer:not(:last-child) { visibility:hidden }
-.chat-sliding #pages > .layer:last-child {
-    box-shadow:-4px 0 18px #15233a26; will-change:transform;
+/* Keep horizontal scrolling native inside tables, code, and conversation actions. */
+#home, .layer, .scroll, .sheet, .ec-sheet, .ec-toolbar, .ec-todo, .ec-scroll { touch-action:pan-y pinch-zoom }
+.home-preview { position:absolute; inset:0; display:flex; flex-direction:column; background:var(--sky) }
+.chat-sliding.return-home #home { --sky:#eff3ff }
+.return-home #pages > .layer:not(:last-child) { visibility:hidden }
+.slide-under { pointer-events:none; will-change:transform }
+#shell .slide-front {
+    z-index:5; box-shadow:-4px 0 18px #15233a26; will-change:transform;
 }
-.chat-shade { position:absolute; inset:0; z-index:1; background:#172236; will-change:opacity }
-.chat-settling #home, .chat-settling #pages > .layer:last-child {
+.chat-shade { position:absolute; inset:0; z-index:4; background:#172236; will-change:opacity; pointer-events:none }
+.chat-settling :is(.slide-under,.slide-front) {
     transition:transform 220ms cubic-bezier(.2,.75,.2,1); pointer-events:none;
 }
 .chat-settling .chat-shade { transition:opacity 220ms cubic-bezier(.2,.75,.2,1) }
@@ -270,5 +272,10 @@
 .ec-quote button { width:0.72rem; height:0.68rem; padding:0.13rem }
 .ec-preview {
     position:absolute; inset:0; background:#000; display:flex; align-items:center; justify-content:center;
+    overflow:hidden; touch-action:none; -webkit-touch-callout:none;
 }
-.ec-preview img { max-width:100%; max-height:100% }
+.ec-preview img { max-width:100%; max-height:100%; flex:none; pointer-events:none; -webkit-user-drag:none }
+.ec-preview output {
+    position:absolute; bottom:0.42rem; padding:0.09rem 0.28rem; font-size:0.26rem; color:white;
+    background:#252832af; border:1px solid #ffffff47; border-radius:1rem; pointer-events:none;
+}

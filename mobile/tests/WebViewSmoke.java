@@ -66,7 +66,7 @@ final class WebViewSmoke {
     private final class Bridge {
         @JavascriptInterface public String network() { return "WiFi"; }
         @JavascriptInterface public int bottomInset() { return 0; }
-        @JavascriptInterface public void bars(boolean chat) {}
+        @JavascriptInterface public void bars(boolean chat, boolean root) {}
         @JavascriptInterface public void panelControl(int seq,String action,String args) {}
         @JavascriptInterface public void call(int seq, String action, String args) {
             if ("request".equals(action)) {
@@ -289,6 +289,24 @@ final class WebViewSmoke {
         click(user);
         expect("Unpin restores newest first and keeps badges",order+".startsWith('user.U1000012,group.G1000010,')"
                 +" && !document.querySelector('.dialog-row.is-pinned') && document.querySelector('.nav .badge')");
+        String key="[data-key='user.U1000012']";
+        click(".dialog-read"+key);
+        expect("Read clears both badges without opening chat","!document.querySelector('.nav .badge,.ec-chat')"
+                +" && !document.querySelector(\".dialog-row"+key+" .badge\")");
+        click(".dialog-delete"+key);
+        click(".sheet [data-back]");
+        expect("Cancel deletion retains conversation",order+".startsWith('user.U1000012,')");
+        click(".dialog-delete"+key);
+        click(".sheet .danger");
+        expect("Confirmed removal hides row","!"+order+".includes('user.U1000012')");
+        eval("window.beforeDeleteReload=true");
+        runner.runOnMainSync(()->view.reload());
+        expect("Deletion survives reload","!window.beforeDeleteReload && document.querySelectorAll('#feed .dialog-row').length===10"
+                +" && "+order+".includes('group.G1000010') && !"+order+".includes('user.U1000012')");
+        eval("App.api('/api/message/send',{appid:App.bot.appid,chat_type:'user',chat_id:'U1000012',"
+                +"msg_type:'text',content:'新消息恢复会话'}).then(()=>document.querySelector('.nav .current').click())");
+        expect("Only a new message brings the row back unread","document.querySelector(\".dialog-row"+key+" .badge\")"
+                +" && document.querySelector('.nav .badge')");
     }
 
     private void tabPanel(String feed, String route, int index) throws Exception {
@@ -352,8 +370,10 @@ final class WebViewSmoke {
         checkToolbarAtTop("#home .top");
         expect(label, "(()=>{const home=document.querySelector('#home'),current=home.querySelector('.nav .current');"
                 + "return !home.querySelector('.top .eyebrow') && getComputedStyle(home).backgroundColor==='rgb(239, 243, 255)'"
-                + " && [document.body,home,home.querySelector('.top')].every(el=>getComputedStyle(el).backgroundImage==='none')"
-                + " && current && getComputedStyle(current).color==='rgb(0, 155, 250)'})()");
+                + " && !home.querySelector('.top .wheel,.bot-receive') && !home.querySelector('.top').textContent.includes('接收中')"
+                + " && getComputedStyle(home).backgroundImage.includes('gradient')"
+                + " && getComputedStyle(home.querySelector('.nav')).boxShadow!=='none'"
+                + " && current && getComputedStyle(current).color==='rgb(0, 123, 212)'})()");
     }
 
     private void checkRankingLayout(boolean screenshots) throws Exception {
@@ -1109,6 +1129,17 @@ final class WebViewSmoke {
         click(first);
         expect("QQ photo opens in app", "document.querySelector('.ec-preview img')?.src===" + JSONObject.quote(QQ_DOWNLOAD)
                 + " && document.querySelector('.ec-preview img').naturalWidth>0");
+        eval("window.pinch=(type,id,x,y=210)=>document.querySelector('.ec-preview').dispatchEvent(new PointerEvent(type,"
+                +" {pointerType:'touch',pointerId:id,isPrimary:id===1,button:0,bubbles:true,clientX:x,clientY:y}));"
+                +"pinch('pointerdown',1,115);pinch('pointerdown',2,185);pinch('pointermove',1,45);pinch('pointermove',2,255)");
+        expect("Pinch triples image size without navigation","document.querySelector('.ec-preview.zoomed output')?.textContent==='300%'"
+                +" && !document.querySelector('.chat-sliding')");
+        eval("pinch('pointerup',2,255);pinch('pointermove',1,245);pinch('pointerup',1,245);document.querySelector('.ec-preview').click()");
+        expect("Panning stays in preview without dismissing","document.querySelector('.ec-preview.zoomed') && !document.querySelector('.chat-shade')");
+        eval("pinch('pointerdown',1,35);pinch('pointerdown',2,275);pinch('pointermove',1,144);pinch('pointermove',2,151);"
+                +"pinch('pointerup',2,151);pinch('pointerup',1,144)");
+        expect("Pinch back to fitted size","document.querySelector('.ec-preview:not(.zoomed) output')?.hidden");
+        eval("pinch('pointerdown',1,130);pinch('pointerup',1,130)");
         click(".ec-preview");
         expect("QQ preview returns to chat", "!document.querySelector('.ec-preview') && document.querySelector("
                 + JSONObject.quote(first) + ")?.naturalWidth>0");
@@ -1137,6 +1168,17 @@ final class WebViewSmoke {
         eval("chatPointer('pointerdown',50,200);chatPointer('pointermove',260,201);chatPointer('pointerup',260,201)");
         expect("Swipe bypasses search and restores the home page","!document.querySelector('#pages .layer,.chat-shade')"
                 + " && document.querySelector('#feed .dialog-row') && !document.querySelector('#home').style.transform");
+        eval("window.swipePage=sel=>{chatPointer('pointerdown',35,205,sel);chatPointer('pointermove',263,207,sel);"
+                +"chatPointer('pointerup',263,207,sel)}");
+        click(".nav [data-idx='2']");
+        click(".top-plus");
+        eval("swipePage('.sheet')");
+        expect("Swipe only dismisses the active sheet","!document.querySelector('#pages .layer') && document.querySelector('.nav .current[data-idx=\"2\"]')");
+        eval("swipePage('#home .top')");
+        expect("Secondary tab slides back to messages","document.querySelector('#feed .dialog-row') && !document.querySelector('.home-preview,.slide-front')");
+        click("#feed .msg-search");
+        eval("swipePage('.search-page .scroll')");
+        expect("Search slides back to messages","!document.querySelector('#pages .layer,.chat-shade')");
     }
 
     private void checkBotMentions(boolean screenshots) throws Exception {
@@ -1446,10 +1488,10 @@ final class WebViewSmoke {
             click("#feed .dialog-row[data-key='group.G1000010']");
             expect("Group history", "document.querySelector('.ec-log') && document.querySelector('.ec-log').textContent.includes('必须要下个模拟器吗')");
             expect("Group announcement", "document.querySelector('.ec-todo:not([hidden])')");
-            expect("Conversation and toolbar keep plain QQ backgrounds",
+            expect("Conversation and toolbar share the translucent theme",
                     "(()=>{const chat=document.querySelector('.ec-chat');"
-                    + "return !chat.querySelector('.eyebrow') && [chat.closest('.layer'),chat,chat.querySelector('.ec-toolbar')]"
-                    + ".every(el=>el && getComputedStyle(el).backgroundImage==='none')})()");
+                    + "return !chat.querySelector('.eyebrow') && [chat,chat.querySelector('.ec-compose'),chat.querySelector('.ec-toolbar')]"
+                    + ".every(el=>el && getComputedStyle(el).backgroundImage.includes('gradient'))})()");
             expect("Group title keeps receive indicator without verification icon",
                     "!document.querySelector('.ec-title .ec-gold') && document.querySelector('.ec-title [aria-label=消息接收范围]')");
             checkToolbarAtTop(".ec-toolbar");

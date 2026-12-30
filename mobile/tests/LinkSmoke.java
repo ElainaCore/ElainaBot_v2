@@ -130,6 +130,22 @@ final class LinkSmoke {
             return null;
         });
     }
+    static void swipeEdge(Instrumentation runner, View root) throws Exception {
+        long down=SystemClock.uptimeMillis();
+        for(int i=0;i<=9;i++){
+            int step=i;
+            runner.runOnMainSync(()->{
+                int action=step==0?MotionEvent.ACTION_DOWN:step==9?MotionEvent.ACTION_UP:MotionEvent.ACTION_MOVE;
+                MotionEvent e=MotionEvent.obtain(down,SystemClock.uptimeMillis(),action,
+                        root.getWidth()*(.04f+.07f*Math.min(8,step)),root.getHeight()*.4f,0);
+                e.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+                try { root.dispatchTouchEvent(e); } finally { e.recycle(); }
+                if(step==8 && ((ViewGroup)root).getChildAt(0).getTranslationX()<root.getWidth()/2f)
+                    throw new AssertionError("Page did not track the edge swipe");
+            });
+            Thread.sleep(22);
+        }
+    }
     int run(boolean screenshots) throws Exception {
         String first="document.readyState==='complete' && document.querySelector('#next') && typeof Elaina==='undefined'";
         try {
@@ -149,7 +165,7 @@ final class LinkSmoke {
             tap("blank");
             expect("document.readyState==='complete' && document.querySelector('#detail') && location.pathname==='/link-test/next'");
             check(ui(web::canGoBack),"New-window link has a previous page");
-            runner.runOnMainSync(activity::onBackPressed);
+            swipeEdge(runner,root);
             expect(first);
             return checks;
         } finally {

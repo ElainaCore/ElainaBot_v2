@@ -203,7 +203,10 @@ public class LinkActivity extends Activity {
         progress = new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);
         page.addView(progress,-1,dp(2));
         root.addView(page,new LinearLayout.LayoutParams(-1,0,1));
-        setContentView(root);
+        BackSwipeLayout screen = new BackSwipeLayout(this);
+        screen.addView(root,new FrameLayout.LayoutParams(-1,-1));
+        screen.setBackAction(this::onBackPressed);
+        setContentView(screen);
     }
 
     private View tool(String name,View.OnClickListener click) {

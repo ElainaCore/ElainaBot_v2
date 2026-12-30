@@ -448,10 +448,52 @@ final class EmbeddedSmoke {
         }
     }
 
+    private void pinchPhoto(boolean screenshots) throws Exception {
+        // Network images are disabled in the shell test, including HTTPS app assets.
+        try(java.io.InputStream in=activity.getAssets().open("elaina.png");
+            java.io.ByteArrayOutputStream bytes=new java.io.ByteArrayOutputStream()){
+            byte[] buf=new byte[8192];
+            for(int n;(n=in.read(buf))!=-1;) bytes.write(buf,0,n);
+            eval(shell,"previewPhoto('data:image/png;base64,"+
+                    android.util.Base64.encodeToString(bytes.toByteArray(),android.util.Base64.NO_WRAP)+"',()=>{})");
+        }
+        expect(shell,"Viewer image decoded","document.querySelector('.ec-preview img')?.naturalWidth>0");
+        long down=SystemClock.uptimeMillis();
+        for (int step=0;step<=12;step++) {
+            int i=step;
+            ui(()->{
+                int count=(i==0 || i==12)?1:2;
+                int action=i==0?MotionEvent.ACTION_DOWN:i==1?MotionEvent.ACTION_POINTER_DOWN|256:
+                        i==11?MotionEvent.ACTION_POINTER_UP|256:i==12?MotionEvent.ACTION_UP:MotionEvent.ACTION_MOVE;
+                MotionEvent.PointerProperties[] props=new MotionEvent.PointerProperties[count];
+                MotionEvent.PointerCoords[] coords=new MotionEvent.PointerCoords[count];
+                for(int j=0;j<count;j++){
+                    props[j]=new MotionEvent.PointerProperties();
+                    props[j].id=j;
+                    props[j].toolType=MotionEvent.TOOL_TYPE_FINGER;
+                    coords[j]=new MotionEvent.PointerCoords();
+                    coords[j].pressure=1;
+                    coords[j].x=root.getWidth()*(.5f+(j==0?-1:1)*(.1f+.02f*Math.min(9,Math.max(0,i-1))));
+                    coords[j].y=root.getHeight()*.5f;
+                }
+                MotionEvent event=MotionEvent.obtain(down,SystemClock.uptimeMillis(),action,count,props,coords,
+                        0,0,1,1,0,0,android.view.InputDevice.SOURCE_TOUCHSCREEN,0);
+                try { root.dispatchTouchEvent(event); } finally { event.recycle(); }
+                return null;
+            });
+            Thread.sleep(25);
+        }
+        expect(shell,"Native pinch is retained after both fingers lift",
+                "parseInt(document.querySelector('.ec-preview.zoomed output')?.textContent)>200 && !document.querySelector('.chat-shade')");
+        if(screenshots) capture("photo-zoom");
+        eval(shell,"App.back()");
+    }
+
     private void swipeBackFromChat(boolean screenshots) throws Exception {
         eval(shell,"{const feed=document.querySelector('#feed');feed.scrollTop=48;window.beforeSwipe=feed.scrollTop}");
         click(shell,"#feed .dialog-row[data-key='group.G1000010']");
         expect(shell,"Swipe test chat is ready","document.querySelector('.ec-log .ec-bubble')");
+        pinchPhoto(screenshots);
         eval(shell,"document.querySelector('.ec-draft').textContent='草稿保留'");
         String restored = "!document.querySelector('.chat-shade,.ec-sheet,.ec-action-layer')"
                 +" && document.querySelector('.ec-draft')?.textContent==='草稿保留'"
@@ -476,7 +518,7 @@ final class EmbeddedSmoke {
         expect(shell,"Pinned group precedes the latest chat",first+"==='group.G1000012' && document.querySelector('.is-pinned .dialog-pin-mark')");
         swipeDialog("group.G1000013");
         if (screenshots) capture("message-pin");
-        runner.runOnMainSync(activity::onBackPressed);
+        LinkSmoke.swipeEdge(runner,root);
         expect(shell,"Back closes the swipe action","[...document.querySelectorAll('.dialog-swipe')].every(el=>el.scrollLeft===0)");
         hold(".dialog-row.is-pinned");
         expect(shell,"Hold offers unpin without entering chat","!document.querySelector('.ec-chat')"
@@ -736,7 +778,7 @@ final class EmbeddedSmoke {
             click(shell,".panel-bar [data-panel=refresh]");
             expect(panel,"Inline refresh","document.querySelector('#result')?.textContent==='' && document.body.dataset.platform==='Linux'");
             checkMode(false);
-            runner.runOnMainSync(activity::onBackPressed);
+            LinkSmoke.swipeEdge(runner,root);
             returned("document.querySelector('#feed [data-kind=plugin].selected') && Math.abs(document.querySelector('#feed').scrollTop-previousY)<2");
             if ("true".equals(eval(shell,"!!document.querySelector(\"#feed [data-route='custom/starrail']\")")))
                 starRail(screenshots);

@@ -36,10 +36,11 @@ public final class MainActivity extends Activity {
     private SiteClient client;
     private VoicePlayer voice;
     private int picking = -1;
-    private FrameLayout screen, panelArea;
+    private BackSwipeLayout screen;
+    private FrameLayout panelArea;
     private PanelHost panel;
     private int panelSeq = -1;
-    private boolean paused;
+    private boolean paused, rootPage;
     private volatile int bottomInset;
     private final MediaPicker.Picker picker = new MediaPicker.Picker();
 
@@ -66,7 +67,7 @@ public final class MainActivity extends Activity {
         CookieManager.getInstance().setAcceptCookie(false);
         view.setWebViewClient(new Assets());
         view.addJavascriptInterface(new Bridge(), "Elaina");
-        screen = new FrameLayout(this);
+        screen = new BackSwipeLayout(this);
         screen.addView(view,new FrameLayout.LayoutParams(-1,-1));
         setContentView(screen);
         view.setOnApplyWindowInsetsListener((v, bars) -> {
@@ -173,6 +174,7 @@ public final class MainActivity extends Activity {
                         if (panelSeq != seq || isFinishing() || isDestroyed()) return;
                         try {
                             screen.addView(panelArea);
+                            screen.setBackAction(this::onBackPressed);
                             panel = new PanelHost(this,panelArea,session,params.optString("route"),
                                 params.optBoolean("allBots"),new PanelHost.Listener() {
                                     @Override public void onTitle(String title) {
@@ -196,6 +198,7 @@ public final class MainActivity extends Activity {
         } catch (Exception e) { finishPanel(seq,failure); }
     }
     private void removePanel() {
+        screen.setBackAction(rootPage ? this::onBackPressed : null);
         panelSeq = -1;
         if (panel != null) panel.destroy();
         if (panelArea != null) screen.removeView(panelArea);
@@ -287,8 +290,12 @@ public final class MainActivity extends Activity {
             if (nc.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) return "以太网";
             return "网络";
         }
-        @JavascriptInterface public void bars(boolean chat) {
+        @JavascriptInterface public void bars(boolean chat, boolean root) {
             runOnUiThread(() -> {
+                // The shell animates its own stack. Only the root and web documents
+                // need native edge navigation, using the normal Android back path.
+                rootPage = root;
+                if (panelArea == null) screen.setBackAction(root ? MainActivity.this::onBackPressed : null);
                 getWindow().setStatusBarColor(Color.parseColor(chat ? "#f1f1f1" : "#eff3ff"));
                 getWindow().setNavigationBarColor(Color.parseColor(chat ? "#f7f7f7" : "#f4f5f9"));
             });

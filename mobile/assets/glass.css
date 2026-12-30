@@ -1,0 +1,93 @@
+/* Translucent controls sit above the content. Keep the text and photos sharp. */
+:root {
+    --glass:linear-gradient(130deg,#ffffffd9,#ffffff87 44%,#eef5ff9c 76%,#ffffffcc);
+    --rim:inset 0 1px 0 #fff,inset 0 0 0 1px #ffffff9c,inset 0 -1px 1px #a1b5d338;
+    --lift:0 .08rem .24rem #35588e12,0 .02rem .04rem #35588e08;
+    --frost:saturate(165%) blur(18px);
+    --ice:radial-gradient(ellipse 90% 42% at 12% 0%,#d7ecffbd,transparent),
+          radial-gradient(ellipse 82% 48% at 105% 65%,#e0defc91,transparent),
+          linear-gradient(165deg,#f1f4ff,#f5f9ff 48%,#eef4ff);
+}
+#home:not(.login),.home-preview,.ec-chat,.layer.ec-group-details,.layer.admin-center {
+    background-image:var(--ice);
+}
+#home>.top,.home-preview>.top,.layer .page-title,.panel-bar,.ec-info-toolbar,.ec-toolbar {
+    background:linear-gradient(116deg,#ffffff6b,#ffffff26 52%,#f6faff85);
+    box-shadow:inset 0 -1px 0 #ffffff7a;
+}
+.top .top-plus,.msg-search,.searchbox label,.ec-todo,.ec-info-block,.ec-compose .ec-draft {
+    background:var(--glass); box-shadow:var(--rim),var(--lift);
+}
+.top .top-plus {
+    width:.77rem; height:.77rem; margin-right:.19rem; border-radius:50%; color:#1c3554;
+}
+.top .top-plus svg { width:.44rem; height:.44rem }
+.top-name { font-weight:550 }
+.top-status { color:#455970 }
+.msg-search { border-radius:.48rem; color:#66768c; font-size:.32rem }
+.dialog-meta time { color:#77869c }
+.dialog-meta>span+span { color:#69768b }
+.dialog-row.is-pinned { background:linear-gradient(105deg,#cee7ff9c,#dee9ff99) }
+.dialog-pin { border-radius:.24rem 0 0 .24rem }
+.dialog-action { box-shadow:inset 0 1px 0 #ffffff52 }
+#shell { --nav-height:1.22rem }
+#shell .nav {
+    position:absolute; bottom:.06rem; left:.24rem; right:.24rem; border:0;
+    border-radius:1rem; padding:.08rem; gap:.04rem; background:var(--glass),#f1f6ff91;
+    box-shadow:var(--rim),0 .12rem .55rem #24447924,0 .02rem .08rem #24447910;
+}
+#shell.embedded .nav { bottom:0 }
+.home-content>.scroll { padding-bottom:calc(var(--nav-height) + .3rem); scroll-padding-bottom:calc(var(--nav-height) + .3rem) }
+#shell .nav button {
+    padding:0; gap:.04rem; border-radius:1rem; color:#37445a;
+    transition:transform .2s cubic-bezier(.2,.9,.2,1.45),color .16s;
+}
+#shell .nav button:active { transform:scale(.91) }
+#shell .nav .current {
+    color:#007bd4; font-weight:600; position:relative; isolation:isolate;
+}
+#shell .nav .current::before {
+    content:""; position:absolute; inset:0; z-index:-1; border-radius:inherit; pointer-events:none;
+    background:linear-gradient(150deg,#f0fbffd9 5%,#a8daff70 60%,#b8ceff70);
+    box-shadow:inset 0 1px 1px #fff,inset 0 -1px 1px #8abcec42,0 .03rem .12rem #457dcc16;
+}
+#shell .nav .gliding::before { animation:glide .36s cubic-bezier(.21,.75,.24,1) }
+@keyframes glide {
+    from { transform:translateX(var(--from)) }
+    52% { transform:translateX(calc(var(--from)*.17)) scale(1.13,.92) }
+    80% { transform:translateX(calc(var(--from)*-.018)) scale(.98,1.03) }
+    to { transform:none }
+}
+.nav button>span .badge { top:-.08rem }
+.ec-todo,.ec-info-block { border-radius:.32rem }
+.ec-chat .ec-compose {
+    background:linear-gradient(125deg,#ffffffad,#f2f7ff8c 67%,#ffffffbf);
+    box-shadow:inset 0 1px 0 #ffffffec,0 -.07rem .32rem #2545730c;
+    padding-top:.18rem; border-radius:.36rem .36rem 0 0;
+}
+.ec-compose .ec-draft { background-color:#ffffff80; border-radius:.39rem }
+.ec-chat .ec-send { border-radius:.4rem; box-shadow:inset 0 1px 1px #ffffff80 }
+.ec-tools .ec-btn { color:#263955 }
+.sheet-wrap,.ec-shade { background:#1320394f }
+.sheet,.bot-picker,.ec-sheet {
+    background:var(--glass),#f3f7ffd9; box-shadow:var(--rim),0 -.15rem .6rem #16264615;
+    border-radius:.44rem .44rem 0 0;
+}
+.sheet-title,.sheet button,.sheet .field { background:#ffffff59; border-top-color:#b6c4d83b }
+.sheet-title { color:#596677 }
+.ec-action-menu {
+    background:linear-gradient(155deg,#49586ed9,#1b263bdb);
+    box-shadow:inset 0 1px 1px #ffffff66,0 .11rem .32rem #15284133;
+}
+.ec-action-menu::before { border-bottom-color:#425169e8 }
+.ec-action-menu.ec-above::before { border-bottom-color:#243147e8 }
+@supports ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))) {
+    #shell .nav,.ec-action-menu,.ec-todo,.sheet,.bot-picker,.ec-sheet,.ec-compose,.ec-preview output {
+        -webkit-backdrop-filter:var(--frost); backdrop-filter:var(--frost);
+    }
+    #shell .nav { background:var(--glass) }
+    .sheet,.bot-picker,.ec-sheet { background:var(--glass),#f3f7ff99 }
+}
+@media (prefers-reduced-motion:reduce) {
+    #shell .nav button { transition:none }
+}

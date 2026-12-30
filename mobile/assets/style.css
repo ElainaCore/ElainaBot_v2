@@ -34,7 +34,6 @@ body.talking{--sky:#f1f1f1;--nav:#f7f7f7}
 .top-face img{pointer-events:none;-webkit-user-drag:none}
 .top-face .face{border:0.02rem solid white}
 .top-name{display:flex;align-items:center;min-width:0;font-size:0.35rem;line-height:1.36}
-.bot-receive{flex:none;margin-left:0.1rem;font-size:0.31rem}
 .top-left>.grow{transform:translateY(0.05rem)}
 .top-status{display:flex;align-items:center;font-size:0.22rem;gap:0.07rem;line-height:1.45}
 .online-light{background:#18db95;width:0.2rem;height:0.2rem;border-radius:50%;margin-left:0.02rem}
@@ -73,7 +72,9 @@ body.talking{--sky:#f1f1f1;--nav:#f7f7f7}
 .dialog-row{flex:0 0 100%;min-width:0;scroll-snap-align:start}
 .dialog-row.is-pinned{background:#e0eaff}
 .dialog-pin-mark{display:flex;flex:none;color:#218ef2}
-.dialog-pin{flex:none;min-width:48px;padding:0 0.38rem;scroll-snap-align:end;text-align:center;white-space:nowrap;font-size:0.34rem;color:white;background:var(--blue)}
+.dialog-action{flex:none;min-width:48px;padding:0 0.3rem;text-align:center;white-space:nowrap;font-size:0.31rem;color:white;background:var(--blue)}
+.dialog-read{background:#637596}
+.dialog-delete{background:#eb4749;scroll-snap-align:end}
 .dialog-row:active,.contact-row:active,.setting:active,.group-head:active{opacity:1;background:#00000009}
 .dialog-face{position:relative;flex:none}
 .dialog-meta{flex:1;min-width:0}

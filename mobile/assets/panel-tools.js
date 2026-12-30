@@ -31,7 +31,8 @@ window.stationTools = async function () {
   const active = b => b.connection_type && b.connection_type!=='-';
   const botName = b => b.name || b.appid;
   const status = b => !active(b) ? (b.enabled===false?'已停用':'未启动') :
-    b.connection_status || (b.connection_type==='Webhook'?'等待接收中':b.connected?'已连接':'未连接');
+    b.connection_type==='Webhook' && (!b.connection_status || b.connection_status.endsWith('接收中')) ?
+      'Webhook' : b.connection_status || (b.connected?'已连接':'未连接');
   const botRow = b => `${mark('bot',active(b)?'':'st-grey')}
     ${line(botName(b),[b.appid,String(b.appid)===appid?'当前机器人':''].filter(Boolean).join(' · '))}
     <span class="st-status ${active(b) && (b.connected || b.connection_type==='Webhook')?'st-ok':''}">${esc(status(b))}</span>`;
