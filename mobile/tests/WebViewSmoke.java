@@ -293,6 +293,14 @@ final class WebViewSmoke {
                 + "new Set([...document.querySelectorAll('#feed .dialog-row[data-do=chat]')].map(el=>el.dataset.key)).size===11");
     }
 
+    private void expectMemberMenu(String uid) throws Exception {
+        expect("Member menu before opening a private chat with "+uid,
+                "document.querySelectorAll('.ec-chat').length===1"
+                +" && document.querySelector('#pages > :last-child.ec-profile .ec-meta')?.textContent.includes('"+uid+"')"
+                +" && document.querySelector('.ec-profile [data-private-chat]')?.textContent==='进入私聊'"
+                +" && document.querySelector('.ec-profile [data-user-groups]')");
+    }
+
     private void checkMessageStream() throws Exception {
         String send="text=>App.api('/api/message/send',{appid:App.bot.appid,chat_type:'group',"
                 +"chat_id:'G1000014',msg_type:'text',content:text})";
@@ -307,7 +315,9 @@ final class WebViewSmoke {
                 "document.querySelector('.ec-log .ec-mine:last-child blockquote')?.textContent.includes('实时预览测试')"
                 +" && !document.querySelector('.ec-earlier').textContent.includes('正在加载')");
         click(".ec-log [data-message*='/live-']:not(.ec-mine) > .face");
-        expect("An unflushed message opens the sender's own history",
+        expectMemberMenu("U1000010");
+        click(".ec-profile [data-private-chat]");
+        expect("Private chat from an unflushed message opens the sender's own history",
                 "document.querySelector('#pages > :last-child .ec-log')?.textContent.includes('你好，冷曦Elaina')");
         lastSend=null;
         fill("#pages > :last-child .ec-draft","仅私聊可见");
@@ -1340,6 +1350,10 @@ final class WebViewSmoke {
                 + "return check([{is_you:true}]) && check([{bot:true,id:'other'}]) && check([{is_you:'true',id:'other'}])"
                 + " && check([{is_you:true,id:'other'}],'other-group') && !ElainaRich.botMentions('{','<@other>','G').length})()");
         if (screenshots) capture("bot-mention");
+        click(".ec-log [data-act=mention][data-value=LATE100001]");
+        expect("The active bot has no private chat action",
+                "document.querySelector('.ec-profile .ec-meta') && !document.querySelector('.ec-profile [data-private-chat]')");
+        eval("App.back()");
         click(".ec-toolbar [data-act=back]");
     }
 
@@ -1501,7 +1515,12 @@ final class WebViewSmoke {
         eval("box.focus();getSelection().collapse(box,2);document.execCommand('delete')");
         expect("A single backspace removes the entire mention","box.textContent==='你好 ，收到啦' && !box.querySelector('.ec-draft-mention')");
         eval(draft+".blur();"+avatar+"heldPointer('pointerup');window.groupY=document.querySelector('.ec-scroll').scrollTop;heldClick()");
-        expect("Tap opens a private chat with a separate composer",
+        expectMemberMenu("U1000010");
+        expect("Avatar menu keeps all permitted moderation actions",
+                "['mute','unmute','remove-member','blacklist'].every(key=>document.querySelector('.ec-profile [data-'+key+']'))");
+        if (screenshots) capture("member-actions");
+        click(".ec-profile [data-private-chat]");
+        expect("Choosing private chat opens a separate composer",
                 "document.querySelectorAll('.ec-chat').length===2 && !document.querySelector('.ec-profile')"
                 +" && document.querySelector('#pages > :last-child .ec-title span')?.textContent==='江山雾笼烟雨瑶'"
                 +" && !document.querySelector('#pages > :last-child .ec-draft').textContent"
@@ -1513,8 +1532,10 @@ final class WebViewSmoke {
                 +" && Math.abs(document.querySelector('.ec-scroll').scrollTop-groupY)<2");
         eval("[...document.querySelectorAll('.ec-log .ec-bubble')].find(e=>e.textContent==='"+text+"')"
                 +".closest('.ec-row').querySelector('.ec-nick').click()");
-        expect("Nickname still opens profile","document.querySelector('.ec-profile .ec-meta')?.textContent.includes('U1000010')");
-        eval("App.back()");
+        expectMemberMenu("U1000010");
+        click(".ec-profile [data-cancel]");
+        expect("Dismissing member actions stays in the group",
+                "!document.querySelector('.ec-profile') && document.querySelectorAll('.ec-chat').length===1 && box.textContent==='你好 ，收到啦'");
         fill(".ec-draft","");
         eval("startHold('长按消息就能看到菜单',true)");
         Thread.sleep(570);
@@ -1622,6 +1643,9 @@ final class WebViewSmoke {
         expect("Owner and admin precede members in the 15 previews",
                 "[...document.querySelectorAll('[data-preview-member]')].slice(0,3).map(el=>el.dataset.previewMember).join(',')==="+topMembers);
         click("[data-preview-member=U1000011] .face");
+        expectMemberMenu("U1000011");
+        expect("Administrator profile offers private chat without moderation","!document.querySelector('.ec-profile [data-mute]')");
+        click(".ec-profile [data-private-chat]");
         expect("Preview avatar selects the right member",
                 "document.querySelector('#pages > :last-child .ec-title span')?.textContent==='杰宝软糖喵'");
         eval("App.back()");
@@ -1642,7 +1666,9 @@ final class WebViewSmoke {
         fill(".ec-member-search","U100001");
         expect("Member filtering keeps the same role order","document.querySelectorAll('.ec-members [data-member]').length===8 && "+order);
         click(".ec-members [data-member=U1000014] .face");
-        expect("Filtered avatar starts a chat with no prior conversation",
+        expectMemberMenu("U1000014");
+        click(".ec-profile [data-private-chat]");
+        expect("Filtered member menu starts a chat with no prior conversation",
                 "document.querySelector('#pages > :last-child .ec-title span')?.textContent==='星海'"
                 +" && document.querySelector('#pages > :last-child .ec-earlier').textContent==='暂无聊天记录'");
         eval("App.back()");

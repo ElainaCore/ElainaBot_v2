@@ -170,7 +170,7 @@
         const person = mine ? bot : {type:'user', chat_id:message.user_id, nickname:name};
         const sender = group ? `<div class="ec-name">${roleBadge(role)}<span class="ec-nick">${esc(name)}</span></div>` : '';
         const delivery = message.delivery ? `<span class="ec-delivery" role="status" data-delivery="${esc(message.delivery)}">${esc(message.delivery)}</span>` : '';
-        const action = group && !mine && message.user_id ? `和${name}私聊` : '';
+        const action = group && !mine && message.user_id ? `查看${name}的成员资料和操作` : '';
         return `<div data-message="${esc(keyOf(message))}" class="ec-row${mine ? ' ec-mine' : ''}">${avatar(person,87,action)}<div class="ec-stack">${sender}${messageBody(message,names)}${delivery}</div></div>`;
     }
 
@@ -860,18 +860,22 @@
             if (canRemove) bind(page,'[data-remove-member]',()=>ask('remove','移出本群','确定将该成员移出本群吗？此操作不会将对方加入黑名单。'));
             if (canBlacklist) bind(page,'[data-blacklist]',()=>ask('blacklist','拉黑','确定将该成员加入本群黑名单吗？仅对当前群生效，不会同时移出群聊。'));
         }
-        function openMember(event,uid,nickname,onRemoved) {
-            const id = String(uid || '');
-            if (!alive() || !group || !id) return;
-            if (!event.target.closest('.face') || botNames.has(id)) return profile(id,nickname,onRemoved);
-            if (id.length>128 || /[<>\s]/.test(id)) return toast('成员 ID 无效');
-            ElainaVoice.stop();
-            App.openPrivateChat(id,nickname || names.get(id) || id);
-        }
-        async function profile(uid,nickname,onRemoved) {
+        async function profile(userId,nickname,onRemoved) {
+            const uid = String(userId || '');
+            if (!alive() || !group || !uid) return;
+            const canChat = !botNames.has(uid);
             const page = sheet(nickname || uid,`<div class="ec-profile-data">正在读取群身份…</div>
-                <button data-user-groups>查看所在群聊</button><div class="ec-moderation"></div>`);
+                <div${canChat?' class="ec-detail-actions"':''}>
+                    ${canChat?'<button class="ec-primary" data-private-chat>进入私聊</button>':''}
+                    <button data-user-groups>查看所在群聊</button>
+                </div><div class="ec-moderation"></div>`);
             page.classList.add('ec-profile');
+            if (canChat) bind(page,'[data-private-chat]',()=>{
+                if (uid.length>128 || /[<>\s]/.test(uid)) return toast('成员 ID 无效');
+                ElainaVoice.stop();
+                App.back();
+                App.openPrivateChat(uid,nickname || names.get(uid) || uid);
+            });
             bind(page,'[data-user-groups]',()=>userGroups(uid));
             const fields = page.querySelector('.ec-profile-data');
             try {
@@ -908,7 +912,7 @@
             }
             list.onclick = e => {
                 const id = e.target.closest('[data-member]')?.dataset.member;
-                if (id) openMember(e,id,members.find(m=>m.user_id===id)?.nickname,removed=>{
+                if (id) profile(id,members.find(m=>m.user_id===id)?.nickname,removed=>{
                     renderGrid(members,removed);
                     offset=0;
                     nextPage().catch(e=>{ if (present(page)) toast(e.message); });
@@ -1172,7 +1176,7 @@
                         <span class="cut">${esc(nickname)}</span></button>`).join('');
                 grid.onclick = e => {
                     const button = e.target.closest('[data-preview-member]');
-                    if (button) openMember(e,button.dataset.previewMember,button.querySelector('.cut').textContent,
+                    if (button) profile(button.dataset.previewMember,button.querySelector('.cut').textContent,
                         removed=>renderGrid(members,removed));
                 };
             }
@@ -1537,7 +1541,7 @@
                 const message = entries.get(key)?.message;
                 if (!message || message.delivery) return;
                 if (group && e.target.closest('.face,.ec-name') && !message.is_self && message.user_id)
-                    openMember(e,message.user_id,message.nickname);
+                    profile(message.user_id,message.nickname);
                 else messageMenu(message);
                 return;
             }
