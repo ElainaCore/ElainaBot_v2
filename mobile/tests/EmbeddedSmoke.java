@@ -396,12 +396,18 @@ final class EmbeddedSmoke {
     }
     private void swipeDialog(String key) throws Exception {
         String selector = ".dialog-row[data-key='"+key+"']";
+        // Pinning replaces the rows. Let the detached WebView update its native hit
+        // targets before dispatching a new swipe, just as for the avatar gesture.
+        expect(shell,"Dialog is ready for a swipe: "+key,
+                "(()=>{const b=document.querySelector("+JSONObject.quote(selector)+"),r=b?.getBoundingClientRect();"
+                +"return r && r.width>0 && b.contains(document.elementFromPoint(r.left+.8*r.width,r.top+r.height/2))})()");
+        Thread.sleep(150);
         JSONArray rect = new JSONArray(eval(shell,"(()=>{const r=document.querySelector("+JSONObject.quote(selector)+").getBoundingClientRect();"
-                +"return [r.width*devicePixelRatio,(r.top+r.height/2)*devicePixelRatio]})()"));
+                +"return [r.width*devicePixelRatio,(r.top+r.height/2)*devicePixelRatio,r.left*devicePixelRatio]})()"));
         long down = SystemClock.uptimeMillis();
         for (int i=0;i<=9;i++) {
             int action = i==0 ? MotionEvent.ACTION_DOWN : i==9 ? MotionEvent.ACTION_UP : MotionEvent.ACTION_MOVE;
-            float x = (float)(rect.getDouble(0)*(.8-.06*Math.min(i,8)));
+            float x = (float)(rect.getDouble(2)+rect.getDouble(0)*(.8-.06*Math.min(i,8)));
             ui(() -> {
                 MotionEvent event = MotionEvent.obtain(down,SystemClock.uptimeMillis(),action,x,(float)rect.getDouble(1),0);
                 event.setSource(android.view.InputDevice.SOURCE_TOUCHSCREEN);
@@ -410,7 +416,7 @@ final class EmbeddedSmoke {
             });
             Thread.sleep(24);
         }
-        expect(shell,"Swipe reveals a tappable pin action without opening chat",
+        expect(shell,"Swipe reveals a tappable pin action without opening chat: "+key,
                 "(()=>{const b=document.querySelector("+JSONObject.quote(selector)+").nextElementSibling,r=b.getBoundingClientRect();"
                 +"return !document.querySelector('#pages .layer') && r.right<=document.documentElement.clientWidth+1"
                 +" && r.width>=48 && b===document.elementFromPoint(r.left+r.width/2,r.top+r.height/2)})()");
