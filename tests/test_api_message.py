@@ -1,5 +1,7 @@
 """API 测试: 消息管理模块 (message/chats, history, send, nickname, nicknames, recall)"""
 
+import pytest
+
 from tests.helpers import assert_success_response
 
 
@@ -179,6 +181,8 @@ async def test_selected_offline_bot_never_uses_online_sender(api_client, auth_co
         ('send', message),
         ('recall', {'chat_type': 'user', 'chat_id': 'user', 'message_id': 'message'}),
         ('group-member/mute', {'group_id': 'group', 'user_id': 'user'}),
+        ('group-member/unmute', {'group_id': 'group', 'user_id': 'user'}),
+        ('group-member/remove', {'group_id': 'group', 'user_id': 'user'}),
     ):
         response = await api_client.post('/api/message/' + route, json={**payload, 'appid': 'selected'}, cookies=auth_cookies)
         assert response.status == 400
@@ -195,6 +199,117 @@ async def test_selected_offline_bot_never_uses_online_sender(api_client, auth_co
     assert_success_response(await response.json())
     other_sender.send_to_user.assert_awaited_once()
     sender.send_to_user.assert_awaited_once()
+
+
+@pytest.fixture
+async def moderation(api_client, auth_cookies, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from core.message.sender import MessageSender
+    from core.storage.log import LogService
+
+    logs = LogService(tmp_path, 'app')
+    sender = MessageSender(SimpleNamespace(appid='app'))
+    sender.bind_instance(log_service=logs)
+    post = AsyncMock(return_value=(True, {}))
+    monkeypatch.setattr(MessageSender, 'post_json', post)
+    bot = SimpleNamespace(appid='app', sender=sender, log_service=logs)
+    monkeypatch.setattr('web.tools._message.shared._bot_manager', SimpleNamespace(_bots={'app': bot}))
+    monkeypatch.setattr('core.message.bot_openid.known_ids', lambda appid: ['self'])
+
+    async def call(action, **params):
+        route = 'group-roles' if action == 'roles' else 'group-member/' + action
+        body = {'appid': 'app', 'group_id': 'g', 'user_id': 'u', **params}
+        return await api_client.post('/api/message/' + route, json=body, cookies=auth_cookies)
+
+    try:
+        await logs.db_execute("INSERT INTO groups_users(group_id, in_group, is_admin, group_member_num, owner_openid) "
+                              "VALUES ('g',1,1,20,'owner')")
+        await logs.group_bot_permission_change('g', [{'permission': 'remove_member', 'enabled': True}])
+        for uid, role in [('u', 'member'), ('admin', 'admin'), ('owner', ''), ('bot', ''), ('self', '')]:
+            await logs.group_member_set('g', uid, '2026-01-01', role, is_bot=uid == 'bot')
+        yield call, post, logs, sender
+    finally:
+        await logs.shutdown()
+
+
+async def test_panel_unmute_and_remove_one_member(moderation):
+    call, post, logs, sender = moderation
+    roles = await (await call('roles', user_ids=['u'])).json()
+    assert roles['bot_can_remove'] and roles['bot_can_unmute']
+    assert (await call('mute', minutes=0)).status == 400
+    mute = await (await call('mute', minutes=60)).json()
+    post.assert_awaited_once_with('/v2/groups/g/restrict_chat_setting', {'members': [
+        {'op': 'add', 'member_openid': 'u', 'mute_expire_at': mute['data']['mute_expire_at']},
+    ]})
+    post.reset_mock()
+    assert (await call('unmute')).status == 200
+    post.assert_awaited_once_with('/v2/groups/g/restrict_chat_setting', {'members': [{'op': 'del', 'member_openid': 'u'}]})
+    post.reset_mock()
+    assert (await sender.get_group_record('g'))['group_member_num'] == 20
+    assert (await call('remove')).status == 200
+    assert (await call('remove')).status == 409
+    post.assert_awaited_once_with('/v2/groups/g/batch_remove_members', {'member_openids': ['u']})
+    assert not await logs.group_member_remove('g', 'u', adjust_count=True)
+    assert (await sender.get_group_record('g'))['group_member_num'] == 19
+    assert (await (await call('roles', user_ids=['u'])).json())['data'] == {}
+
+
+async def test_panel_rechecks_membership_permissions_and_qq_failures(moderation):
+    call, post, logs, sender = moderation
+    for action in ('unmute', 'remove'):
+        assert (await call(action, appid='')).status == 400
+        for uid in ('admin', 'owner', 'bot', 'self'):
+            assert (await call(action, user_id=uid)).status == 400
+        assert (await call(action, user_id='unknown')).status == 409
+    await logs.group_bot_permission_change('g', [{'permission': 'remove_member', 'enabled': False}])
+    roles = await (await call('roles', user_ids=['u'])).json()
+    assert not roles['bot_can_remove'] and roles['bot_can_unmute']
+    assert (await call('remove')).status == 403
+    post.assert_not_awaited()
+    assert (await call('unmute')).status == 200
+    await logs.group_bot_permission_change('g', [{'permission': 'remove_member', 'enabled': True}])
+    post.return_value = True, {'fail_openids': ['u']}
+    assert (await call('remove')).status == 502
+    assert (await call('unmute')).status == 502
+    post.return_value = False, {'code': 40103012}
+    rejected = await call('remove')
+    assert rejected.status == 502 and '群主' in (await rejected.json())['message']
+    assert (await sender.get_group_record('g'))['group_member_num'] == 20
+    post.reset_mock()
+    await logs.db_execute("UPDATE groups_users SET is_admin=0 WHERE group_id='g'")
+    assert (await call('unmute')).status == 403
+    assert (await call('remove')).status == 403
+    await logs.db_execute("UPDATE groups_users SET is_admin=1,in_group=0 WHERE group_id='g'")
+    assert (await call('remove')).status == 409
+    post.assert_not_awaited()
+
+
+async def test_panel_moderation_resolves_only_this_group_member_openid(moderation, monkeypatch):
+    from datetime import date
+
+    from core.base.config import cfg
+
+    call, post, logs, sender = moderation
+    monkeypatch.setattr(cfg, 'get_bot_setting', lambda app, key, default: True if key == 'identity.use_union_id_for_group' else default)
+    today = date.today().isoformat()
+    await logs.group_member_touch('g', 'u', today)
+    for group, raw in [('g', 'native'), ('different', 'unrelated')]:
+        logs.add_sync('message', dict(group_id=group, user_id='u', raw_user_id=raw, direction='receive'))
+    await logs._flush_type('message')
+    assert (await call('unmute')).status == 200
+    post.assert_awaited_once_with('/v2/groups/g/restrict_chat_setting', {'members': [{'op': 'del', 'member_openid': 'native'}]})
+    post.reset_mock()
+    await logs.group_member_set('g', 'native', today, 'admin', '{"union_openid":"u"}')
+    assert (await call('remove')).status == 400
+    post.assert_not_awaited()
+    await logs.group_member_set('g', 'native', today, 'member', '{"union_openid":"u"}')
+    response = await call('remove')
+    assert (await response.json())['data']['removed_ids'] == ['u', 'native']
+    post.assert_awaited_once_with('/v2/groups/g/batch_remove_members', {'member_openids': ['native']})
+    assert (await sender.get_group_record('g'))['group_member_num'] == 19
+    assert (await (await call('roles', user_ids=['native', 'u'])).json())['data'] == {}
 
 
 async def test_group_member_nicknames(api_client, auth_cookies, monkeypatch):
