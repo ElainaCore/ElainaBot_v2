@@ -1,6 +1,7 @@
-"""在消息记录顶部继续向上翻页，保持可见消息的位置。"""
+"""向上阅读聊天记录时，翻页、图片加载和新消息都应保留阅读位置。"""
 
 import asyncio
+import json
 import sys
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -110,4 +111,91 @@ async def test_scroll_to_older_messages(e2e_client, auth_cookies):
             assert not errors
         finally:
             release.set()
+            await browser.close()
+
+
+async def test_scroll_up_during_image_load(e2e_client, auth_cookies):
+    playwright = pytest.importorskip('playwright.async_api')
+    origin = str(e2e_client.make_url('/'))
+    release_image = asyncio.Event()
+    sockets = []
+    chat = dict(appid='bot', chat_id='u', nickname='小花')
+    # 多屏长短消息交替，打开会话时也要在虚拟列表测高后定位到最后一条。
+    messages = [
+        dict(id=i, appid='bot', user_id='u', message_id=f'm{i}', timestamp=f'2026-12-25 13:00:{i:02d}',
+             content=f'消息 {i}' if i % 2 else '钓鱼结果\n' * 8)
+        for i in range(25)
+    ]
+    messages[-1].update(is_self=True, content=f'钓到了一条鱼！\n\n![鱼 #512px #512px]({origin}fish.svg)')
+
+    async def respond(route):
+        url = urlsplit(route.request.url)
+        if url.netloc != urlsplit(origin).netloc:
+            return await route.abort()
+        if url.path == '/fish.svg':
+            await release_image.wait()
+            return await route.fulfill(content_type='image/svg+xml', body='<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512"/>')
+        if not url.path.startswith('/api/'):
+            return await route.continue_()
+        data = {
+            '/api/bots': {'bots': [{'appid': 'bot', 'name': '伊蕾娜'}]},
+            '/api/message/chats': {'chats': [chat], 'total': 1},
+            '/api/message/history': {'messages': messages, 'has_more': False},
+        }.get(url.path, {})
+        await route.fulfill(json={'success': True, 'data': data})
+
+    def send_live(i):
+        live = dict(appid='bot', user_id='u', log_type='message', message_id=f'm{i}', content=f'新消息 {i}',
+                    timestamp=f'2026-12-25 13:00:{i:02d}')
+        sockets[-1].send(json.dumps({'type': 'new_log', 'data': live}))
+
+    async with playwright.async_playwright() as engine:
+        channel = None
+        if not Path(engine.chromium.executable_path).exists():
+            if sys.platform != 'win32':
+                pytest.skip('Playwright Chromium 未安装')
+            channel = 'msedge'
+        browser = await engine.chromium.launch(channel=channel)
+        try:
+            page = await browser.new_page(base_url=origin)
+            page.set_default_timeout(6000)
+            await page.context.add_cookies([{'name': name, 'value': value, 'url': origin} for name, value in auth_cookies.items()])
+            await page.route('**/*', respond)
+            await page.route_web_socket('**/ws/panel', sockets.append)
+            await page.goto('/web/messages')
+            await page.get_by_role('button', name='私聊', exact=True).click()
+            await page.locator('.chat-select').first.click()
+            body = page.locator('.history-body')
+            row = body.locator('[data-timeline-key="bot:m24"] .message-row')
+            await row.wait_for()
+            await body.hover()
+            bottom = await body.evaluate('el => el.scrollHeight - el.clientHeight')
+            assert abs(await body.evaluate('el => el.scrollTop') - bottom) <= 1
+            await page.mouse.wheel(0, -48)
+            await page.wait_for_function("y => document.querySelector('.history-body').scrollTop <= y - 47", arg=bottom)
+            before = (await row.bounding_box())['y']
+            release_image.set()
+            await row.locator('img.md-image').evaluate('img => img.decode()')
+            assert abs((await row.bounding_box())['y'] - before) < 2
+
+            send_live(25)
+            jump = page.get_by_role('button', name='1 条新消息')
+            await jump.wait_for()
+            assert abs((await row.bounding_box())['y'] - before) < 2
+
+            await jump.click()
+            await body.get_by_text('新消息 25', exact=True).wait_for()
+            send_live(26)
+            await body.get_by_text('新消息 26', exact=True).wait_for()
+            assert await body.evaluate('el => el.scrollHeight - el.scrollTop - el.clientHeight <= 1')
+
+            # 同一帧内图片先于 scroll 事件加载，回调也要尊重刚刚发生的上滑。
+            await body.evaluate("""el => {
+                el.scrollTop -= 32
+                el.querySelector('img.md-image').dispatchEvent(new Event('load'))
+            }""")
+            await page.get_by_role('button', name='回到最新').wait_for()
+            assert await body.evaluate('el => el.scrollHeight - el.scrollTop - el.clientHeight >= 31')
+        finally:
+            release_image.set()
             await browser.close()

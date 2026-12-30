@@ -60,7 +60,8 @@ async def test_direct_and_cached_audio(e2e_client):
             '/api/message/history': {'messages': [
                 dict(id=i, message_id=str(i), content=label, appid='bot', is_self=True, source='web_panel', timestamp='2026-01-01 12:00:00')
                 for i, label in enumerate(labels, 1)
-            ]},
+            ] + [dict(id=4, message_id='4', content='请发给我', user_id='member-4', nickname='小白',
+                      appid='bot', is_self=False, timestamp='2026-01-01 12:00:01')]},
         }
         return await route.fulfill(json={'success': True, 'data': responses.get(url.path, {})})
 
@@ -96,15 +97,20 @@ async def test_direct_and_cached_audio(e2e_client):
             assert sends[0]['file_info'] == b'test+/=' and sends[0]['content'] == b''
             assert sends[0]['msg_id'] != b'old' and 'media' not in sends[0]
             await page.set_viewport_size({'width': 375, 'height': 740})
-            if not await info.is_visible():
-                await page.locator('.chat-select').first.click()
-                await page.get_by_role('button', name='file_info 直发').click()
+            # 等待 Vue 处理窄屏切换，避免把旧视口里的编辑器当成可见。
+            await page.locator('.chat-history-panel').wait_for(state='hidden')
+            await page.locator('.chat-select').first.click()
+            await page.get_by_role('button', name='file_info 直发').click()
             await info.fill('abc+123==')
+            await page.locator('.timeline-avatar:enabled').click(delay=620)
+            assert await page.get_by_label('媒体说明', exact=True).input_value() == '<@member-4>'
+            assert await info.input_value() == 'abc+123==' and len(sends) == 1
             await page.get_by_label('关联预览文件').set_input_files({'name': 'sample.png', 'mimeType': 'image/png', 'buffer': PNG})
             assert await page.locator('.composer-card').evaluate('el => el.scrollWidth <= el.clientWidth + 1')
             await page.get_by_role('button', name='发送', exact=True).click()
             await page.wait_for_function('document.querySelector("[aria-label=file_info]").value === ""')
             assert sends[1]['preview'] == PNG and 'media' not in sends[1]
+            assert sends[1]['content'] == b'<@member-4>'
             assert sends[1]['media_file_type'] == b'1'
             assert not errors
         finally:
