@@ -318,9 +318,30 @@
             if (!touching && stickBottom && scroller.scrollTop===followTop) return;
             readPosition();
         }, {passive:true});
-        scroller.addEventListener('touchstart', () => { touching = true; }, {passive:true});
+        // Watch the initial direction without taking the scroll gesture away from WebView.
+        let panelDrag;
+        scroller.addEventListener('touchstart', e => {
+            touching = true;
+            panelDrag = panel && e.touches.length===1 ? e.touches[0] : null;
+        }, {passive:true});
+        scroller.addEventListener('touchmove', e => {
+            if (!panelDrag) return;
+            const finger = e.touches[0];
+            if (e.touches.length!==1 || finger.identifier!==panelDrag.identifier) {
+                panelDrag = null;
+                return;
+            }
+            const dx = finger.clientX-panelDrag.clientX, dy = finger.clientY-panelDrag.clientY;
+            if (Math.hypot(dx,dy)<16) return;
+            panelDrag = null;
+            if (dy>Math.abs(dx)*1.25) toolsPanel('');
+        }, {passive:true});
         for (const event of ['touchend','touchcancel']) {
-            scroller.addEventListener(event, () => { touching = false; readPosition(); }, {passive:true});
+            scroller.addEventListener(event, () => {
+                panelDrag = null;
+                touching = false;
+                readPosition();
+            }, {passive:true});
         }
         function reflow() {
             if (!alive() || touching) return;
@@ -1403,6 +1424,7 @@
             if (replace) Elaina.showKeyboard();
         }
         function toolsPanel(value) {
+            panelDrag = null;
             panel = panel === value ? '' : value;
             extra.hidden = !panel;
             for (const button of root.querySelectorAll('.ec-tools [data-act=faces],.ec-tools [data-act=emoji]')) {

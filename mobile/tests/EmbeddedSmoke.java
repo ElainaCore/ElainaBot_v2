@@ -425,25 +425,29 @@ final class EmbeddedSmoke {
                 +" && r.width>=48 && b===document.elementFromPoint(r.left+r.width/2,r.top+r.height/2)})()");
     }
     private void dragChat(float distance, int end, boolean screenshot) throws Exception {
+        dragChatArea(".ec-scroll",distance,0,end,screenshot);
+    }
+    private void dragChatArea(String selector,float dx,float dy,int end,boolean screenshot) throws Exception {
         Thread.sleep(150);
-        JSONArray point = new JSONArray(eval(shell,"(()=>{const r=document.querySelector('.ec-scroll').getBoundingClientRect();"
+        JSONArray point = new JSONArray(eval(shell,"(()=>{const r=document.querySelector("+JSONObject.quote(selector)+").getBoundingClientRect();"
                 +"return [(r.left+r.width*.16)*devicePixelRatio,(r.top+r.height*.59)*devicePixelRatio,r.width*devicePixelRatio]})()"));
         long down = SystemClock.uptimeMillis();
         for (int i=0;i<=9;i++) {
             int action = i==0 ? MotionEvent.ACTION_DOWN : i==9 ? end : MotionEvent.ACTION_MOVE;
-            float x = (float)(point.getDouble(0)+point.getDouble(2)*distance*Math.min(i,8)/8);
+            double step = point.getDouble(2)*Math.min(i,8)/8;
+            float x = (float)(point.getDouble(0)+dx*step), y = (float)(point.getDouble(1)+dy*step);
             ui(() -> {
-                MotionEvent event = MotionEvent.obtain(down,SystemClock.uptimeMillis(),action,x,(float)point.getDouble(1),0);
+                MotionEvent event = MotionEvent.obtain(down,SystemClock.uptimeMillis(),action,x,y,0);
                 event.setSource(android.view.InputDevice.SOURCE_TOUCHSCREEN);
                 try { root.dispatchTouchEvent(event); } finally { event.recycle(); }
                 return null;
             });
             Thread.sleep(26);
-            if (i==8) {
+            if (i==8 && dx!=0) {
                 expect(shell,"Chat tracks the finger and exposes the real list",
                         "(()=>{const r=document.querySelector('.ec-chat').getBoundingClientRect(),"
                         +"h=document.querySelector('#home').getBoundingClientRect();"
-                        +"return Math.abs(r.left/r.width-"+distance+")<.05 && h.left<0 && h.left>-.22*h.width"
+                        +"return Math.abs(r.left/r.width-"+dx+")<.05 && h.left<0 && h.left>-.22*h.width"
                         +" && document.querySelector('.chat-shade') && !document.querySelector('.ec-action-menu')})()");
                 if (screenshot) capture("chat-swipe");
                 Thread.sleep(120);
@@ -492,11 +496,33 @@ final class EmbeddedSmoke {
         eval(shell,"App.back()");
     }
 
+    private void dismissEmojiPanel() throws Exception {
+        String open = "!document.querySelector('.ec-extra').hidden && document.querySelector('.ec-tools [aria-pressed=true]')";
+        String closed = "document.querySelector('.ec-extra').hidden && !document.querySelector('.ec-tools [aria-pressed=true]')"
+                +" && document.querySelector('.ec-draft').textContent==='😀' && !document.querySelector('.ec-sheet,.ec-action-layer')";
+        click(shell,".ec-tools [data-act=emoji]");
+        click(shell,".ec-extra [data-act=insert]");
+        expect(shell,"Emoji inserted without closing the picker",open+" && document.querySelector('.ec-draft').textContent==='😀'");
+        dragChatArea(".ec-extra",0,.13f,MotionEvent.ACTION_UP,false);
+        expect(shell,"Scrolling inside the picker keeps it open",open);
+        dragChatArea(".ec-scroll",0,-.16f,MotionEvent.ACTION_UP,false);
+        expect(shell,"Upward message drag keeps the picker open",open);
+        dragChat(.18f,MotionEvent.ACTION_UP,false);
+        expect(shell,"Horizontal rebound keeps the picker open",open+" && !document.querySelector('.chat-shade')");
+        dragChatArea(".ec-scroll",0,.22f,MotionEvent.ACTION_UP,false);
+        expect(shell,"Downward message drag closes the picker and preserves the draft",closed);
+        click(shell,".ec-tools [data-act=faces]");
+        expect(shell,"Text faces open",open);
+        dragChatArea(".ec-scroll",0,.22f,MotionEvent.ACTION_UP,false);
+        expect(shell,"Downward drag also closes text faces",closed);
+    }
+
     private void swipeBackFromChat(boolean screenshots) throws Exception {
         eval(shell,"{const feed=document.querySelector('#feed');feed.scrollTop=48;window.beforeSwipe=feed.scrollTop}");
         click(shell,"#feed .dialog-row[data-key='group.G1000010']");
         expect(shell,"Swipe test chat is ready","document.querySelector('.ec-log .ec-bubble')");
         pinchPhoto(screenshots);
+        dismissEmojiPanel();
         eval(shell,"document.querySelector('.ec-draft').textContent='草稿保留'");
         String restored = "!document.querySelector('.chat-shade,.ec-sheet,.ec-action-layer')"
                 +" && document.querySelector('.ec-draft')?.textContent==='草稿保留'"
