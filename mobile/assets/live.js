@@ -5,6 +5,41 @@
 window.ElainaLive = (() => {
   let ticket = 0, serial = 0, current;
 
+  // A query-string parser can turn a literal '+' in REFIDX into a space.
+  // Other versions of the history endpoint return the percent-encoded form.
+  function referenceKey(value) {
+    let id = String(value || '');
+    if (id.includes('%')) {
+      try { id = decodeURIComponent(id); } catch (_) { /* Retain opaque IDs. */ }
+    }
+    return id.replace(/ /g,'+');
+  }
+
+  function readReference(body) {
+    const ext = body.message_scene?.ext;
+    const ids = [];
+    const add = id => { if (id) ids.push(String(id)); };
+    // msg_idx belongs to the reply itself. Only the ref_* fields identify its target.
+    for (const item of Array.isArray(ext) ? ext : [ext]) {
+      if (typeof item!=='string') continue;
+      const params = new URLSearchParams(item.slice(item.indexOf('?')+1).replace(/\+/g,'%2B'));
+      for (const key of ['ref_msg_idx','ref_msg_id','reference_id','message_reference_id']) add(params.get(key));
+    }
+    add(body.message_reference?.message_id || body.message_reference_id || body.reference_message_id);
+    const parts = Array.isArray(body.msg_elements) ? body.msg_elements.filter(Boolean) : [];
+    const element = body.referenced_message ||
+      parts.find(part=>part.msg_idx && ids.some(id=>referenceKey(id)===referenceKey(part.msg_idx))) ||
+      parts.find(part=>String(part.message_type)==='103') || parts[0];
+    if (!ids.length && !element) return null;
+    add(element?.msg_idx);
+    add(element?.message_id);
+    add(element?.id);
+    const author = element?.author;
+    return {id:ids[0] || '',ids,text:String(element?.content || ''),
+      author:author?.member_nickname || author?.username || '',userId:author?.member_openid || author?.id,
+      timestamp:element?.timestamp};
+  }
+
   function decode(data,bot) {
     if (String(data.appid)!==bot.appid || data.log_type!=='message') return;
     const group = data.group_id && data.group_id!=='c2c';
@@ -18,10 +53,7 @@ window.ElainaLive = (() => {
         const payload = JSON.parse(raw);
         const body = payload.d || payload;
         author = body.author;
-        const element = body.msg_elements?.[0];
-        const id = body.message_reference?.message_id || body.message_reference_id || body.reference_message_id || element?.msg_idx;
-        if (id || element) reference = {id:String(id || ''),text:String(element?.content || ''),
-          author:element?.author?.member_nickname || element?.author?.username || ''};
+        reference = readReference(body);
       } catch (_) { /* History supplies the compact reference if available. */ }
     }
     const source = data.source || (data.plugin_name==='WebPanel'?'web_panel':data.plugin_name || '');
@@ -69,5 +101,5 @@ window.ElainaLive = (() => {
       callback(batch.filter(m=>key===m.type+'.'+m.chat_id));
     feed.preview(batch);
   };
-  return {start,stop,get connected(){return !!current?.connected;}};
+  return {start,stop,referenceKey,readReference,get connected(){return !!current?.connected;}};
 })();

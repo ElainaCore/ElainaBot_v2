@@ -256,6 +256,39 @@ class Robot:
                 self.add('group', gid, f'[视频]{video}\n之前拍的', True, 21)
                 self.add('group', gid, '刚刚拍的小视频\n\n[视频]' + video, False, 20)
                 self.messages['group', gid][-1]['reference'] = dict(author='星海', text='[视频]' + video)
+            if i == 7 and appid == '100001' and not prefix:
+                # Old stations can return an unrelated index with a correct preview.
+                for n in range(70):
+                    self.add('group', gid, f'更早的记录 {n}', False, 120 - n)
+                rows = self.messages['group', gid]
+                self.add('group', gid, 'ai', False, 35)
+                original = rows[-1]
+                original['reference_id'] = 'REFIDX_A+B/='
+                self.add('group', gid, '表情', False, 34)
+                self.add('group', gid, '回复一', False, 33)
+                rows[-1].update(reference=dict(id='other-index', author='引用消息', text='ai'), raw_available=False)
+                self.add('group', gid, 'ai', False, 32)
+                second = rows[-1]
+                uid = self.members[1]['user_id']
+                second.update(user_id=uid, nickname=self.names[uid])
+                self.add('group', gid, '回复二', False, 31)
+                rows[-1].update(reference=dict(id='different-index', author='引用消息', text='ai'),
+                                raw_message=json.dumps({'d': {'msg_elements': [
+                                    {'message_type': 103, 'content': 'ai', 'author': {'member_openid': uid}}]}}))
+                self.add('group', gid, '回复三', False, 30)
+                rows[-1].update(reference=dict(id='REFIDX_A B%2F%3D', author='引用消息', text='ai'), raw_available=False)
+                self.add('group', gid, '回复四', False, 29)
+                rows[-1].update(reference=dict(id='unknown-index', author='引用消息', text='ai'),
+                                raw_message=json.dumps({'d': {'message_scene': {'ext': ['msg_idx=unrelated']},
+                                    'msg_elements': [{'content': 'ai', 'message_id': second['message_id']}]}}))
+                self.add('group', gid, '回复五', False, 28)
+                rows[-1].update(reference=dict(id='unavailable', author='引用消息', text='ai'), raw_available=False)
+                self.add('group', gid, 'ai', False, 27)
+                for n, stamp in enumerate([original['timestamp'], '']):
+                    self.add('group', gid, f'同一成员的重复消息 {n}', False, 26-n)
+                    rows[-1].update(reference=dict(id='old-index', author='引用消息', text='ai'),
+                                    raw_message=json.dumps({'d': {'msg_elements': [
+                                        {'content': 'ai', 'timestamp': stamp, 'author': {'member_openid': original['user_id']}}]}}))
             if i == 7 and appid == '100001' and prefix:
                 self.add('group', gid, '以前发的语音\n[语音]', True, 21)
                 self.messages['group', gid][-1]['raw_message'] = json.dumps({

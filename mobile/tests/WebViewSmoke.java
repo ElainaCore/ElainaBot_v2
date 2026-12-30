@@ -1844,6 +1844,31 @@ final class WebViewSmoke {
         click(".ec-toolbar [data-act=back]");
     }
 
+    private void checkIncomingQuotes() throws Exception {
+        click("#feed .dialog-row[data-key='group.G1000017']");
+        expect("Incoming reply fixtures", "document.querySelectorAll('#pages .ec-log blockquote[data-act=locate]').length===7");
+        String first="document.querySelector('.ec-located .ec-nick')?.textContent==='江山雾笼烟雨瑶'";
+        String second="document.querySelector('.ec-located .ec-nick')?.textContent==='杰宝软糖喵'";
+        for (int i=0;i<7;i++) {
+            eval("document.querySelectorAll('#pages .ec-log blockquote[data-act=locate] button')["+i+"].click()");
+            if (i==4 || i==6) {
+                expect("Ambiguous identical messages are not guessed",
+                        "document.querySelector('#toast').textContent.includes('有多条相同') && !document.querySelector('.ec-located,blockquote[aria-busy]')");
+                eval("document.querySelector('#toast').textContent=''");
+            } else if (i==5) {
+                expect("Timestamp selects the earlier of two identical messages from one sender",
+                        "document.querySelector('.ec-located')?.dataset.message===window.firstQuoteKey");
+            } else {
+                expect("Incoming quote resolves before pagination "+i, (i%2==0?first:second)
+                        +" && document.querySelector('.ec-located .ec-bubble').textContent==='ai'"
+                        +" && document.querySelectorAll('#pages .ec-log [data-message]').length===60"
+                        +" && !document.querySelector('blockquote[aria-busy]')");
+                if (i==0) eval("window.firstQuoteKey=document.querySelector('.ec-located').dataset.message");
+            }
+        }
+        click(".ec-toolbar [data-act=back]");
+    }
+
     private void checkReadingPosition() throws Exception {
         // Explicit scroll events also work in a detached WebView without compositor frames.
         eval("window.chatScroll=document.querySelector('.ec-scroll');chatScroll.scrollTop=chatScroll.scrollHeight;"
@@ -1905,6 +1930,7 @@ final class WebViewSmoke {
             checkRecords(screenshots);
             checkLatex(screenshots);
             checkBotMentions(screenshots);
+            checkIncomingQuotes();
             checkPrivateSwipe();
             checkMentionPicker(screenshots);
             checkMessageActions(screenshots);

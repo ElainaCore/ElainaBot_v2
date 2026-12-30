@@ -122,21 +122,28 @@
     // conversation without changing the history rows compared on every poll.
     function referenceLookup(rows) {
         const byRef = new Map(), byMessage = new Map();
+        const key = ElainaLive.referenceKey;
         for (const m of rows) {
-            if (m.reference_id) byRef.set(String(m.reference_id),m);
-            if (m.message_id) byMessage.set(String(m.message_id),m);
+            if (m.reference_id) byRef.set(key(m.reference_id),m);
+            if (m.message_id) byMessage.set(key(m.message_id),m);
         }
-        return (message,id) => {
-            if (!id) return;
-            const original = byRef.get(String(id)) || byMessage.get(String(id));
-            if (original!==message) return original;
+        return (message,ref) => {
+            if (!ref?.id) return;
+            for (const id of ref.ids || [ref.id]) {
+                const index = key(id);
+                const original = byRef.get(index);
+                if (original && original!==message) return original;
+                const target = byMessage.get(index);
+                if (target && target!==message) return target;
+            }
         };
     }
+    const quoteAuthor = ref => ref?.author==='引用消息' ? '' : ref?.author;
     function referencePreview(ref,original) {
         if (!original) return ref;
         const author = original.nickname || original.user_id || ref.author;
         if (original.recalled) return {id:ref.id,author,text:'[原消息已撤回]'};
-        return {id:ref.id,author:ref.author || author,text:ref.text || original.content || '[消息]'};
+        return {...ref,author:quoteAuthor(ref) || author,text:ref.text || original.content || '[消息]'};
     }
     function referenceText(ref,names) {
         const text = ref.text ? (window.ElainaRich?.summary(ref.text,names) || ref.text) : '[原消息未加载]';
@@ -363,8 +370,6 @@
             // Center normal rows below the announcement. Start at the top of a long message.
             scroller.scrollTop += rect.top - top - Math.max(0,(viewport.bottom-top-rect.height)/2);
             readPosition();
-            clearTimeout(highlightTimer);
-            log.querySelector('.ec-located')?.classList.remove('ec-located');
             node.classList.add('ec-located');
             highlightTimer = setTimeout(()=>node.classList.remove('ec-located'),1600);
         }
@@ -372,16 +377,69 @@
             locating?.block.removeAttribute('aria-busy');
             locating = null;
         }
-        function locateOriginal() {
+        function previewMatches(reply,ref,detail) {
+            // Some incoming quotes carry a different index from the logged original.
+            // Only consider earlier rows in this conversation, never the rendered
+            // bubble (which includes its own quoted text), a substring or a later echo.
+            const clean = value => String(value || '').replace(/\s+/g,' ').trim();
+            const text = clean(ref.text);
+            if (!text || /^\[.+\]$/.test(text)) return [];
+            const uid = detail?.userId, author = quoteAuthor(detail) || quoteAuthor(ref);
+            const matches = [];
+            for (const {message:m} of ordered) {
+                if (m===reply) break;
+                if (m.event_type || m.nudge || m.recalled || m.delivery || clean(m.content)!==text) continue;
+                if (uid && ![m.user_id,m.raw_user_id].includes(uid)) continue;
+                if (!uid && author && ![m.nickname,m.user_id,m.raw_user_id,m.is_self && bot.name].includes(author)) continue;
+                matches.push(m);
+            }
+            if (matches.length>1 && detail?.timestamp) {
+                const time = Date.parse(String(detail.timestamp).replace(' ','T'));
+                const timed = matches.filter(m=>Date.parse(String(m.timestamp).replace(' ','T'))===time);
+                if (timed.length) return timed;
+            }
+            return matches;
+        }
+        async function locateOriginal() {
             if (root.hasAttribute('aria-hidden')) return cancelLookup();
-            const {message,id,block,cursors} = locating;
-            const original = findOriginal(message,id);
+            const job = locating;
+            if (!job || job.reading) return;
+            const item = entries.get(job.key);
+            if (!item?.reference || item.message.recalled) return cancelLookup();
+            const {message,reference:ref} = item;
+            const {block,cursors} = job;
+            const original = findOriginal(message,ref) || findOriginal(message,job.detail);
             if (original) {
                 cancelLookup();
                 return showOriginal(original);
             }
+            // Compact history can omit the element's own message ID and sender.
+            // Fetch just the tapped reply, once, before trying older pages.
+            if (!job.checked && ref.text && (message.raw_message || (message.raw_available && message.date && message.id))) {
+                job.checked = job.reading = true;
+                block.setAttribute('aria-busy','true');
+                try {
+                    const raw = message.raw_message || (await api('/api/message/history',
+                        {...target,date:message.date,raw_id:message.id})).raw_message;
+                    const data = typeof raw==='string' ? JSON.parse(raw) : raw;
+                    job.detail = ElainaLive.readReference(data?.d || data || {});
+                } catch (_) { /* Older servers may only provide compact history. */ }
+                job.reading = false;
+                if (alive() && locating===job) return locateOriginal();
+                return;
+            }
             // A refresh or manual page load may already be in flight. Resume after merge.
             if (loading) return;
+            if (!ref.id && !job.detail?.id) {
+                cancelLookup();
+                return toast('缺少原消息 ID，无法定位');
+            }
+            const matches = previewMatches(message,ref,job.detail);
+            if (matches.length) {
+                cancelLookup();
+                if (matches.length===1) return showOriginal(matches[0]);
+                return toast('有多条相同的消息，无法确定原消息');
+            }
             if (!next || cursors.has(next)) {
                 cancelLookup();
                 return toast('未找到原消息');
@@ -555,7 +613,7 @@
                 const isBot = !!group && (m.is_self===true || memberIsBot(m.user_id,member?.is_bot ?? m.is_bot));
                 const format = sentFormats.get(m);
                 const ref = format?.reference || m.reference;
-                const reference = referencePreview(ref,findOriginal(m,ref?.id));
+                const reference = referencePreview(ref,findOriginal(m,ref));
                 const same = old?.message === m && old.recalled === m.recalled &&
                     old.reference?.text === reference?.text && old.reference?.author === reference?.author;
                 const node = same ? old.node : create(rowHTML({...m,...format,reference,
@@ -772,6 +830,7 @@
                     live.confirmed = true;
                     if (!m.recalled && photos.get(live)?.length) photos.set(m,photos.get(live));
                     if (quote===live) quote=m;
+                    if (locating?.key===keyOf(live)) locating.key=keyOf(m);
                     if (anchor?.key===keyOf(live)) anchor.key=keyOf(m);
                     const old = entries.get(keyOf(live));
                     if (old) {
@@ -1726,9 +1785,10 @@
                 case 'record': showRecord(entries.get(button.closest('[data-message]').dataset.message)?.message); break;
                 case 'locate': {
                     const item = entries.get(button.closest('[data-message]').dataset.message);
-                    const id = item?.reference?.id;
-                    if (!id) return toast('缺少原消息 ID，无法定位');
-                    locating = {message:item.message,id,block:button,cursors:new Set()};
+                    if (!item?.reference) return;
+                    clearTimeout(highlightTimer);
+                    log.querySelector('.ec-located')?.classList.remove('ec-located');
+                    locating = {key:item.key,block:button,cursors:new Set()};
                     locateOriginal();
                     break;
                 }
