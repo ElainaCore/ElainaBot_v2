@@ -16,6 +16,7 @@ from urllib.parse import quote
 from aiohttp import BodyPartReader, web
 
 import web.tools._message.shared as _shared
+from core.message import bot_openid
 from core.message.media_preview import bind_preview, find_preview, media_type, preview_from_media, preview_label
 from core.storage.group_profile import GROUP_RECORD_COLUMNS, group_bot_fields, group_profile_fields
 from web.response import error, json_body, ok
@@ -302,6 +303,7 @@ async def handle_get_chat_history(request: web.Request):
             'success': True,
             'data': {
                 'messages': messages,
+                'bot_openids': bot_openid.known_ids(appid_filter) if chat_type == 'group' and appid_filter else [],
                 'last_msg_id': last_msg_id,
                 'oldest_date': oldest_date,
                 'has_more': has_more,

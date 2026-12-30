@@ -1,5 +1,7 @@
 """共享机器人查询工具"""
 
+from core.message import bot_openid
+
 # WSClient 发布到连接状态服务的阶段；socket 打开期间的阶段视为已连接
 _WS_CONNECTED = frozenset({'connected', 'identifying', 'ready', 'resuming', 'replay_complete'})
 _WS_RECONNECTING = frozenset({'connecting', 'disconnected', 'reconnecting', 'resume_failed'})
@@ -44,6 +46,7 @@ def running_bot_payload(appid, inst):
         'name': getattr(inst, 'name', '') or appid,
         'robot_qq': robot_qq,
         'bot_id': getattr(inst, 'bot_id', ''),
+        'bot_openids': bot_openid.known_ids(appid),
         'union_openid': getattr(inst, 'union_openid', ''),
         'avatar': getattr(inst, 'avatar_url', '') or bot_avatar(robot_qq),
         'connected': ws_connected,
@@ -61,6 +64,7 @@ def configured_bot_payload(config):
         'name': appid,
         'robot_qq': robot_qq,
         'bot_id': '',
+        'bot_openids': [],
         'union_openid': '',
         'avatar': bot_avatar(robot_qq),
         'connected': False,

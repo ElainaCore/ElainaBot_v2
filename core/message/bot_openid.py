@@ -4,7 +4,7 @@ import json
 import os
 import re
 
-_AT = re.compile(r'<@!?([^>]+)>')
+_AT = re.compile(r'<@!?([^<>\s]{1,128})>')
 _FILE = os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
     'data',
@@ -61,12 +61,16 @@ def add(appid, openid):
         _save()
 
 
+def known_ids(appid):
+    """返回当前机器人在群消息中出现过的真实和虚拟艾特 ID。"""
+    e = _data.get(appid)
+    return sorted(map(str, e['ids'])) if e else []
+
+
 def first_id(appid):
     """取该 appid 的第一个 openid (按字典序), 用于请求群成员接口"""
-    e = _data.get(appid)
-    if not e or not e['ids']:
-        return ''
-    return sorted(e['ids'])[0]
+    ids = known_ids(appid)
+    return ids[0] if ids else ''
 
 
 def is_done(appid):
@@ -79,7 +83,11 @@ def learn(appid, content):
     """全量「仅艾特机器人」: 把 content 里的 (虚拟) id 一并记下并标记完成"""
     if not appid:
         return
+    # 文本中可能夹有手写的 @ 标记。多个不同 ID 时等待下一条能确定目标的消息。
+    ids = set(_AT.findall(content))
+    if len(ids) != 1:
+        return
     e = _entry(appid)
-    e['ids'].update(_AT.findall(content))
+    e['ids'].update(ids)
     e['done'] = True
     _save()
