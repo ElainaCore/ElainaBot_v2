@@ -246,8 +246,10 @@ async function openMemberChat(member) {
 const sendOptionsOpen = ref(false)
 const showPreview = ref(false)
 const editorRef = ref(null)
+const captionRef = ref(null)
 watch([msgText, editorRef], resizeEditor, { flush: 'post' })
 const stickToBottom = ref(true)
+let lastBottomScrollTop = 0
 const newMessageCount = ref(0)
 const copiedMessage = ref('')
 const lightboxSrc = ref('')
@@ -382,7 +384,7 @@ function messageKey(message) {
 }
 function handleResize() {
   isMobile.value = window.innerWidth < 768
-  if (stickToBottom.value) nextTick(scrollBottom)
+  if (stickToBottom.value) nextTick(followBottom)
 }
 function changePage(delta) {
   page.value += delta
@@ -615,6 +617,50 @@ function resolveMessageReferences(messages) {
     q.message_id = target.message_id || ''
   }
 }
+let avatarHold = null
+let mentionedAvatar = null
+function cancelAvatarHold() {
+  clearTimeout(avatarHold?.timer)
+  avatarHold = null
+}
+function moveAvatarHold(event) {
+  if (avatarHold && Math.hypot(event.clientX - avatarHold.x, event.clientY - avatarHold.y) > 10) cancelAvatarHold()
+}
+function startAvatarHold(event, message) {
+  cancelAvatarHold()
+  mentionedAvatar = null
+  const { currentTarget: avatar, clientX: x, clientY: y } = event
+  const id = message.user_id
+  if (!event.isPrimary || event.button !== 0 || avatar.disabled || !id || /[<>\s]/.test(id)) return
+  const top = historyRef.value.scrollTop
+  const timer = setTimeout(() => {
+    avatarHold = null
+    if (document.hidden || !avatar.isConnected || Math.abs(historyRef.value.scrollTop - top) > 5 || sending.value) return
+    // Only insert into a message or a caption. Keep media URLs and structured fields intact.
+    if (!directMedia.value && !hasMediaImage.value && !['text', 'markdown'].includes(msgType.value)) return
+    mentionedAvatar = avatar
+    const draft = directMedia.value ? directCaption : msgText
+    const field = directMedia.value ? captionRef : editorRef
+    const start = field.value?.selectionStart ?? draft.value.length
+    const end = field.value?.selectionEnd ?? start
+    const mention = `<@${id}>`
+    showPreview.value = false
+    draft.value = draft.value.slice(0, start) + mention + draft.value.slice(end)
+    nextTick(() => {
+      field.value?.focus({ preventScroll: true })
+      field.value?.setSelectionRange(start + mention.length, start + mention.length)
+    })
+  }, 460)
+  avatarHold = { x, y, timer }
+}
+function onAvatarClick(event, message) {
+  if (event.detail && event.currentTarget === mentionedAvatar) {
+    mentionedAvatar = null
+    return
+  }
+  openUserGroups(message)
+}
+
 function quoteMsg(m) {
   if (!canQuote(m)) return
   quotedMsg.value = m
@@ -919,6 +965,8 @@ function fetchChatsDebounced() {
 }
 
 function resetConversation() {
+  cancelAvatarHold()
+  mentionedAvatar = null
   announcementsVisible.value = false
   inbox.clear()
   _historyRevision++
@@ -994,7 +1042,7 @@ async function refreshCurrentChat(prune = false) {
       collectMentions(msgs)
       resolveMessageReferences(history.value)
       await nextTick()
-      scrollBottom()
+      followBottom()
       return
     }
     const seen = new Set(history.value.map(messageKey))
@@ -1012,7 +1060,7 @@ async function refreshCurrentChat(prune = false) {
     )
     resolveMessageReferences(history.value)
     await nextTick()
-    if (stickToBottom.value) scrollBottom()
+    followBottom()
   } catch {
     /* Keep the current history visible while reconnecting. */
   } finally {
@@ -1127,6 +1175,7 @@ function onHistoryWheel(event) {
 }
 
 function onHistoryTouchStart(event) {
+  if (event.touches.length > 1) cancelAvatarHold()
   historyTouch = event.touches.length === 1 ? event.touches[0] : null
 }
 
@@ -1212,13 +1261,20 @@ async function loadOlder() {
   }
 }
 
-function onHistoryScroll() {
+function shouldFollowBottom(el) {
+  // 图片可能在 scroll 事件之前撑高列表。区分内容增高和用户上滑，只为取整误差留 1px。
+  return (stickToBottom.value && el.scrollTop === lastBottomScrollTop) ||
+    el.scrollHeight - el.scrollTop - el.clientHeight <= 1
+}
+function onHistoryScroll({ currentTarget: el }) {
   timeline.readViewport()
-  stickToBottom.value = isNearBottom()
-  if (stickToBottom.value && inbox.count) flushLiveMessages()
+  stickToBottom.value = shouldFollowBottom(el)
+  if (!stickToBottom.value) return
+  lastBottomScrollTop = el.scrollTop
+  if (inbox.count) flushLiveMessages()
 }
 function onMediaLoad() {
-  if (stickToBottom.value && !loadingOlder.value) nextTick(scrollBottom)
+  if (stickToBottom.value) nextTick(followBottom)
 }
 
 function onVideoError(message) {
@@ -1415,25 +1471,25 @@ async function updateGroupAutoRefresh(action) {
   }
 }
 
-function isNearBottom() {
+function followBottom() {
   const el = historyRef.value
-  if (!el) return true
-  return el.scrollHeight - el.scrollTop - el.clientHeight < 80
+  if (el && stickToBottom.value && !loadingOlder.value && shouldFollowBottom(el)) scrollBottom()
 }
 function scrollBottom() {
   stickToBottom.value = true
   if (inbox.count) flushLiveMessages()
   const el = historyRef.value
-  if (el) el.scrollTop = el.scrollHeight
+  if (el) {
+    el.scrollTop = el.scrollHeight
+    lastBottomScrollTop = el.scrollTop
+  }
   timeline.readViewport()
   newMessageCount.value = 0
 }
 watch(historyRef, (element) => {
   historyResizeObserver?.disconnect()
   if (!element) return
-  historyResizeObserver = new ResizeObserver(() => {
-    if (stickToBottom.value && !loadingOlder.value) scrollBottom()
-  })
+  historyResizeObserver = new ResizeObserver(followBottom)
   historyResizeObserver.observe(element)
   const inner = element.querySelector('.history-inner')
   if (inner) historyResizeObserver.observe(inner)
@@ -1523,7 +1579,7 @@ function flushLiveMessages() {
       if (current.value) fetchGroupRoles(current.value.chat_id, currentAppid())
     }, 250)
   }
-  nextTick(() => { if (stickToBottom.value) scrollBottom() })
+  nextTick(followBottom)
   if (compact || overflow) refreshCurrentChat(true)
 }
 
@@ -1916,10 +1972,13 @@ onMounted(() => {
   on('open', onWsReconnect)
   on('close', onConnectionClose)
   window.addEventListener('resize', handleResize)
+  window.addEventListener('blur', cancelAvatarHold)
   window.addEventListener('keydown', onEscape)
   document.addEventListener('visibilitychange', onVisibleChange)
 })
 onUnmounted(() => {
+  cancelAvatarHold()
+  window.removeEventListener('blur', cancelAvatarHold)
   _unmounted = true
   clearInterval(groupAutoRefreshPoll)
   _selectId++
@@ -2317,9 +2376,16 @@ onUnmounted(() => {
                             v-if="!message.nudge"
                             class="icon-button timeline-avatar"
                             :disabled="message.is_self || !message.user_id"
-                            title="查看该用户所在群聊"
+                            title="点击查看该用户所在群聊，长按 @ 该用户"
                             aria-label="查看该用户所在群聊"
-                            @click="openUserGroups(message)"
+                            @pointerdown="startAvatarHold($event, message)"
+                            @pointermove="moveAvatarHold"
+                            @pointerup="cancelAvatarHold"
+                            @pointerleave="cancelAvatarHold"
+                            @pointercancel="cancelAvatarHold"
+                            @dragstart.prevent
+                            @contextmenu.prevent
+                            @click="onAvatarClick($event, message)"
                           >
                             <MessageAvatar
                               :src="messageAvatar(message)"
@@ -2691,7 +2757,7 @@ onUnmounted(() => {
                       @input="readFileInfo"
                       @keydown="onKeydown"
                     />
-                    <input v-model="directCaption" :disabled="sending" aria-label="媒体说明" placeholder="媒体说明（可选）" @keydown="onKeydown" />
+                    <input ref="captionRef" v-model="directCaption" :disabled="sending" aria-label="媒体说明" placeholder="媒体说明（可选）" @keydown="onKeydown" />
                     <span v-if="!previewFile">优先使用缓存。关联文件仅供预览，不会发到 QQ。</span>
                     <div v-else class="attachment-chip">
                       <span>仅预览 · {{ previewFile.name }}</span>

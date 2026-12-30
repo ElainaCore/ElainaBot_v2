@@ -92,6 +92,7 @@ function onImageError(event) {
   const fallback = document.createElement('span')
   fallback.className = 'md-image-error'
   fallback.textContent = '[图片]加载失败，已过期'
+  fallback.title = fallback.textContent
   image.replaceWith(fallback)
   emit('media-load')
 }
@@ -332,22 +333,24 @@ onUnmounted(() => {
   color: var(--accent);
 }
 .message-markdown :deep(.md-image) {
-  display: block;
+  display: inline-block;
+  vertical-align: middle;
   width: auto;
   max-width: min(100%, 240px);
   max-height: 160px;
   height: auto;
   object-fit: contain;
-  margin: 4px 0;
+  margin: 0;
   border-radius: 8px;
   cursor: zoom-in;
 }
-.message-markdown :deep(.md-image:only-child) {
-  margin: 0;
-}
-.message-markdown :deep(.md-image[width][height]) {
-  max-width: min(100%, 400px);
-  max-height: min(55vh, 360px);
+.message-markdown :deep(.md-image-frame) {
+  display: inline-block;
+  vertical-align: middle;
+  max-width: 100%;
+  margin: 2px 0;
+  container: md-image / size;
+  position: relative;
 }
 .message-markdown :deep(.md-latex-rendered) {
   display: inline-block;
@@ -372,6 +375,7 @@ onUnmounted(() => {
 }
 .message-markdown :deep(.md-image-placeholder) {
   display: inline-flex;
+  vertical-align: middle;
   align-items: center;
   gap: 8px;
   max-width: 100%;
@@ -396,10 +400,41 @@ onUnmounted(() => {
   font-size: 26px;
 }
 .message-markdown :deep(.md-image-error) {
-  display: block;
+  display: inline-block;
   padding: 10px;
   color: var(--text2);
   font-size: 12px;
+}
+.message-markdown :deep(.md-image-frame > *) {
+  position: absolute;
+  inset: 0;
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  justify-content: center;
+}
+@container md-image (max-width: 132px) or (max-height: 46px) {
+  .message-markdown :deep(.md-image-placeholder span:last-child) {
+    display: none;
+  }
+  .message-markdown :deep(.md-image-error) {
+    display: grid;
+    place-content: center;
+    font-size: 0;
+  }
+  .message-markdown :deep(.md-image-error::before) {
+    content: '×';
+  }
+  .message-markdown :deep(.md-image-error::before),
+  .message-markdown :deep(.md-image-symbol) {
+    font-size: min(22px, 70cqw, 70cqh);
+    line-height: 1;
+  }
 }
 .message-markdown :deep(.md-keyboard) {
   display: flex;
@@ -520,7 +555,7 @@ onUnmounted(() => {
   .message-markdown {
     font-size: 13px;
   }
-  .message-markdown :deep(.md-image) {
+  .message-markdown :deep(.md-image:not([width])) {
     max-width: min(100%, 200px);
     max-height: 140px;
   }

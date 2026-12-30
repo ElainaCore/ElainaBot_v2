@@ -69,10 +69,13 @@ export function useTimelineWindow(items, container, keyOf, isFollowing) {
   }
 
   const window = computed(() => {
-    const top = scrollTop.value - origin.value;
+    const offsets = layout.value.offsets;
+    // 跟随最新消息时直接渲染末尾，避免首屏测高后把视口留在列表中间。
+    const top = isFollowing()
+      ? Math.max(0, offsets[offsets.length - 1] - viewport.value)
+      : scrollTop.value - origin.value;
     const first = rowAt(top - overscan);
     const end = Math.min(items.value.length, rowAt(top + viewport.value + overscan) + 1);
-    const offsets = layout.value.offsets;
     return {
       first, rows: items.value.slice(first, end),
       before: offsets[first], after: offsets[offsets.length - 1] - offsets[end]

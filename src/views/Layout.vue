@@ -459,6 +459,9 @@ onUnmounted(() => {
               </n-tag>
             </n-descriptions-item>
             <n-descriptions-item label="连接方式">{{ detailBot.enabled === false ? '-' : (detailBot.connection_type || 'WebSocket') }}</n-descriptions-item>
+            <n-descriptions-item v-if="detailSuccess && detailData.status" label="API状态">
+              <n-tag :type="detailData.status === '正常' ? 'success' : 'warning'" size="small">{{ detailData.status }}</n-tag>
+            </n-descriptions-item>
             <n-descriptions-item v-if="detailData.webhook_url" label="Webhook 回调配置地址" :span="2">
               <div style="display:flex;align-items:center;gap:6px">
                 <n-text code style="font-size:12px;word-break:break-all">{{ webhookDisplayUrl }}</n-text>
@@ -470,11 +473,6 @@ onUnmounted(() => {
                 <div>Webhook 接收地址仅允许 80、443、8080、8443 端口<span v-if="!webhookPortOk" style="color:#e88080">（当前端口不在允许范围内，如果已反代请无视）</span></div>
               </div>
             </n-descriptions-item>
-            <n-descriptions-item v-if="detailSuccess && detailData.developer" label="开发者">{{ detailData.developer }}</n-descriptions-item>
-            <n-descriptions-item v-if="detailSuccess && detailData.status" label="API状态">
-              <n-tag :type="detailData.status === '正常' ? 'success' : 'warning'" size="small">{{ detailData.status }}</n-tag>
-            </n-descriptions-item>
-            <n-descriptions-item v-if="detailSuccess && detailData.commands_count != null" label="指令数">{{ detailData.commands_count }}</n-descriptions-item>
           </n-descriptions>
 
           <div class="bd-qr-section">

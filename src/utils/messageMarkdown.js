@@ -34,14 +34,14 @@ export function isDeferredImage(value) {
 function renderImage(href, alt = '', title = '') {
   const url = safeResourceUrl(href)
   if (!url) return escapeHtml(alt || '[图片]')
-  const size = alt.match(/#([1-9]\d{0,5})px\s+#([1-9]\d{0,5})px/)
-  const label = alt.replace(/#\d+px/g, '').trim() || '消息图片'
+  const size = alt.match(/#([1-9]\d{0,5})px\s*#([1-9]\d{0,5})px/i)
+  const label = alt.replace(/#\d+px/gi, '').trim() || '消息图片'
   const scale = size ? Math.min(1, 1200 / Math.max(Number(size[1]), Number(size[2]))) : 1
   const width = size ? Math.max(1, Math.round(Number(size[1]) * scale)) : 0
   const height = size ? Math.max(1, Math.round(Number(size[2]) * scale)) : 0
   if (isDeferredImage(url)) {
     const dimensions = size ? ` data-image-width="${width}" data-image-height="${height}"` : ''
-    return `<button type="button" class="md-image-placeholder" data-image-src="${escapeHtml(url)}" data-image-alt="${escapeHtml(label)}"${dimensions}><span class="md-image-symbol" aria-hidden="true">▧</span><span>点击加载图片<small>外部存储 · 按需加载</small></span></button>`
+    return `<button type="button" class="md-image-placeholder" aria-label="点击加载图片：${escapeHtml(label)}" data-image-src="${escapeHtml(url)}" data-image-alt="${escapeHtml(label)}"${dimensions}><span class="md-image-symbol" aria-hidden="true">▧</span><span>点击加载图片<small>外部存储 · 按需加载</small></span></button>`
   }
   const dimensions = size ? ` width="${width}" height="${height}"` : ''
   return `<img class="md-image" src="${escapeHtml(url)}" alt="${escapeHtml(label)}"${title ? ` title="${escapeHtml(title)}"` : ''}${dimensions} loading="lazy" decoding="async" referrerpolicy="no-referrer" tabindex="0" role="button" aria-label="预览图片：${escapeHtml(label)}">`
@@ -200,22 +200,20 @@ function splitKeyboard(content) {
         if (isLiteralMarker(token.raw, marker)) continue
         const index = offset + marker
         const rest = content.slice(offset + match.index + match[0].length)
-        try {
-          const keyboard = JSON.parse(rest)
-          if (Array.isArray(keyboard?.content?.rows))
-            return { text: content.slice(0, index), rows: keyboard.content.rows }
-        } catch {
-          const line = rest.split('\n', 1)[0]
-          const labels = line
-            .split('|')
-            .map((label) => label.trim())
-            .filter(Boolean)
-          if (labels.length)
-            return {
-              text: content.slice(0, index) + rest.slice(line.length),
-              rows: [{ buttons: labels.map((label) => ({ render_data: { label } })) }]
-            }
+        if (rest.startsWith('{')) {
+          try {
+            const keyboard = JSON.parse(rest)
+            if (Array.isArray(keyboard?.content?.rows))
+              return { text: content.slice(0, index), rows: keyboard.content.rows }
+          } catch { /* 普通按钮标题也可能以 { 开头。 */ }
         }
+        const line = rest.split('\n', 1)[0]
+        // 旧日志只有一行标题，新日志用双竖线保留 QQ 键盘的行边界。
+        const rows = line.split(' || ').map((row) => ({
+          buttons: row.split('|').map((label) => label.trim()).filter(Boolean)
+            .map((label) => ({ render_data: { label } }))
+        })).filter((row) => row.buttons.length)
+        if (rows.length) return { text: content.slice(0, index) + rest.slice(line.length), rows }
       }
     }
     offset += token.raw.length
@@ -359,6 +357,18 @@ export function renderMessageMarkdown(value, mentions = {}, draftImage = null) {
   })
   // 只为当前草稿的本地预览设置对象 URL，历史消息仍只允许 HTTP(S) 图片。
   if (draftImage) fragment.querySelector('img.pasted-preview')?.setAttribute('src', draftImage.src)
+  // 仅使用渲染器生成的数字尺寸，按需加载、显示原图及加载失败共用同一个行内位置。
+  fragment.querySelectorAll('img.md-image[width][height], .md-image-placeholder[data-image-width]').forEach((image) => {
+    const width = Number(image.dataset.imageWidth || image.getAttribute('width'))
+    const height = Number(image.dataset.imageHeight || image.getAttribute('height'))
+    if (!(width > 0 && height > 0)) return
+    const frame = document.createElement('span')
+    frame.className = 'md-image-frame'
+    frame.style.width = `min(${width}px, 400px, min(55vh, 360px) * ${width / height})`
+    frame.style.aspectRatio = `${width} / ${height}`
+    image.replaceWith(frame)
+    frame.appendChild(image)
+  })
   fragment.querySelectorAll('[data-mention]').forEach((element) => {
     const id = element.dataset.mention
     element.textContent = `@${Object.hasOwn(mentions, id) ? mentions[id] : id}`

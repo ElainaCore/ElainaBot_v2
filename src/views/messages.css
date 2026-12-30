@@ -757,6 +757,11 @@
 .timeline-avatar {
   margin-top: 2px;
   border-radius: 11px !important;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+.timeline-avatar :deep(img) {
+  -webkit-user-drag: none;
 }
 .message-main {
   display: flex;
