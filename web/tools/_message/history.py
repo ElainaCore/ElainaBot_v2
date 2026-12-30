@@ -12,6 +12,7 @@ from urllib.parse import parse_qs
 import web.tools._message.shared as shared
 from core.message.event import C2C_MESSAGE_CREATE, GROUP_STATE_TYPES, GROUP_TYPES, Event
 from core.message.group_notice import summarize_group_change
+from core.message.keyboard import keyboard_log_labels
 from core.message.media_preview import cached_preview, find_preview, media_type, preview_from_label, preview_from_media, preview_label, remember_preview
 from core.message.nudge import summarize_nudge
 from core.message.parsers.base import MessageUtils
@@ -52,19 +53,23 @@ def _decode(value, scope):
 
 
 def _restore_media_content(row, sender=None):
+    """在精简历史记录移除原文前，恢复媒体和按钮预览。"""
     raw = row.get('raw_message')
     content = row.get('content') or ''
     outgoing = row.get('direction') == 'send'
     if not isinstance(raw, str) or not raw.lstrip().startswith('{'):
         return
     if outgoing:
-        if '"file_info"' not in raw:
+        body, marker, labels = content.rpartition('\n[keyboard] ')
+        # 已分行的记录和旧版完整键盘 JSON 无需再从原文提取标题。
+        restore_rows = marker and ' || ' not in labels and not labels.startswith('{') and '"keyboard"' in raw
+        if not restore_rows and '"file_info"' not in raw:
             return
     elif row.get('direction') != 'receive' or content:
         return
     try:
         payload = json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):
         return
     data = payload.get('d', payload)
     if not isinstance(data, dict):
@@ -72,6 +77,14 @@ def _restore_media_content(row, sender=None):
     if not outgoing:
         row['content'] = MessageUtils.media_attachment_label(data.get('attachments')) or content
         return
+    footer = ''
+    if marker and data.get('keyboard'):
+        # 旧版日志将所有行拼成了一行。只恢复按钮标题，避免把操作数据写入正文。
+        if restore_rows:
+            labels = keyboard_log_labels(data['keyboard']) or labels
+        content = body
+        footer = marker + labels
+        row['content'] = content + footer
     media = data.get('media')
     if data.get('msg_type') not in (7, '7') or not isinstance(media, dict) or not media.get('file_info'):
         return
@@ -91,7 +104,7 @@ def _restore_media_content(row, sender=None):
     if not isinstance(caption, str) or not caption:
         caption = content.removeprefix('[media]').strip() if content.startswith('[media]') else ''
     label = preview_label(kind, url)
-    row['content'] = f'{caption}\n{label}' if caption else label
+    row['content'] = (f'{caption}\n{label}' if caption else label) + footer
 
 
 def logged_nudge(row):

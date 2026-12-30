@@ -1,7 +1,27 @@
 #!/usr/bin/env python
 """按钮 / 键盘构建辅助"""
 
+import json
+
 from core.base.config import cfg
+
+
+def keyboard_log_labels(keyboard):
+    """日志仅保留按钮标题。行内用 | 分隔，行间用 || 分隔。"""
+    if not keyboard:
+        return ''
+    try:
+        rows = [
+            [button.get('render_data', {}).get('label', '?') for button in row.get('buttons', [])]
+            for row in keyboard.get('content', {}).get('rows', []) if row.get('buttons')
+        ]
+        # 标题本身含分隔符时沿用面板支持的键盘 JSON，仍不记录操作或权限。
+        if any('|' in label or '\n' in label or '\r' in label for row in rows for label in row):
+            preview = [{'buttons': [{'render_data': {'label': label}} for label in row]} for row in rows]
+            return json.dumps({'content': {'rows': preview}}, ensure_ascii=False, separators=(',', ':'))
+        return ' || '.join(' | '.join(row) for row in rows)
+    except (AttributeError, TypeError):
+        return ''
 
 
 def build_keyboard(button_rows, appid=None, *, font_size=None, style=None):
