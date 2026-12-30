@@ -50,16 +50,24 @@ function renderImage(href, alt = '', title = '') {
 const qqEscapedLayout = {
   name: 'qqEscapedLayout',
   level: 'block',
-  start: (source) => /(?:^|\n)(?=!\[[^\]\n]*\]\\\(|\\(?:#{1,6} |---))/.exec(source)?.index,
+  start: (source) => /(?:^|\n)(?=\\(?:#{1,6} |---))/.exec(source)?.index,
   tokenizer(source) {
-    const image = /^!\[([^\]\n]*#\d+px[ \t]+#\d+px[^\]\n]*)\]\\\((https?\\?:\/\/[^\s<>\\]+)\\\)\\?[ \t]*(?:\n|$)/.exec(source)
-    if (image) return { type: 'qqEscapedLayout', raw: image[0], alt: image[1], href: image[2].replace('\\:', ':') }
     const heading = /^\\(#{1,6})[ \t]+((?:\$|\\\()[^\n]*?)\\[ \t]*(?:\n|$)/.exec(source)
     if (heading) return { type: 'heading', raw: heading[0], depth: heading[1].length, tokens: this.lexer.inlineTokens(heading[2]) }
     const rule = /^\\---\\[ \t]*(?:\n|$)/.exec(source)
     if (rule) return { type: 'hr', raw: rule[0] }
-  },
-  renderer: (token) => `<p>${renderImage(token.href, token.alt)}</p>`
+  }
+}
+
+// QQ 可单独转义左括号、URL 冒号和右括号。摘要也可以为空或只有尺寸。
+const qqEscapedImage = {
+  name: 'qqEscapedImage',
+  level: 'inline',
+  start: (source) => source.indexOf('!['),
+  tokenizer(source) {
+    const image = /^!\[([^\]\n]*)\]\\\((https?\\?:\/\/(?:[^\s<>\\()]|\([^\s<>\\()]*\))+)\\?\)(?:\\(?=[ \t]*(?:\n|$)))?/i.exec(source)
+    if (image) return { type: 'image', raw: image[0], text: image[1], href: image[2].replace('\\:', ':') }
+  }
 }
 
 const markdown = new Marked({
@@ -97,6 +105,7 @@ const markdown = new Marked({
   },
   extensions: [
     qqEscapedLayout,
+    qqEscapedImage,
     ...latexExtensions(escapeHtml),
     {
       name: 'qqMention',
