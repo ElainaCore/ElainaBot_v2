@@ -16,7 +16,7 @@ final class BackSwipeLayout extends FrameLayout {
     private final Paint ink = new Paint(Paint.ANTI_ALIAS_FLAG);
     private Runnable back;
     private ValueAnimator animation;
-    private boolean candidate, dragging;
+    private boolean candidate, dragging, awaitingBack;
     private float startX, startY, offset, speed;
     private long last;
 
@@ -49,7 +49,7 @@ final class BackSwipeLayout extends FrameLayout {
     }
 
     private void reset() {
-        candidate = dragging = false;
+        candidate = dragging = awaitingBack = false;
         if (animation != null) {
             animation.removeAllListeners();
             animation.cancel();
@@ -58,17 +58,27 @@ final class BackSwipeLayout extends FrameLayout {
         if (offset!=0) move(0);
     }
 
+    // WebView navigation is asynchronous. Keep the old document offscreen
+    // until the host has handled back, including a return from the background.
+    void revealDestination() {
+        if (!awaitingBack) return;
+        awaitingBack = false;
+        move(0);
+    }
+
     private void settle(boolean commit) {
         candidate = dragging = false;
         animation = ValueAnimator.ofFloat(offset,commit ? getWidth() : 0);
-        animation.setDuration(200);
+        animation.setDuration(180);
         animation.setInterpolator(new DecelerateInterpolator());
         animation.addUpdateListener(a -> move((float)a.getAnimatedValue()));
         animation.addListener(new AnimatorListenerAdapter() {
             @Override public void onAnimationEnd(Animator a) {
                 animation = null;
-                move(0);
-                if (commit && back!=null) back.run();
+                if (commit && back!=null) {
+                    awaitingBack = true;
+                    back.run();
+                } else move(0);
             }
         });
         animation.start();
@@ -76,8 +86,11 @@ final class BackSwipeLayout extends FrameLayout {
 
     @Override public boolean dispatchTouchEvent(MotionEvent event) {
         if (back==null) return super.dispatchTouchEvent(event);
-        if (animation!=null) return true;
         int action = event.getActionMasked();
+        if (animation!=null) {
+            if (action!=MotionEvent.ACTION_DOWN) return true;
+            animation.end();
+        }
         long time = event.getEventTime();
         if (action==MotionEvent.ACTION_DOWN) {
             reset();

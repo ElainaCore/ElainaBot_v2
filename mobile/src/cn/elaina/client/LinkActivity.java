@@ -49,6 +49,7 @@ public class LinkActivity extends Activity {
     private static final String PROTECTED_HOST = "protectedHost";
     private String protectedHost;
     private WebView browser;
+    private BackSwipeLayout screen;
     private TextView title, domain, error;
     private ProgressBar progress;
 
@@ -146,7 +147,9 @@ public class LinkActivity extends Activity {
         @Override public void doUpdateVisitedHistory(WebView view,String url,boolean reload) {
             Uri uri = Uri.parse(url);
             if (allowed(uri,protectedHost)) domain.setText(uri.getEncodedAuthority());
+            screen.revealDestination();
         }
+        @Override public void onPageCommitVisible(WebView view,String url) { screen.revealDestination(); }
         @Override public void onReceivedError(WebView view,WebResourceRequest request,WebResourceError cause) {
             if (request.isForMainFrame()) showError("网页加载失败，请检查网络");
         }
@@ -156,6 +159,7 @@ public class LinkActivity extends Activity {
     }
 
     private void showError(String message) {
+        screen.revealDestination();
         error.setText(message + "\n点此重新加载");
         error.setVisibility(View.VISIBLE);
     }
@@ -203,7 +207,7 @@ public class LinkActivity extends Activity {
         progress = new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);
         page.addView(progress,-1,dp(2));
         root.addView(page,new LinearLayout.LayoutParams(-1,0,1));
-        BackSwipeLayout screen = new BackSwipeLayout(this);
+        screen = new BackSwipeLayout(this);
         screen.addView(root,new FrameLayout.LayoutParams(-1,-1));
         screen.setBackAction(this::onBackPressed);
         setContentView(screen);

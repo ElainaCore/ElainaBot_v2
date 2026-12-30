@@ -33,6 +33,7 @@ final class PanelHost {
     interface Listener {
         void onClose(String appid);
         void onTitle(String title);
+        void onStay();
     }
 
     private static final String TITLE_PREFIX = "Elaina · ";
@@ -258,6 +259,7 @@ final class PanelHost {
         // A WebView that loses the callback must not permanently swallow every later back.
         Runnable timeout = () -> {
             backTimeout = null;
+            listener.onStay();
             if (!active() || paused || !container.isAttachedToWindow() || (prompt != null && prompt.isShowing())) return;
             prompt = new AlertDialog.Builder(activity).setTitle("页面暂未响应")
                     .setMessage("关闭页面可能丢失未保存的修改。已提交的操作请稍后刷新确认结果。")
@@ -270,8 +272,9 @@ final class PanelHost {
             if (backTimeout != timeout) return;
             ui.removeCallbacks(timeout);
             backTimeout = null;
-            if (!active() || "true".equals(result)) return;
-            if (close || !previousDocument()) leave();
+            if (!active()) return;
+            if ("true".equals(result) || (!close && previousDocument())) listener.onStay();
+            else leave();
         });
     }
 

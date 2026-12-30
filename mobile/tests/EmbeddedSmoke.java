@@ -511,6 +511,9 @@ final class EmbeddedSmoke {
                 "!document.querySelector('#pages .layer,.chat-shade,.chat-sliding') && !document.body.classList.contains('talking')"
                 +" && document.querySelector('#home').getAttribute('aria-hidden')==='false' && !document.querySelector('#home').style.transform"
                 +" && Math.abs(document.querySelector('#feed').scrollTop-beforeSwipe)<1");
+        touch("#home .top-plus",50);
+        expect(shell,"First native tap after swipe opens the menu","document.querySelector('.sheet') && !document.querySelector('.ec-chat')");
+        eval(shell,"App.back()");
         eval(shell,"document.querySelector('#feed').scrollTop=0");
     }
 
@@ -759,6 +762,19 @@ final class EmbeddedSmoke {
             expect(shell,"Touch selection keeps focus and both chips","document.querySelectorAll('.ec-draft-mention').length===2"
                     +" && document.activeElement===document.querySelector('.ec-draft') && !document.querySelector('.ec-at-picker')");
             until("Keyboard still visible after choosing a member",keyboardVisible);
+            eval(shell,"document.activeElement.blur()");
+            until("Keyboard hidden before return gesture",()->!keyboardVisible.call());
+            eval(shell,"window.returnTrace={frames:0,flash:false};"
+                    +"window.addEventListener('pointerup',()=>{const page=document.querySelector('.ec-chat'),t=performance.now();"
+                    +"requestAnimationFrame(function frame(){if(!page.isConnected){returnTrace.elapsed=Math.round(performance.now()-t);return}"
+                    +"returnTrace.frames++;if(page.getBoundingClientRect().left<innerWidth*.25)returnTrace.flash=true;"
+                    +"requestAnimationFrame(frame)})},{once:true})");
+            dragChat(.58f,MotionEvent.ACTION_UP,false);
+            expect(shell,"No outgoing chat frame at origin after release","returnTrace.elapsed>0 && !returnTrace.flash");
+            touch("#home .top-plus",50);
+            expect(shell,"First tap after animated return","document.querySelector('.sheet')");
+            measurements.append(" returnMs=").append(eval(shell,"returnTrace.elapsed"))
+                    .append(" frames=").append(eval(shell,"returnTrace.frames"));
             return checks;
         } finally {
             if (activity!=null) {

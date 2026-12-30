@@ -178,6 +178,9 @@ public final class MainActivity extends Activity {
                             screen.setBackAction(this::onBackPressed);
                             panel = new PanelHost(this,panelArea,session,params.optString("route"),
                                 params.optBoolean("allBots"),new PanelHost.Listener() {
+                                    @Override public void onStay() {
+                                        if (panelSeq == seq) screen.revealDestination();
+                                    }
                                     @Override public void onTitle(String title) {
                                         if (panelSeq == seq && !isDestroyed()) {
                                             String text = JSONObject.quote(title).replace("\u2028","\\u2028").replace("\u2029","\\u2029");
@@ -335,11 +338,14 @@ public final class MainActivity extends Activity {
     }
     @Override public void onBackPressed() {
         view.evaluateJavascript("!!(window.App && App.back())", result -> {
-            if (!"true".equals(result)) moveTaskToBack(true);
+            if (!"true".equals(result)) {
+                if (!moveTaskToBack(true)) screen.revealDestination();
+            } else if (panel == null) screen.revealDestination();
         });
     }
     @Override protected void onResume() {
         super.onResume();
+        screen.revealDestination();
         paused = false;
         view.onResume();
         if (panel != null) panel.resume();

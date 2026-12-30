@@ -124,19 +124,26 @@
   function resetSwipe() {
     const s = swipe;
     swipe = null;
+    releaseSwipe(s);
+  }
+  function releaseSwipe(s) {
     if (!s?.shade) return;
     clearTimeout(s.timer);
     s.layer.removeEventListener('transitionend',s.finish);
     s.shade.remove();
-    s.shell.classList.remove('chat-sliding','chat-settling','return-home');
+    s.shell.classList.remove('chat-sliding','chat-settling','return-home','swipe-closing');
     s.layer.classList.remove('slide-front');
-    s.layer.style.transform = '';
+    if (s.layer.isConnected) s.layer.style.transform = '';
     if (s.under) {
       s.under.style.transform = '';
       s.under.classList.remove('slide-under');
       if (s.tab) s.under.remove();
     }
-    if (s.layer.hasPointerCapture(s.id)) s.layer.releasePointerCapture(s.id);
+    if (s.layer.isConnected && s.layer.hasPointerCapture(s.id)) s.layer.releasePointerCapture(s.id);
+  }
+  function finishOrCancelSwipe() {
+    if (swipe?.finish) swipe.finish();
+    else resetSwipe();
   }
   function beginSwipe(s) {
     s.width = s.layer.offsetWidth;
@@ -144,9 +151,15 @@
       const preview = document.createElement('div');
       preview.className = 'home-preview';
       preview.setAttribute('aria-hidden','true');
-      preview.innerHTML = header(0)+'<div class="home-content">'+messages(true)+'</div>'+bottomNav(0);
+      const rows = model.bot ? messageRows() : null;
+      s.html = header(0)+'<div class="home-content">'+(rows ? messages(rows) : noBot())+'</div>';
+      s.nav = bottomNav(0);
+      preview.innerHTML = s.html+s.nav;
+      const feed = preview.querySelector('.scroll');
+      feed.id = 'preview-feed';
+      if (rows) renderMessages(feed,rows);
       s.shell.prepend(preview);
-      preview.querySelector('.scroll').scrollTop = model.positions[0];
+      feed.scrollTop = model.positions[0];
       s.under = preview;
     } else if (s.page===s.layer && !s.layer.matches('.sheet-wrap,.ec-overlay,.ec-action-layer')) {
       s.under = s.chat ? home : s.layer.previousElementSibling || home;
@@ -171,19 +184,42 @@
     if (s.finish) return;
     s.finish = event => {
       if (swipe!==s || (event && (event.target!==s.layer || event.propertyName!=='transform'))) return;
-      resetSwipe();
-      if (!close || !s.layer.isConnected || (s.tab ? stack.length || section!==s.tab : pages.lastElementChild!==s.page)) return;
-      back();
-      if (s.chat) clearPages(); // A chat opened via search still goes directly home.
+      // Pop while the outgoing page is still offscreen. Clearing its transform
+      // first can show the old page again when WebView drops the compositor layer.
+      swipe = null;
+      try {
+        if (!close || !s.layer.isConnected || (s.tab ? stack.length || section!==s.tab : pages.lastElementChild!==s.page)) return;
+        if (s.tab) {
+          // Reuse the visible list, including its loaded images and scroll position.
+          model.positions[section] = $('#feed')?.scrollTop || 0;
+          section = 0;
+          const feed = s.under.querySelector('.scroll');
+          home.replaceChildren(...s.under.childNodes);
+          if (model.bot) feed.id = 'feed';
+          model.rendered = s.html;
+          model.nav = s.nav;
+          feed.scrollTop = model.positions[0];
+          barStyle();
+        } else {
+          back();
+          if (s.chat) clearPages(); // A chat opened via search still goes directly home.
+        }
+      } finally {
+        releaseSwipe(s);
+      }
     };
-    if (matchMedia('(prefers-reduced-motion: reduce)').matches) return s.finish();
+    if ((close && s.dx>=s.width-1) || matchMedia('(prefers-reduced-motion: reduce)').matches) return s.finish();
     s.layer.getBoundingClientRect();
     s.shell.classList.add('chat-settling');
+    s.shell.classList.toggle('swipe-closing',close);
     slide(s,close ? s.width : 0);
     s.layer.addEventListener('transitionend',s.finish);
-    s.timer = setTimeout(s.finish,270);
+    s.timer = setTimeout(s.finish,230);
   }
   document.addEventListener('pointerdown',e => {
+    // A new touch belongs to the page now visible under the finger, even if
+    // the previous transitionend is still queued.
+    if (swipe?.finish) swipe.finish();
     if (swipe) {
       if (swipe.id!==e.pointerId) resetSwipe();
       return;
@@ -225,9 +261,9 @@
   document.addEventListener('click',e => {
     if (swipe?.shade) { e.preventDefault(); e.stopPropagation(); }
   },true);
-  window.addEventListener('blur',resetSwipe);
-  window.addEventListener('resize',resetSwipe);
-  document.addEventListener('visibilitychange',resetSwipe);
+  window.addEventListener('blur',finishOrCancelSwipe);
+  window.addEventListener('resize',finishOrCancelSwipe);
+  document.addEventListener('visibilitychange',finishOrCancelSwipe);
 
   function sheet(title, choices) {
     const el = pushPage(`<div class="sheet"><div class="sheet-title">${esc(title)}</div>
@@ -967,20 +1003,21 @@
       <button class="dialog-action dialog-delete" data-do="delete-dialog" data-key="${esc(key)}">删除</button>
       </div>`;
   }
-  function messages(preview=false) {
-    const {chats,loading,more,error,indexing} = model;
+  function messageRows() {
     // Keep both sections in message time order. Live rows supersede saved profiles.
     const missing = new Map(Object.entries(model.prefs.pinned)), pinned = [], regular = [];
-    for (const chat of chats) {
+    for (const chat of model.chats) {
       if (model.prefs.deleted[ref(chat)]===stamp(chat)) continue;
       if (missing.delete(ref(chat))) pinned.push(chat);
       else regular.push(chat);
     }
-    const rows = [...pinned,...missing.values(),...regular];
-    return `<div class="scroll" id="${preview?'preview-feed':'feed'}">
+    return [...pinned,...missing.values(),...regular];
+  }
+  function messages(rows) {
+    const {loading,more,error,indexing} = model;
+    return `<div class="scroll" id="feed">
       <button class="msg-search" data-do="search">${icon('search',34,4.5)}搜索</button>
       ${error?blank(error,'reload','重新连接','pc'):''}
-      ${rows.map(dialogRow).join('')}
       ${!rows.length && !error ? (loading || indexing?'<div class="note">正在同步消息…</div>':blank('今天还没有消息','to-contacts','查看联系人')):''}
       ${more.user || more.group?'<button class="load" data-do="more">加载更多会话</button>':''}
       </div>`;
@@ -999,6 +1036,10 @@
       </button>
       <button class="options" aria-label="联系人选项" data-do="options" data-key="${key}">${icon('more',44)}</button>
       </div>`;
+  }
+  function renderMessages(feed,rows) {
+    feed.dialogs = syncRows(feed,feed.dialogs,rows,dialogRow);
+    if (openSwipe && !openSwipe.isConnected) openSwipe = null;
   }
   function category(item) {
     const i = model.prefs.assign['u'+item.chat_id];
@@ -1085,10 +1126,15 @@
       next.disabled = !loaded || busy || page>=pages;
     }
     if (previous.status!==status) feed.querySelector('.contact-status').innerHTML = status;
-    const body = feed.querySelector('.contact-list');
+    const entries = syncRows(feed.querySelector('.contact-list'),previous.entries,rows,contactRow);
+    feed.contactsView = {tab,label,number,busy,status,entries};
+  }
+  // A reply or read badge may arrive between pointerdown and click. Do not
+  // replace the entire feed, scroll surface and navigation for a single row.
+  function syncRows(body,previous,rows,renderRow) {
     const entries = new Map();
     for (const item of rows) {
-      const key = ref(item), html = contactRow(item), old = previous.entries?.get(key);
+      const key = ref(item), html = renderRow(item), old = previous?.get(key);
       if (old?.html===html) entries.set(key,old);
       else {
         const template = document.createElement('template');
@@ -1096,15 +1142,15 @@
         entries.set(key,{html,node:template.content.firstElementChild});
       }
     }
-    for (const [key,old] of previous.entries || []) {
+    for (const [key,old] of previous || []) {
       if (entries.get(key)!==old) old.node.remove();
     }
-    let cursor = body.firstElementChild;
+    let cursor = renderRow===dialogRow ? body.querySelector('.dialog-swipe,[data-do="more"]') : body.firstElementChild;
     for (const {node} of entries.values()) {
       if (cursor===node) cursor = node.nextElementSibling;
       else body.insertBefore(node,cursor);
     }
-    feed.contactsView = {tab,label,number,busy,status,entries};
+    return entries;
   }
   const groupEvents = new Map([
     ['group_member_add','进群'],['member_add','进群'],
@@ -1171,14 +1217,18 @@
       return listItem(verbs.get(r.type) || '好友通知',name+' · '+r.timestamp,item?arrow:'',item?'event-chat':'',esc(key));
     }).join('') || blank(kind==='user'?'暂无新朋友':'暂无群通知','','','people');
   }
+  function noBot() {
+    return `<div class="scroll">${centerLink()}${blank('此站点没有运行中的机器人','config','打开框架配置','bot')}</div>`;
+  }
   function render() {
     if (!model?.ready) return;
     renderFriendGroups();
     const old = $('#feed');
     const previous = old?.scrollTop || 0;
+    const rows = section===0 && model.bot ? messageRows() : null;
     const content = isOverview() ? model.overview.html(section) :
-      !model.bot ? `<div class="scroll">${centerLink()}${blank('此站点没有运行中的机器人','config','打开框架配置','bot')}</div>` :
-      section === 0 ? messages() : addressBook();
+      !model.bot ? noBot() :
+      section === 0 ? messages(rows) : addressBook();
     const html = header()+`<div class="home-content">${content}</div>`;
     const nav = bottomNav();
     if (model.rendered !== html) {
@@ -1187,6 +1237,7 @@
       model.rendered = html;
       const feed = $('#feed');
       if (feed) {
+        if (rows) renderMessages(feed,rows);
         if (section===2) renderContacts(feed);
         feed.scrollTop = previous;
         if (section === 2) {
@@ -1196,6 +1247,7 @@
         }
       }
     } else {
+      if (rows && old) renderMessages(old,rows);
       if (model.nav!==nav) home.querySelector('.nav').outerHTML = nav;
       if (section===2 && old) renderContacts(old);
     }

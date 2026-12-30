@@ -15,9 +15,11 @@
 }
 .chat-shade { position:absolute; inset:0; z-index:4; background:#172236; will-change:opacity; pointer-events:none }
 .chat-settling :is(.slide-under,.slide-front) {
-    transition:transform 220ms cubic-bezier(.2,.75,.2,1); pointer-events:none;
+    transition:transform 180ms cubic-bezier(.2,.75,.2,1);
 }
-.chat-settling .chat-shade { transition:opacity 220ms cubic-bezier(.2,.75,.2,1) }
+.swipe-closing .slide-front { pointer-events:none }
+.swipe-closing .slide-under, .swipe-closing #pages > .layer:nth-last-child(2) { pointer-events:auto }
+.chat-settling .chat-shade { transition:opacity 180ms cubic-bezier(.2,.75,.2,1) }
 .ec-chat button, .ec-overlay button { cursor:pointer; user-select:none; text-align:center }
 .ec-chat button:active, .ec-overlay button:active { opacity:.6 }
 .ec-chat button:disabled { cursor:default; opacity:1 }

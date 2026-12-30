@@ -1171,20 +1171,28 @@ final class WebViewSmoke {
         eval("chatPointer('pointerdown',30,200);chatPointer('pointermove',245,201);"
                 + "chatPointer('pointerdown',290,200,'.ec-scroll',false);chatPointer('pointerup',245,201)");
         expect("A second finger cancels the swipe","!document.querySelector('.chat-sliding') && document.querySelector('.ec-chat')");
-        eval("chatPointer('pointerdown',50,200);chatPointer('pointermove',260,201);chatPointer('pointerup',260,201)");
+        eval("window.departing=document.querySelector('#pages .layer:last-child');window.keptFeed=document.querySelector('#feed');"
+                +"chatPointer('pointerdown',50,200);chatPointer('pointermove',260,201);chatPointer('pointerup',260,201)");
         expect("Swipe bypasses search and restores the home page","!document.querySelector('#pages .layer,.chat-shade')"
-                + " && document.querySelector('#feed .dialog-row') && !document.querySelector('#home').style.transform");
+                + " && document.querySelector('#feed .dialog-row') && !document.querySelector('#home').style.transform"
+                + " && !departing.isConnected && departing.style.transform && keptFeed===document.querySelector('#feed')");
         eval("window.swipePage=sel=>{chatPointer('pointerdown',35,205,sel);chatPointer('pointermove',263,207,sel);"
                 +"chatPointer('pointerup',263,207,sel)}");
         click(".nav [data-idx='2']");
         click(".top-plus");
         eval("swipePage('.sheet')");
         expect("Swipe only dismisses the active sheet","!document.querySelector('#pages .layer') && document.querySelector('.nav .current[data-idx=\"2\"]')");
-        eval("swipePage('#home .top')");
-        expect("Secondary tab slides back to messages","document.querySelector('#feed .dialog-row') && !document.querySelector('.home-preview,.slide-front')");
+        eval("swipePage('#home .top');window.swipeFeed=document.querySelector('#preview-feed')||document.querySelector('#feed')");
+        expect("Secondary tab reuses the visible message list","document.querySelector('#feed .dialog-row')"
+                +" && swipeFeed===document.querySelector('#feed') && !document.querySelector('.home-preview,.slide-front')");
         click("#feed .msg-search");
-        eval("swipePage('.search-page .scroll')");
-        expect("Search slides back to messages","!document.querySelector('#pages .layer,.chat-shade')");
+        eval("swipePage('.search-page .scroll');window.immediateTap=(()=>{const sel='#home .top-plus',"
+                +"b=document.querySelector(sel),r=b.getBoundingClientRect(),x=r.left+r.width/2,y=r.top+r.height/2;"
+                +"if(!b.contains(document.elementFromPoint(x,y)))return false;"
+                +"chatPointer('pointerdown',x,y,sel);chatPointer('pointerup',x,y,sel);b.click();return true})()");
+        expect("First tap during the return animation opens the requested menu",
+                "immediateTap && document.querySelector('.sheet') && !document.querySelector('.search-page,.chat-shade,.slide-front')");
+        eval("App.back();delete window.departing;delete window.keptFeed;delete window.swipeFeed");
     }
 
     private void checkBotMentions(boolean screenshots) throws Exception {
