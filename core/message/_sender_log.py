@@ -8,6 +8,7 @@ import json
 from core.base.config import cfg
 from core.base.logger import FRAMEWORK, report_error_raw
 from core.message._http import MSG_TYPE_MEDIA, _send_log_context, log
+from core.message.keyboard import keyboard_log_labels
 from core.message.media_preview import cached_preview, preview_from_media, preview_label
 from core.message.response import extract_message_id, extract_reference_id
 from core.message.template import tpl
@@ -124,14 +125,8 @@ class _SenderLogMixin:
                     media_label = preview_label(kind, url)
             label = media_label or '[media]'
             text = f'{label} {text}'.rstrip() if text else label
-        kb = payload.get('keyboard')
-        if kb:
-            try:
-                rows = kb.get('content', {}).get('rows', [])
-                labels = [b.get('render_data', {}).get('label', '?') for r in rows for b in r.get('buttons', [])]
-                text += '\n[keyboard] ' + ' | '.join(labels)
-            except (AttributeError, TypeError):
-                pass
+        if labels := keyboard_log_labels(payload.get('keyboard')):
+            text += '\n[keyboard] ' + labels
         return text
 
     def _emit_log(
