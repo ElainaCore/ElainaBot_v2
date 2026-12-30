@@ -16,12 +16,13 @@ async def test_group_event_avatars(e2e_client, auth_cookies):
     errors, sockets, queries, sends = [], [], [], []
     user = dict(appid='bot', group_id='group', user_id='member+1/2', nickname='小花', timestamp='2026-12-25 15:35:00')
     avatar = 'https://q.qlogo.cn/qqapp/bot/member%2B1%2F2/0'
-    nudge = dict(user, id=3, message_id='nudge', nudge=dict(from_name='小花', to_name='伊蕾娜', action='戳一戳', is_you=True))
+    swapped = dict(user, user_id='union', raw_user_id=user['user_id'])
+    nudge = dict(swapped, id=3, message_id='nudge', nudge=dict(from_name='小花', to_name='伊蕾娜', action='戳一戳', is_you=True))
     history = [
         dict(user, id='lc_1', event_type='member_add'),
         dict(user, id='lc_2', user_id='failed', nickname='🐾小白', event_type='member_remove'),
         nudge,
-        dict(user, id=4, message_id='incoming', content='有人在吗？', is_self=False),
+        dict(swapped, id=4, message_id='incoming', content='有人在吗？', is_self=False),
         dict(user, id=5, message_id='outgoing', content='收到', is_self=True),
     ]
     lifecycle = [
@@ -45,9 +46,12 @@ async def test_group_event_avatars(e2e_client, auth_cookies):
             queries.append(route.request.post_data_json)
         if url.path == '/api/message/send':
             sends.append(route.request)
+        chat = dict(appid='bot', chat_id='group', group_name='机器人测试群')
+        if url.path == '/api/message/chats' and route.request.post_data_json.get('type') == 'user':
+            chat = dict(appid='bot', chat_id='union', raw_user_id=user['user_id'], nickname='小花')
         data = {
             '/api/bots': {'bots': [{'appid': 'bot', 'name': '伊蕾娜'}]},
-            '/api/message/chats': {'chats': [{'appid': 'bot', 'chat_id': 'group', 'group_name': '机器人测试群'}], 'total': 1},
+            '/api/message/chats': {'chats': [chat], 'total': 1},
             '/api/message/history': {'messages': history},
             '/api/logs/recent': {'message': [nudge], 'lifecycle': lifecycle},
         }.get(url.path, {})
@@ -81,18 +85,27 @@ async def test_group_event_avatars(e2e_client, auth_cookies):
 
             editor = page.locator('.message-editor')
             sender = page.locator('.timeline-avatar:enabled').first
+            assert await sender.locator('img').get_attribute('src') == avatar
             assert await page.locator('.timeline-avatar:disabled').count() == 1
             await editor.fill('你好 ，收到啦')
             await editor.evaluate('input => input.setSelectionRange(3, 3)')
             await sender.click(delay=620)
-            mention = f"<@{user['user_id']}>"
+            mention = f"<@{swapped['user_id']}>"
             assert await editor.input_value() == f'你好 {mention}，收到啦'
             assert await editor.evaluate('input => document.activeElement === input && input.selectionStart') == 3 + len(mention)
             assert len(queries) == 1 and not sends
             await sender.click()
             await page.get_by_text('暂无该用户的群成员记录').wait_for()
-            assert len(queries) == 2 and queries[-1]['user_id'] == user['user_id']
+            assert len(queries) == 2 and queries[-1]['user_id'] == swapped['user_id']
             await page.keyboard.press('Escape')
+
+            live = dict(swapped, log_type='message', message_id='live', content='实时消息', timestamp='2026-12-25 15:36:00')
+            sockets[-1].send(json.dumps({'type': 'new_log', 'data': live}))
+            assert await page.locator('.message-row').filter(has_text='实时消息').locator('.timeline-avatar img').get_attribute('src') == avatar
+            await page.get_by_role('button', name='私聊', exact=True).click()
+            assert await page.locator('.chat-select img').get_attribute('src') == avatar
+            await page.locator('.chat-select').first.click()
+            assert await page.locator('.conversation-header img').get_attribute('src') == avatar
 
             await page.set_viewport_size({'width': 375, 'height': 740})
             await page.reload()
