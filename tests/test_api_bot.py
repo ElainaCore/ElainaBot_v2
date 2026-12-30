@@ -25,6 +25,37 @@ class TestBots:
         resp = await api_client.get('/api/bots')
         assert resp.status == 401
 
+    async def test_group_mention_ids_follow_active_bot(self, api_client, auth_cookies, monkeypatch, tmp_path):
+        from core.message import bot_openid
+        from core.message.event import GROUP_MESSAGE_CREATE, Event
+
+        monkeypatch.setattr(bot_openid, '_FILE', tmp_path / 'ids.json')
+        monkeypatch.setattr(bot_openid, '_data', {})
+        bots = {appid: SimpleNamespace(name=appid, ws_client=None) for appid in ('101', '102')}
+        monkeypatch.setattr('web.api._bot_manager', SimpleNamespace(_bots=bots))
+        bot_openid.add('102', 'other')
+        mention = {'id': 'real', 'bot': True, 'is_you': True}
+
+        def receive(text):
+            Event.from_websocket('101', {'t': GROUP_MESSAGE_CREATE, 'd': {
+                'group_openid': 'g', 'content': text, 'mentions': [mention],
+            }})
+
+        receive('<@unknown> <@another>')
+        assert not bot_openid.is_done('101')
+        resp = await api_client.get('/api/bots', cookies=auth_cookies)
+        by_id = {bot['appid']: bot['bot_openids'] for bot in (await resp.json())['data']['bots']}
+        assert by_id['101'] == ['real']
+        assert by_id['102'] == ['other']
+
+        receive('<@!virtual> 领取利息')
+        assert bot_openid.first_id('101') == 'real'
+        for chat_type, appid, expected in [('group', '101', ['real', 'virtual']), ('group', '102', ['other']), ('group', '', []), ('user', '101', [])]:
+            resp = await api_client.post('/api/message/history', cookies=auth_cookies, json={
+                'chat_type': chat_type, 'chat_id': 'g', 'appid': appid, 'include_raw': False,
+            })
+            assert (await resp.json())['data']['bot_openids'] == expected
+
 
 class TestRobotInfo:
     """机器人信息接口测试"""
