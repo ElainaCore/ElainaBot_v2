@@ -226,6 +226,14 @@ async function openGroupMembers(group = current.value) {
     })
     if (_unmounted || request !== groupMembersRequest) return
     groupMembers.value = res.data?.data?.members || []
+    // 成员资料可能只记录了 Union ID，复用当前群消息中的原始 OpenID。
+    const openids = new Map()
+    for (const m of history.value) {
+      if (m.raw_user_id && m.appid === groupMembersTarget.value.appid) openids.set(m.user_id, m.raw_user_id)
+    }
+    for (const member of groupMembers.value) {
+      if (openids.has(member.user_id)) member.raw_user_id = openids.get(member.user_id)
+    }
   } catch (error) {
     if (!_unmounted && request === groupMembersRequest)
       groupMembersError.value = error.normalizedMessage || '群用户加载失败，请重试'
@@ -240,7 +248,7 @@ async function openMemberChat(member) {
   chatType.value = 'user'
   await nextTick()
   sendMode.value = 'active'
-  await selectChat({ chat_id: member.user_id, appid: member.appid, nickname: member.nickname })
+  await selectChat({ chat_id: member.user_id, raw_user_id: member.raw_user_id, appid: member.appid, nickname: member.nickname })
 }
 
 const sendOptionsOpen = ref(false)
@@ -420,14 +428,14 @@ function getBotAvatar(appid) {
 }
 function chatAvatar(chat) {
   return chatType.value === 'user'
-    ? userAvatarUrl(chat.appid, chat.chat_id)
+    ? userAvatarUrl(chat.appid, chat.raw_user_id || chat.chat_id)
     : chat.group_qq
       ? groupQqAvatar(chat.group_qq)
       : ''
 }
 function messageAvatar(message) {
   if (message.is_self) return message.bot_qq ? qqAvatar(message.bot_qq) : getBotAvatar(message.appid)
-  return userAvatarUrl(message.appid, message.user_id)
+  return userAvatarUrl(message.appid, message.raw_user_id || message.user_id)
 }
 function chatPreview(chat) {
   return (
@@ -586,6 +594,9 @@ function quoteTargetText(q) {
 }
 function prepareMessage(m) {
   m._recalled = !!m.recalled
+  if (m.raw_user_id && chatType.value === 'user' && current.value?.chat_id === m.user_id && current.value.appid === m.appid) {
+    current.value.raw_user_id = m.raw_user_id
+  }
   if (m.is_self || m._recalled) m.nudge = null
   if (m.nudge) {
     const { from_name, to_name, is_you, action } = m.nudge
@@ -1614,6 +1625,7 @@ function onNewLog(data) {
     message_id: data.message_id || '',
     reference_id: data.reference_id || '',
     user_id: uid,
+    raw_user_id: data.raw_user_id,
     appid: data.appid || '',
     bot_qq: data.bot_qq || '',
     nickname: nick,

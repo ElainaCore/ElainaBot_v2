@@ -25,7 +25,7 @@ const changeParts = computed(() => props.message.content?.match(/[^」]*」、?|
       @click="$emit('open-user', message)"
     >
       <span class="event-face" aria-hidden="true">
-        <MessageAvatar :src="userAvatarUrl(message.appid, message.user_id)" :name="name" :size="groupChange ? 20 : 24" />
+        <MessageAvatar :src="userAvatarUrl(message.appid, message.raw_user_id || message.user_id)" :name="name" :size="groupChange ? 20 : 24" />
         <span v-if="!groupChange" class="event-badge" :class="{ joined, left: message.event_type === 'member_remove' }">
           <svg v-if="message.nudge" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor"
             stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">

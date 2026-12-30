@@ -217,7 +217,7 @@ onUnmounted(() => { off('new_log', onNewLog); if (flushTimer) { clearTimeout(flu
           <span v-else-if="e.direction === 'receive'" class="t-dir t-dir-recv">接收</span>
           <span v-if="e.user_id" class="t-uid">
             <MessageAvatar v-if="e.nudge" class="t-event-avatar" :size="18"
-              :src="userAvatarUrl(e.appid, e.user_id)" :name="e.nudge.from_name || String(e.user_id)" />U:{{ e.user_id }}
+              :src="userAvatarUrl(e.appid, e.raw_user_id || e.user_id)" :name="e.nudge.from_name || String(e.user_id)" />U:{{ e.user_id }}
           </span>
           <span v-if="e.group_id" class="t-gid">G:{{ e.group_id }}</span>
           <template v-if="e.nudge">
