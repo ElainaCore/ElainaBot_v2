@@ -1,43 +1,57 @@
-"""用框架自带头像和消息汇总渲染日活日报。"""
+"""用框架自带头像和消息汇总渲染日活趋势与日报。"""
 
+import math
 import os
 from functools import lru_cache
 from io import BytesIO
-from itertools import groupby
+from itertools import groupby, pairwise
 from pathlib import Path
 
 from ._shared import mask_id
 
 _AVATAR = Path(__file__).resolve().parents[3] / 'web' / 'dist' / 'favicon.png'
-_WIDTH = 1080
-_TREND_WIDTH = 1920
-_MARGIN = 36
-_GAP = 24
-_COL = (_WIDTH - _MARGIN * 2) // 3
-_CHART_HEIGHT = 325
-_RANK_ROW = 86
-_BG = '#EFF3FC'
-_INK = '#1C2B4C'
-_MUTED = '#63728F'
-_LINE = '#E9EEF8'
-_BLUE = '#4865DD'
-_VIOLET = '#8162CF'
-_PEAK = '#F09052'
-_UP = '#D45665'
-_DOWN = '#108472'
+_WIDTH = 1440
+_MARGIN = 56
+_GAP = 32
+_FULL = _WIDTH - 2 * _MARGIN
+_HALF = (_FULL - _GAP) // 2
+_TOP = 282
+_CHANGE_H = 492
+_RIGHT = _MARGIN + _HALF + _GAP
+_DISTRIBUTION_H = 360
+_LINE_H = 460
+_SUMMARY_ROW = 50
+_ACTIVITY_H = 584
+_INK = '#2E2B34'
+_MUTED = '#736F80'
+_SOFT = '#938C9F'
+_LINE = (114, 106, 138, 36)
+_BLUE = '#3483FF'
+_VIOLET = '#8959F6'
+_PINK = '#FA7099'
+_TEAL = '#12B5A5'
+_ORANGE = '#FF981A'
 
 # 字段、标题、峰值单位和折线颜色。查询、图片与文字回退共用相同顺序。
 TREND_METRICS = {
-    'active_users': ('活跃用户', '人', _BLUE),
-    'active_groups': ('活跃群聊', '个', _VIOLET),
-    'total_messages': ('消息总量', '条', '#B67812'),
-    'received_messages': ('上行消息', '条', '#0A918A'),
-    'sent_messages': ('下行消息', '条', '#D45A87'),
-    'private_messages': ('私聊消息', '条', '#1684BF'),
-    'group_join_count': ('加群', '个', '#27935F'),
-    'group_leave_count': ('退群', '个', '#D34D48'),
-    'friend_add_count': ('新增好友', '人', '#197C98'),
-    'friend_remove_count': ('删除好友', '人', '#AD568E'),
+    'active_users': ('活跃用户', '人', _VIOLET),
+    'active_groups': ('活跃群聊', '个', '#179FE8'),
+    'total_messages': ('消息总量', '条', _VIOLET),
+    'received_messages': ('上行消息', '条', _TEAL),
+    'sent_messages': ('下行消息', '条', _PINK),
+    'group_join_count': ('加群', '个', _TEAL),
+    'group_leave_count': ('退群', '个', '#FC897C'),
+    'friend_add_count': ('新增好友', '人', '#28AADF'),
+    'friend_remove_count': ('删除好友', '人', '#EA7BAC'),
+}
+
+_ACTIVITY_KEYS = ('active_users', 'active_groups')
+_MESSAGE_KEYS = ('total_messages', 'received_messages', 'sent_messages')
+
+_DAILY_OVERVIEW = {
+    'active_users': ('users', 'USERS'),
+    'active_groups': ('groups_', 'GROUPS'),
+    'total_messages': ('total', 'MESSAGES'),
 }
 
 # 自定义字体目录：放入中文字体即可优先使用，文件名含粗体标记时作为粗体
@@ -142,17 +156,30 @@ def _font(size, bold=False):
 
 
 def _num(value):
+    if value is None:
+        return '—'
     if isinstance(value, float):
         return f'{value:,.1f}'.removesuffix('.0')
-    return f'{int(value or 0):,}'
+    return f'{int(value):,}'
 
 
-def _text(d, xy, text, size, color=_INK, *, bold=False, anchor='lm', width=None):
+def _mean(values):
+    recorded = [v for v in values if v is not None]
+    return sum(recorded) / len(recorded) if recorded else None
+
+
+def _text(d, xy, text, size, color=_INK, *, bold=False, anchor='lm', width=None, stroke=0, stroke_fill=None):
     """按可用宽度缩放数字，保留完整的精确值。"""
     font = _font(size, bold)
     if width and (length := d.textlength(text, font=font)) > width:
         font = _font(max(1, int(size * width / length)), bold)
-    d.text(xy, text, fill=color, font=font, anchor=anchor)
+    d.text(xy, text, fill=color, font=font, anchor=anchor, stroke_width=stroke, stroke_fill=stroke_fill)
+    return d.textlength(text, font=font)
+
+
+def _caps(d, x, y, text, size=20, spacing=2):
+    for char in text:
+        x += _text(d, (x, y), char, size, _SOFT) + spacing
 
 
 def _spark(d, x, y, r, color):
@@ -163,253 +190,264 @@ def _spark(d, x, y, r, color):
     )
 
 
-@lru_cache(maxsize=2)
-def _header_background(width=_WIDTH):
-    """只缓存与机器人、日期无关的底图。"""
+@lru_cache(maxsize=1)
+def _header_background():
+    """保留原版星光和立绘，页头下沿渐隐到报表底色。"""
     from PIL import Image, ImageDraw
 
     colors = Image.new('RGB', (3, 2))
     colors.putdata([(231, 241, 255), (216, 229, 255), (201, 211, 255), (223, 232, 254), (231, 226, 255), (212, 223, 255)])
-    bg = colors.resize((width, 356), Image.Resampling.BICUBIC)
+    bg = colors.resize((_WIDTH, 356), Image.Resampling.BICUBIC)
     d = ImageDraw.Draw(bg)
-    size = 352 if width == _WIDTH else 368
-    x = width - size
+    size = 352
+    x = _WIDTH - size
     _spark(d, x - 78, 114, 20, '#FFFFFF')
     _spark(d, x - 51, 88, 9, '#96ABF2')
     _spark(d, x - 27, 209, 12, '#FFFFFF')
     try:
         with Image.open(_AVATAR) as source:
             avatar = source.convert('RGBA').resize((size, size), Image.Resampling.LANCZOS)
-        bg.paste(avatar, (x, 356 - size), avatar)
+        bg.paste(avatar, (x, bg.height - size), avatar)
     except OSError:
         pass  # 未部署 Web 面板时保留渐变背景。
-    fade = Image.linear_gradient('L').resize((width, 78))
-    bg.paste(_BG, (0, 278, width, 356), fade)
+    fade = Image.new('L', bg.size, 255)
+    fade.paste(Image.linear_gradient('L').resize((_WIDTH, 110)).transpose(Image.Transpose.FLIP_TOP_BOTTOM), (0, bg.height - 110))
+    bg.putalpha(fade)
     return bg
 
 
-def _header(d, title, name, caption, width=_WIDTH):
-    name_size, title_size, caption_size = (31, 76, 30) if width == _WIDTH else (40, 90, 40)
-    name_limit = width - 590
+def _canvas(height, title, name, caption):
+    """生成柔和的多色渐变，卡片在同一张底图上半透明叠绘。"""
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:
+        return None, None
+    if not _find_font():
+        return None, None
+
+    colors = Image.new('RGB', (3, 6))
+    colors.putdata(
+        [
+            (229, 237, 255),
+            (226, 227, 255),
+            (215, 222, 255),
+            (252, 205, 228),
+            (247, 216, 237),
+            (244, 239, 253),
+            (255, 242, 244),
+            (235, 220, 251),
+            (239, 235, 255),
+            (255, 254, 254),
+            (249, 248, 255),
+            (248, 246, 255),
+            (254, 254, 255),
+            (250, 251, 255),
+            (242, 248, 255),
+            (255, 255, 255),
+            (235, 244, 255),
+            (214, 232, 255),
+        ]
+    )
+    img = colors.resize((_WIDTH, height), Image.Resampling.BICUBIC)
+    header = _header_background()
+    img.paste(header, (0, 0), header)
+    d = ImageDraw.Draw(img, 'RGBA')
     if name:
         name = ' '.join(str(name).split())[:64]
-        font = _font(name_size, True)
-        if d.textlength(name, font=font) > name_limit:
-            while d.textlength(name + '…', font=font) > name_limit:
+        font = _font(34, True)
+        if d.textlength(name, font=font) > 820:
+            while d.textlength(name + '…', font=font) > 820:
                 name = name[:-1]
             name += '…'
-        _spark(d, 87, 64, 17, _BLUE)
-        _text(d, (118, 63), name, name_size, _BLUE, bold=True)
-    _text(d, (66, 143), title, title_size, bold=True, width=width - 540)
+        _spark(d, 77, 63, 17, '#4865DD')
+        _text(d, (108, 61), name, 34, '#4865DD', bold=True)
+    _text(d, (_MARGIN, 140), title, 82, '#1C2B4C', bold=True, width=_WIDTH - 540)
     if caption:
-        _text(d, (72, 227), caption, caption_size, '#465B87', width=width - 480)
+        _text(d, (_MARGIN + 4, 224), caption, 32, '#465B87', width=_WIDTH - 480)
+    return img, d
 
 
-def _finish(img, d, footer_y, elapsed_ms, note=''):
-    size = 25 if img.width == _WIDTH else 34
-    _text(d, (66, footer_y), 'ElainaBot', size + 1, _MUTED, bold=True)
+def _finish(img, d, elapsed_ms, note=''):
+    from PIL import Image, ImageDraw
+
+    y = img.height - 61
+    _text(d, (_MARGIN, y), 'ElainaBot', 30, '#524F60', bold=True)
     if note:
-        _text(d, (img.width // 2, footer_y), note, size, _MUTED, anchor='mm', width=img.width - 580)
+        _text(d, (_WIDTH // 2, y), note, 23, _MUTED, anchor='mm', width=_FULL - 500)
     if elapsed_ms is not None:
-        _text(d, (img.width - 66, footer_y), f'查询耗时  {_num(elapsed_ms)} ms', size, _MUTED, anchor='rm')
+        _text(d, (_WIDTH - _MARGIN, y), f'查询耗时  {_num(elapsed_ms)} ms', 23, _MUTED, anchor='rm')
 
+    mask = Image.new('L', img.size)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, _WIDTH - 1, img.height - 1), 66, fill=255)
+    img.putalpha(mask)
     buf = BytesIO()
     img.save(buf, format='PNG')
     return buf.getvalue()
 
 
-def _card(d, y, h, left=_MARGIN, right=_WIDTH - _MARGIN):
-    d.rounded_rectangle((left, y, right, y + h), 34, fill='white')
+def _card(d, x, y, w, h, title='', english='', accent=_BLUE):
+    d.rounded_rectangle((x, y, x + w, y + h), 18, fill=(250, 249, 252, 141), outline=(138, 126, 154, 25), width=2)
+    if title:
+        cy = y + (h // 2 if h < 120 else 46)
+        d.rounded_rectangle((x + 26, cy - 20, x + 37, cy + 19), 6, fill=accent)
+        length = _text(d, (x + 54, cy - 2), title, 35, bold=True)
+        _caps(d, x + 72 + length, cy + 1, english)
 
 
-def _metrics(d, y, items, stats, previous, *, primary=False):
-    """每列将指标名和同期变化放在一行，留整行显示数值。"""
-    label_size, value_size, offset = (31, 66, 71) if primary else (29, 51, 63)
-    for i, (key, label) in enumerate(items):
-        x = _MARGIN + i * _COL + _COL // 2
-        if i:
-            edge = x - _COL // 2
-            d.line((edge, y, edge, y + 89), fill=_LINE, width=2)
-        value = stats.get(key, 0)
-        if previous and previous.get(key) is not None:
-            change = int(value or 0) - int(previous[key])
-            color = _UP if change > 0 else _DOWN if change < 0 else _MUTED
-            delta = f'{change:+,}' if change else '持平'
-            label_w = d.textlength(label, font=_font(label_size)) + 16
-            w = min(d.textlength(delta, font=_font(27, True)), _COL - 42 - label_w)
-            start = x - (label_w + w) / 2
-            _text(d, (start, y), label, label_size, _MUTED)
-            _text(d, (start + label_w, y), delta, 27, color, bold=True, width=w)
-        else:
-            _text(d, (x, y), label, label_size, _MUTED, anchor='mm')
-        text = '—' if value is None else _num(value)
-        _text(d, (x, y + offset), text, value_size, _BLUE if key == 'users' else _INK, bold=True, anchor='mm', width=_COL - 42)
+def _daily_overview(d, height, stats, previous):
+    gap = 25
+    w = (_FULL - gap * (len(_DAILY_OVERVIEW) - 1)) // len(_DAILY_OVERVIEW)
+    for i, (key, (field, english)) in enumerate(_DAILY_OVERVIEW.items()):
+        label, unit, _ = TREND_METRICS[key]
+        note, color = '', _MUTED
+        value = stats.get(field)
+        if previous and previous.get(field) is not None and value is not None:
+            diff = value - previous[field]
+            note = f'{diff:+,}' if diff else '持平'
+            color = '#D5466C' if diff > 0 else '#098A78' if diff < 0 else _MUTED
+
+        left = _MARGIN + i * (w + gap)
+        _card(d, left, _TOP, w, height)
+        x = left + 30
+        label_w = _text(d, (x, _TOP + 39), label, 29, bold=True)
+        _caps(d, x + label_w + 15, _TOP + 42, english, 19)
+        length = _text(d, (x, _TOP + 129), _num(value), 60, bold=True, width=w - 102, anchor='ls')
+        if value is not None:
+            _text(d, (x + length + 9, _TOP + 126), unit, 26, '#635B68', anchor='ls')
+        if note:
+            _text(d, (x, _TOP + 161), note, 23, color, width=w - 60)
 
 
-def _activity(d, y, stats):
-    """互动高峰只计有效互动，与下方的分时消息总量分开展示。"""
-    d.line((80, y, _WIDTH - 80, y), fill=_LINE, width=2)
-    cy = y + 52
-    d.ellipse((85, cy - 15, 115, cy + 15), outline=_BLUE, width=3)
-    d.line([(100, cy - 9), (100, cy), (107, cy + 4)], fill=_BLUE, width=3)
-    _text(d, (132, cy), '互动高峰', 28, _MUTED)
-    count = stats.get('peak_hour_count')
-    peak = f'{int(stats.get("peak_hour") or 0):02d}:00   ·   {_num(count)} 条' if count else '暂无互动'
-    _text(d, (266, cy), peak, 29, bold=True, width=315)
-    if 'group_join' in stats:
-        for x, label, key in ((635, '加群', 'group_join'), (839, '退群', 'group_leave')):
-            d.line((x - 34, cy - 16, x - 34, cy + 16), fill=_LINE, width=2)
-            _text(d, (x, cy), label, 28, _MUTED)
-            _text(d, (x + 75, cy), _num(stats.get(key)), 32, bold=True, width=90)
+def _distribution(img, d, y, stats, *, paired):
+    """日报按收发方向展示占比，旧归档缺少收发明细时不推算。"""
+    from PIL import Image, ImageDraw
 
-
-def _hourly(d, y, hours):
-    """每个柱子覆盖一小时，刻度对应时间区间的边界。"""
-    for i, h in enumerate((19, 34, 26)):
-        x = 82 + i * 13
-        d.rounded_rectangle((x, y + 71 - h, x + 8, y + 71), 4, fill=_BLUE)
-    _text(d, (134, y + 52), '分时消息量', 35, bold=True)
-    maximum = max(hours)
-    peak = hours.index(maximum)
-    _text(d, (998, y + 53), f'最高  {peak:02d}:00–{peak + 1:02d}:00  ·  {_num(maximum)} 条', 28, _BLUE, anchor='rm', width=535)
-    left, step, base = 96, 37, y + 247
-    for h in (0, 70, 140):
-        d.line((left, base - h, left + 24 * step, base - h), fill=_LINE, width=2)
-    for i, count in enumerate(hours):
-        if count:
-            x = left + i * step + 6
-            height = max(3, round(140 * count / maximum))
-            color = _BLUE if count == maximum else '#A5B8FC'
-            d.rounded_rectangle((x, base - height, x + 24, base), radius=min(7, height // 2), fill=color)
-    for h in range(0, 25, 4):
-        _text(d, (left + h * step, base + 35), f'{h:02d}:00', 24, _MUTED, anchor='mm')
-    d.line((80, y + _CHART_HEIGHT, _WIDTH - 80, y + _CHART_HEIGHT), fill=_LINE, width=2)
-
-
-def _ranking(d, x, y, w, h, title, items, key, accent):
-    _card(d, y, h, x, x + w)
-    left, right = x + 35, x + w - 35
-    _spark(d, left + 16, y + 54, 18, accent)
-    _text(d, (left + 50, y + 52), title, 34, bold=True)
-    _text(d, (right, y + 54), '消息数', 24, _MUTED, anchor='rm')
-    if not items:
-        _text(d, (x + w // 2, y + (h + 70) // 2), '暂无数据', 28, _MUTED, anchor='mm')
+    total = stats.get('total')
+    received, sent = stats.get('received'), stats.get('sent')
+    w, h = (_HALF, _ACTIVITY_H) if paired else (_FULL, _DISTRIBUTION_H)
+    _card(d, _MARGIN, y, w, h, '消息分布', 'DISTRIBUTION')
+    if None in (total, received, sent) or not 0 <= received + sent <= total or (total and not (received or sent)):
+        _text(d, (_MARGIN + w // 2, y + h // 2 + 26), '暂无收发明细', 28, _MUTED, anchor='mm')
         return
-    counts = [int(row.get('c', row.get('message_count')) or 0) for row in items]
-    maximum = max(counts) or 1
-    for i, (row, count) in enumerate(zip(items, counts, strict=True)):
-        cy = y + 128 + i * _RANK_ROW
-        _text(d, (left, cy), f'{i + 1:02d}', 28, accent if not i else _MUTED, bold=True)
-        start = left + 56
-        value = _num(count)
-        value_w = min(180, d.textlength(value, font=_font(30, True)))
-        _text(d, (start, cy), mask_id(row.get(key)), 28, width=right - start - value_w - 14)
-        _text(d, (right, cy), value, 30, bold=True, anchor='rm', width=value_w)
-        d.rounded_rectangle((start, cy + 30, right, cy + 39), 5, fill=_LINE)
+    parts = [('上行消息', received, _TEAL), ('下行消息', sent, _PINK)]
+    cx, cy, radius = (_MARGIN + w // 2, y + 245, 145) if paired else (286, y + 207, 112)
+    ring = Image.new('RGBA', (672, 672))
+    pen = ImageDraw.Draw(ring)
+    if total > received + sent:
+        pen.ellipse((6, 6, 665, 665), outline='#E4DFEA', width=108)
+        _text(d, (_MARGIN + w - 28, y + 45), f'未分类 {_num(total - received - sent)} 条', 20, _MUTED, anchor='rm', width=w - 425)
+    angle = -90
+    for _, count, color in parts:
         if count:
-            length = max(9, round((right - start) * count / maximum))
-            d.rounded_rectangle((start, cy + 30, start + length, cy + 39), 5, fill=accent)
+            sweep = 360 * count / total
+            gap = min(1.2, sweep / 5) if count < total else 0
+            pen.arc((6, 6, 665, 665), angle + gap, angle + sweep - gap, fill=color, width=108)
+            angle += sweep
+    if not total:
+        pen.ellipse((6, 6, 665, 665), outline='#E4DFEA', width=108)
+    ring = ring.resize((radius * 2, radius * 2), Image.Resampling.LANCZOS)
+    img.paste(ring, (cx - radius, cy - radius), ring)
+    _text(d, (cx, cy - 12), _num(total), 54 if paired else 44, bold=True, anchor='mm', width=radius * 1.2)
+    _text(d, (cx, cy + 34), 'MESSAGES', 18 if paired else 16, _MUTED, anchor='mm')
+
+    # 日报和时钟图同排时，图例及进度条移到圆环下方。
+    if paired:
+        left, bar_end, count_x, ratio_x = _MARGIN + 34, 412, 548, 667
+        first_y = y + 451
+    else:
+        left = 480
+        bar_end, count_x, ratio_x = 1010, 1200, 1350
+        first_y = y + 204
+        _text(d, (left + 42, y + 128), '消息类型', 22, _SOFT)
+        _text(d, (count_x, y + 128), '消息量', 22, _SOFT, anchor='rm')
+        _text(d, (ratio_x, y + 128), '占比', 22, _SOFT, anchor='rm')
+        d.line((left, y + 156, 1350, y + 156), fill=_LINE, width=2)
+    start = left + (166 if paired else 186)
+    for i, (label, count, color) in enumerate(parts):
+        row = first_y + i * 76
+        d.rounded_rectangle((left + 2, row - 11, left + 24, row + 11), 6, fill=color)
+        _text(d, (left + 42, row), label, 25, bold=True)
+        ratio = count / total if total else 0
+        d.rounded_rectangle((start, row - 11, bar_end, row + 11), 11, fill=(110, 98, 143, 20))
+        if count:
+            length = max(2, round(ratio * (bar_end - start)))
+            d.rounded_rectangle((start, row - 11, start + length, row + 11), min(length // 2, 11), fill=color)
+        _text(d, (count_x, row), _num(count), 27, bold=True, anchor='rm', width=count_x - bar_end - 22)
+        _text(d, (ratio_x, row), f'{ratio:.1%}' if total else '—', 25, _MUTED, anchor='rm')
 
 
-def render_dau_image(stats, title, sub_title='', y_stats=None, elapsed_ms=None, *, date=None, as_of=None):
-    """渲染日活统计卡片；图像库或中文字体不可用时返回空值。"""
-    try:
-        from PIL import Image, ImageDraw
-    except ImportError:
-        return None
-    if not _find_font():
-        return None
-
-    groups = (stats.get('top_groups') or [])[:3]
-    users = (stats.get('top_users') or [])[:3]
-    hours = stats.get('hourly_distribution')
-    # 旧日报可能没有分时数据，不能让不完整的图表影响其余统计。
-    show_chart = isinstance(hours, (tuple, list)) and len(hours) == 24 and all(isinstance(n, int) and n >= 0 for n in hours) and any(hours)
-    overview_h = 296
-    chart_h = _CHART_HEIGHT if show_chart else 0
-    message_h = chart_h + 170
-    rank_h = 108 + max(1, len(groups), len(users)) * _RANK_ROW
-    top = 286
-    message_y = top + overview_h + _GAP
-    rank_y = message_y + message_h + _GAP
-    footer_y = rank_y + rank_h + 48
-
-    img = Image.new('RGB', (_WIDTH, footer_y + 48), _BG)
-    img.paste(_header_background())
-    d = ImageDraw.Draw(img)
-    caption = f'{date:%Y.%m.%d}   周{"一二三四五六日"[date.weekday()]}' if date else ''
-    if as_of:
-        caption += f'   ·   截至 {as_of:%H:%M}'
-    _header(d, title, sub_title, caption)
-    _card(d, top, overview_h)
-    _metrics(d, top + 57, [('users', '活跃用户'), ('groups_', '活跃群聊'), ('total', '消息总量')], stats, y_stats, primary=True)
-    _activity(d, top + overview_h - 102, stats)
-
-    _card(d, message_y, message_h)
-    if show_chart:
-        _hourly(d, message_y, hours)
-    _metrics(d, message_y + chart_h + 49, [('received', '上行消息'), ('sent', '下行消息'), ('private', '私聊消息')], stats, y_stats)
-
-    w = (_WIDTH - _MARGIN * 2 - _GAP) // 2
-    _ranking(d, _MARGIN, rank_y, w, rank_h, '群聊活跃榜', groups, 'group_id', _BLUE)
-    _ranking(d, _MARGIN + w + _GAP, rank_y, w, rank_h, '用户活跃榜', users, 'user_id', _VIOLET)
-    return _finish(img, d, footer_y, elapsed_ms, '涨跌对比昨日同期' if y_stats else '')
+def _axis(d, bounds, maximum, average, ticks=4):
+    """纵轴从零起，选取便于阅读的整数刻度，虚线标注均值。"""
+    left, top, right, bottom = bounds
+    power = 10 ** max(0, len(str(int(maximum / ticks))) - 1)
+    step = max(1, math.ceil(maximum / (ticks * power))) * power
+    ticks = max(1, math.ceil(maximum / step))
+    scale = (bottom - top) / (ticks * step)
+    for i in range(ticks + 1):
+        value = step * i
+        y = round(bottom - value * scale)
+        d.line((left, y, right, y), fill=_LINE, width=2 if i == 0 else 1)
+        if value >= 100_000_000:
+            label = f'{value / 100_000_000:g}亿'
+        elif value >= 10_000:
+            label = f'{value / 10_000:g}万'
+        else:
+            label = str(value)
+        _text(d, (left - 12, y), label, 21, _MUTED, anchor='rm', width=74)
+    if average:
+        y = round(bottom - average * scale)
+        for x in range(left, right - 7, 14):
+            d.line((x, y, x + 7, y), fill=(91, 87, 110, 130), width=2)
+    return scale
 
 
-def _trend_plot(img, d, days, bounds, peak, accent):
-    """按日等距绘点。缺失值切断折线与填充，真实的 0 仍在基线上显示。"""
+def _smooth(points):
+    """相邻采样点间使用单调三次插值，极值处保持水平，避免曲线超出实际范围。"""
+    slopes = [b[1] - a[1] for a, b in pairwise(points)]
+    tangents = [slopes[0], *(2 * a * b / (a + b) if a * b > 0 else 0 for a, b in pairwise(slopes)), slopes[-1]]
+    curve = [points[0]]
+    for i, ((x, y), (end_x, end_y)) in enumerate(pairwise(points)):
+        n = max(2, (end_x - x) // 4)
+        for j in range(1, n + 1):
+            t = j / n
+            slope = (1 - t) * tangents[i] - t * tangents[i + 1]
+            dy = (end_y - y) * (3 - 2 * t) * t * t + slope * t * (1 - t)
+            curve.append((round(x + (end_x - x) * t), round(y + dy)))
+    return curve
+
+
+def _line_chart(img, bounds, values, scale, accent):
+    """折线和面积在缺失日期断开，真实的零值仍在基线上显示。"""
     from PIL import Image, ImageChops, ImageDraw
 
+    maximum = max((v for v in values if v is not None), default=None)
+    if maximum is None:
+        return
     left, top, right, bottom = bounds
-    maximum = days[peak][1]
-    # 纵轴从零起，每格步长向上取整，最多保留两位有效数字。
-    step = max(1, (maximum + 1) // 2)
-    unit = 10 ** max(0, len(str(step)) - 2)
-    step = (step + unit - 1) // unit * unit
-    for i in range(3):
-        y = bottom - (bottom - top) * i // 2
-        d.line((left, y, right, y), fill=_LINE, width=2)
-        tick = i * step
-        if tick >= 100_000_000:
-            label = f'{tick / 100_000_000:g}亿'
-        elif tick >= 10_000:
-            label = f'{tick / 10_000:g}万'
-        else:
-            label = str(tick)
-        _text(d, (left - 18, y), label, 33, _MUTED, anchor='rm', width=108)
-
-    # 仅对折线与圆点做二倍采样，避免斜线锯齿。
-    pad = 16
+    pad = 10
     width, height = right - left + 2 * pad, bottom - top + 2 * pad
     mask = Image.new('L', (width * 2, height * 2))
     area = ImageDraw.Draw(mask)
     line = Image.new('RGBA', mask.size)
     pen = ImageDraw.Draw(line)
-    base = bottom - top + pad
-    points = []
-    for i, (day, count) in enumerate(days):
-        x = pad + (right - left) * i / (len(days) - 1)
-        if i in (0, 7, 14, 21, len(days) - 1):
-            _text(d, (left + x - pad, bottom + 47), f'{day:%m/%d}', 33, _MUTED, anchor='mm')
-        points.append(None if count is None else (round(2 * x), round(2 * (base - (bottom - top) * count / (2 * step)))))
-
+    base = 2 * (bottom - top + pad)
+    step = (right - left) / max(1, len(values) - 1)
+    start = pad if len(values) > 1 else pad + step / 2
+    points = [None if v is None else (round(2 * (start + step * i)), round(base - 2 * scale * v)) for i, v in enumerate(values)]
     for valid, run in groupby(points, key=bool):
         if not valid:
             continue
         segment = list(run)
         if len(segment) > 1:
-            area.polygon([(segment[0][0], 2 * base), *segment, (segment[-1][0], 2 * base)], fill=255)
-            pen.line(segment, fill=accent, width=12, joint='curve')
-    for i, point in enumerate(points):
-        if point is None:
-            continue
-        x, y = point
-        featured = i in (peak, len(days) - 1)
-        color = _PEAK if i == peak else accent
-        r = 23 if featured else 8
-        pen.ellipse((x - r, y - r, x + r, y + r), fill=color, outline='white' if featured else None, width=5)
-
-    gradient = Image.linear_gradient('L').point(lambda v: (255 - v) * 0.23).resize(mask.size)
+            curve = _smooth(segment)
+            area.polygon([(curve[0][0], base), *curve, (curve[-1][0], base)], fill=255)
+            pen.line(curve, fill=accent, width=8, joint='curve')
+        for x, y in segment:
+            pen.ellipse((x - 9, y - 9, x + 9, y + 9), fill=accent)
+    if maximum:
+        x, y = points[values.index(maximum)]
+        pen.ellipse((x - 17, y - 17, x + 17, y + 17), fill=accent, outline='white', width=5)
+    gradient = Image.linear_gradient('L').point(lambda v: (255 - v) * 0.17).resize(mask.size)
     fill = Image.new('RGBA', mask.size, accent)
     fill.putalpha(ImageChops.multiply(gradient, mask))
     fill.alpha_composite(line)
@@ -417,66 +455,227 @@ def _trend_plot(img, d, days, bounds, peak, accent):
     img.paste(layer, (left - pad, top - pad), layer)
 
 
-def _trend_card(img, d, box, days, label, unit, accent):
-    """单张趋势卡片保留独立的峰值、日均和纵轴范围。"""
-    x, y, w, h = box
-    right = x + w
-    _card(d, y, h, x, right)
-    _spark(d, x + 57, y + 57, 21, accent)
-    _text(d, (x + 96, y + 55), label, 48, bold=True)
-    values = [value for _, value in days]
-    recorded = [v for v in values if v is not None]
-    if not recorded:
-        _text(d, (x + w // 2, y + (h + 60) // 2), '暂无记录', 38, _MUTED, anchor='mm')
+def _bars(d, bounds, series, scale):
+    """同一日期的两项数据并排绘制。缺档留空，实际为零时保留基线标记。"""
+    left, _, right, bottom = bounds
+    step = (right - left) / len(series[0][0])
+    paired = len(series) == 2
+    width = min(26, round(step * 0.34)) if paired else round(step * 0.70)
+    for column, (values, accent) in enumerate(series):
+        maximum = max((v for v in values if v is not None), default=None)
+        for i, value in enumerate(values):
+            center = left + step * (i + 0.5)
+            if paired:
+                center += (column - 0.5) * (width + 2)
+            x = round(center)
+            if value is None:
+                if not paired:
+                    _text(d, (x, bottom - 12), '–', 19, _MUTED, anchor='mm')
+                continue
+            y = bottom - max(2, round(value * scale))
+            radius = min(9, width // 3, (bottom - y) // 2)
+            color = accent if paired or value == maximum else accent + '85'
+            start = x - width // 2
+            d.rounded_rectangle((start, y, start + width - 1, bottom), radius, fill=color, corners=(True, True, False, False))
+            if not paired:
+                _text(d, (x, y - 20), _num(value), 22, anchor='mm', width=step - 8, stroke=3, stroke_fill='#F7F3FC')
+
+
+def _date_ticks(d, days, bounds, *, wide=False, bars=False):
+    left, _, right, bottom = bounds
+    intervals = min(len(days) - 1, 10 if wide else 4)
+    step = (right - left) / max(1, len(days) if bars else len(days) - 1)
+    for i in range(intervals + 1):
+        index = round(i * (len(days) - 1) / max(1, intervals))
+        tick_x = left + (index + (0.5 if bars or not intervals else 0)) * step
+        _text(d, (tick_x, bottom + 29), f'{days[index][0]:%m/%d}', 21, _MUTED, anchor='mm')
+
+
+def _comparison(img, d, x, y, days, title, english, keys, *, bars=False):
+    """每组指标共用日期和纵轴，分别计算有记录日期的均值和峰值。"""
+    w, h = (_HALF, _CHANGE_H) if bars else (_FULL, _LINE_H + len(keys) * _SUMMARY_ROW)
+    _card(d, x, y, w, h, title, english, TREND_METRICS[keys[0]][2])
+    series = [([counts.get(key) for _, counts in days], TREND_METRICS[key][2]) for key in keys]
+    maximum = max((v for values, _ in series for v in values if v is not None), default=None)
+    if maximum is None:
+        _text(d, (x + w // 2, y + h // 2 + 24), '暂无记录', 26, _MUTED, anchor='mm')
         return
 
-    maximum = max(recorded)
-    peak = values.index(maximum)
-    peak_label = f'{days[peak][0]:%m/%d}  最高 {_num(maximum)} {unit}'
-    limit = w - 400
-    _text(d, (right - 42, y + 56), peak_label, 36, _MUTED, anchor='rm', width=limit)
-    marker = right - 68 - min(limit, d.textlength(peak_label, font=_font(36)))
-    d.ellipse((marker - 9, y + 48, marker + 9, y + 66), fill=_PEAK)
+    if bars:
+        bounds = (x + 84, y + 100, x + w - 32, y + 277)
+        scale = _axis(d, bounds, maximum, None, ticks=3)
+        _bars(d, bounds, series, scale)
+        columns = [(225, 65, '今日'), (322, 78, '昨日'), (419, 78, '日均'), (615, 176, '峰值日期 / 数量')]
+    else:
+        bounds = (x + 102, y + 110, x + w - 57, y + 347)
+        scale = _axis(d, bounds, maximum, None, ticks=5)
+        for values, color in series:
+            _line_chart(img, bounds, values, scale, color)
+        # 图例与汇总表均按折线顺序排列，避免两条线接近时难以辨认。
+        left = x + w - 32 - 190 * len(keys)
+        for i, key in enumerate(keys):
+            label, _, color = TREND_METRICS[key]
+            cx = left + i * 190 + 36
+            d.line((cx - 21, y + 46, cx + 21, y + 46), fill=color, width=4)
+            d.ellipse((cx - 6, y + 40, cx + 6, y + 52), fill=color)
+            _text(d, (cx + 34, y + 45), label, 24)
+        columns = [(434, 212, '今日'), (694, 228, '昨日'), (954, 228, '日均'), (1286, 306, '峰值日期 / 数量')]
+    _date_ticks(d, days, bounds, wide=not bars, bars=bars)
 
-    summary = [('今日', values[-1]), ('昨日', values[-2]), ('日均', sum(recorded) / len(recorded))]
-    col = w // 3
-    for i, (name, number) in enumerate(summary):
-        left = x + i * col
-        if i:
-            d.line((left, y + 111, left, y + 153), fill=_LINE, width=2)
-        value = _num(number) if number is not None else '—'
-        value_width = min(col - 124, d.textlength(value, font=_font(47, True)))
-        start = left + (col - 88 - value_width) / 2
-        _text(d, (start, y + 133), name, 36, _MUTED)
-        _text(d, (start + 88, y + 132), value, 47, accent if i == 0 else _INK, bold=True, width=value_width)
-    _trend_plot(img, d, days, (x + 148, y + 201, right - 84, y + h - 86), peak, accent)
+    header_y = bounds[3] + 76
+    for offset, _, label in columns:
+        _text(d, (x + offset, header_y), label, 20 if bars else 22, _MUTED, anchor='rm')
+    d.line((x + 30, header_y + 22, x + w - 30, header_y + 22), fill=_LINE, width=2)
+    for i, (key, (values, color)) in enumerate(zip(keys, series, strict=True)):
+        cy = header_y + 51 + i * _SUMMARY_ROW
+        label, unit, _ = TREND_METRICS[key]
+        d.rounded_rectangle((x + 31, cy - 9, x + 49, cy + 9), 5, fill=color)
+        _text(d, (x + 62, cy), label, 23 if bars else 25, bold=True)
+        high = max((v for v in values if v is not None), default=None)
+        summary = [values[-1], values[-2] if len(values) > 1 else None, _mean(values), high]
+        for (offset, limit, _), value in zip(columns, summary, strict=True):
+            text = _num(value)
+            if value is not None:
+                if not bars:
+                    text += f' {unit}'
+                if offset == columns[-1][0]:
+                    text = f'{days[values.index(high)][0]:%m/%d}  /  {text}'
+            _text(d, (x + offset, cy), text, 23 if bars else 25, anchor='rm', width=limit)
+
+
+def _valid_hours(hours):
+    return isinstance(hours, (tuple, list)) and len(hours) == 24 and all(isinstance(n, int) and n >= 0 for n in hours) and any(hours)
+
+
+def _clock_chart(img, d, x, y, hours, n_days=None):
+    """扇形长度对应同一小时的累计收发量，不与只计有效互动的高峰混用。"""
+    from PIL import Image, ImageDraw
+
+    title, english = ('活跃时段', 'ACTIVE HOURS') if n_days else ('分时消息量', 'HOURLY MESSAGES')
+    _card(d, x, y, _HALF, _ACTIVITY_H, title, english, _ORANGE)
+    cx, cy = x + _HALF // 2, y + 302
+    wheel = Image.new('RGBA', (800, 800))
+    pen = ImageDraw.Draw(wheel)
+    for r in range(140, 381, 60):
+        pen.ellipse((400 - r, 400 - r, 400 + r, 400 + r), outline=(114, 104, 142, 65 if r == 380 else 36), width=3 if r == 380 else 2)
+    maximum = max(hours)
+    for hour, count in enumerate(hours):
+        angle = hour * 15 - 90
+        if hour % 3 == 0:
+            a = math.radians(angle)
+            _text(d, (cx + math.cos(a) * 216, cy + math.sin(a) * 216), f'{hour}时', 21, _MUTED, anchor='mm')
+        if count:
+            depth = max(4, round(240 * count / maximum))
+            r = 140 + depth
+            pen.arc((400 - r, 400 - r, 400 + r, 400 + r), angle - 5.5, angle + 5.5, fill=_VIOLET if count == maximum else '#CBB7FA', width=depth)
+    wheel = wheel.resize((400, 400), Image.Resampling.LANCZOS)
+    img.paste(wheel, (cx - 200, cy - 200), wheel)
+    peak = hours.index(maximum)
+    _text(d, (cx, cy - 14), f'{peak:02d}:00', 32, bold=True, anchor='mm')
+    _text(d, (cx, cy + 21), '消息峰值', 19, _MUTED, anchor='mm')
+    prefix = f'{n_days} 天累计  ·  ' if n_days else ''
+    peak_note = f'{prefix}{peak:02d}:00–{peak + 1:02d}:00  共 {_num(maximum)} 条'
+    _text(d, (cx, y + _ACTIVITY_H - 35), peak_note, 22, _MUTED, anchor='mm', width=_HALF - 60)
+
+
+def _weekdays(d, x, y, days, w, height):
+    """不同星期几的样本天数可能不同，按各自有记录的日期求平均。"""
+    _card(d, x, y, w, height, '周内分布', 'BY WEEKDAY', '#14A9ED')
+    values = [_mean(row.get('active_users') for day, row in days if day.weekday() == i) for i in range(7)]
+    if all(v is None for v in values):
+        _text(d, (x + w // 2, y + height // 2 + 24), '暂无记录', 26, _MUTED, anchor='mm')
+        return
+    average = _mean(row.get('active_users') for _, row in days)
+    _text(d, (x + w - 28, y + 45), '日均活跃用户数', 22, _MUTED, anchor='rm')
+    left, right, bottom = x + 96, x + w - 32, y + height - 103
+    bounds = (left, y + 128, right, bottom)
+    scale = _axis(d, bounds, max(v for v in values if v is not None), average)
+    _bars(d, bounds, [(values, _VIOLET)], scale)
+    for i, day in enumerate('一二三四五六日'):
+        _text(d, (left + (i + 0.5) * (right - left) / 7, bottom + 27), f'周{day}', 22, _MUTED, anchor='mm')
+    _text(d, (x + w // 2, y + height - 35), f'虚线为全期日均  {_num(average)} 人', 22, _MUTED, anchor='mm')
 
 
 def render_dau_trend(days, bot_name, now, elapsed_ms=None):
-    """近 30 天趋势按指标顺序从左到右排列，每行两张独立图表。"""
-    try:
-        from PIL import Image, ImageDraw
-    except ImportError:
-        return None
-    if not days or not _find_font():
+    """近 30 天日活，旧归档没有分时数据时自动收起时钟图。"""
+    if not days:
         return None
 
-    top, height = 286, 442
-    width = (_TREND_WIDTH - 2 * _MARGIN - _GAP) // 2
-    rows = (len(TREND_METRICS) + 1) // 2
-    footer_y = top + rows * (height + _GAP) - _GAP + 48
-    img = Image.new('RGB', (_TREND_WIDTH, footer_y + 48), _BG)
-    img.paste(_header_background(img.width))
-    d = ImageDraw.Draw(img)
-    caption = f'{days[0][0]:%Y.%m.%d} – {days[-1][0]:%Y.%m.%d}   ·   截至 {now:%H:%M}'
-    _header(d, '近 30 天日活', bot_name, caption, img.width)
+    records = [hours for _, row in days if _valid_hours(hours := row.get('hourly_distribution'))]
+    messages_y = _TOP + _LINE_H + len(_ACTIVITY_KEYS) * _SUMMARY_ROW + _GAP
+    activity_y = messages_y + _LINE_H + len(_MESSAGE_KEYS) * _SUMMARY_ROW + _GAP
+    activity_h = _ACTIVITY_H if records else 408
+    change_y = activity_y + activity_h + _GAP
+    height = change_y + _CHANGE_H + 122
+    caption = f'{days[0][0]:%Y.%m.%d} – {days[-1][0]:%Y.%m.%d}  ·  截至 {now:%H:%M}'
+    img, d = _canvas(height, f'近 {len(days)} 天日活', bot_name, caption)
+    if img is None:
+        return None
+    _comparison(img, d, _MARGIN, _TOP, days, '活跃趋势', 'ACTIVITY', _ACTIVITY_KEYS)
+    _comparison(img, d, _MARGIN, messages_y, days, '消息总量趋势', 'MESSAGES', _MESSAGE_KEYS)
+    if records:
+        _clock_chart(img, d, _MARGIN, activity_y, [sum(column) for column in zip(*records, strict=True)], len(records))
+    _weekdays(d, _RIGHT if records else _MARGIN, activity_y, days, _HALF if records else _FULL, activity_h)
+    _comparison(img, d, _MARGIN, change_y, days, '群聊变动', 'GROUPS', ('group_join_count', 'group_leave_count'), bars=True)
+    _comparison(img, d, _RIGHT, change_y, days, '好友变动', 'FRIENDS', ('friend_add_count', 'friend_remove_count'), bars=True)
+    return _finish(img, d, elapsed_ms, '缺少记录的日期不计入日均值')
 
-    missing = False
-    for i, (key, (label, unit, accent)) in enumerate(TREND_METRICS.items()):
-        row, column = divmod(i, 2)
-        x = _MARGIN + column * (width + _GAP)
-        y = top + row * (height + _GAP)
-        series = [(day, counts.get(key)) for day, counts in days]
-        missing |= any(value is None for _, value in series)
-        _trend_card(img, d, (x, y, width, height), series, label, unit, accent)
-    return _finish(img, d, footer_y, elapsed_ms, '日均仅统计各项有记录的日期' if missing else '')
+
+def _activity(d, y, stats):
+    _card(d, _MARGIN, y, _FULL, 108, '互动高峰', 'PEAK HOUR', _ORANGE)
+    count = stats.get('peak_hour_count')
+    hour = int(stats.get('peak_hour') or 0)
+    peak = f'{hour:02d}:00–{hour + 1:02d}:00  ·  {_num(count)} 条' if count else '暂无互动'
+    _text(d, (432, y + 51), peak, 29, bold=True, width=400)
+    if 'group_join' in stats:
+        for x, label, key in ((900, '加群', 'group_join'), (1154, '退群', 'group_leave')):
+            d.line((x - 32, y + 27, x - 32, y + 81), fill=_LINE, width=2)
+            _text(d, (x, y + 51), label, 25, _MUTED)
+            _text(d, (x + 78, y + 50), _num(stats.get(key)), 34, bold=True, width=121)
+
+
+def _ranking(d, x, y, height, items, key, title, english, accent):
+    _card(d, x, y, _HALF, height, title, english, accent)
+    if not items:
+        _text(d, (x + _HALF // 2, y + (height + 72) // 2), '暂无数据', 25, _MUTED, anchor='mm')
+        return
+    counts = [int(row.get('c', row.get('message_count')) or 0) for row in items]
+    maximum = max(counts) or 1
+    left, right = x + 99, x + _HALF - 33
+    for i, (row, count) in enumerate(zip(items, counts, strict=True)):
+        cy = y + 124 + i * 92
+        d.ellipse((x + 30, cy - 12, x + 82, cy + 40), fill=accent + '22')
+        _text(d, (x + 56, cy + 13), f'{i + 1:02d}', 23, accent, bold=True, anchor='mm')
+        _text(d, (left, cy), mask_id(row.get(key)), 28, width=274)
+        _text(d, (right, cy), f'{_num(count)} 条', 26, bold=True, anchor='rm', width=217)
+        d.rounded_rectangle((left, cy + 33, right, cy + 46), 7, fill=(110, 98, 143, 20))
+        if count:
+            length = max(12, round((right - left) * count / maximum))
+            d.rounded_rectangle((left, cy + 33, left + length, cy + 46), 7, fill=accent)
+
+
+def render_dau_image(stats, title, sub_title='', y_stats=None, elapsed_ms=None, *, date=None, as_of=None):
+    """单日活跃统计；图像库或中文字体不可用时交给调用方发送文字。"""
+    groups = (stats.get('top_groups') or [])[:3]
+    users = (stats.get('top_users') or [])[:3]
+    hours = stats.get('hourly_distribution')
+    show_chart = _valid_hours(hours)
+    overview_h = 194 if y_stats else 158
+    top = _TOP + overview_h + _GAP
+    activity_y = top + (_ACTIVITY_H if show_chart else _DISTRIBUTION_H) + _GAP
+    rank_y = activity_y + 108 + _GAP
+    rank_h = 114 + max(1, len(groups), len(users)) * 92
+    caption = f'{date:%Y.%m.%d}  周{"一二三四五六日"[date.weekday()]}' if date else ''
+    if as_of:
+        caption += f'  ·  截至 {as_of:%H:%M}'
+    img, d = _canvas(rank_y + rank_h + 122, title, sub_title, caption)
+    if img is None:
+        return None
+    _daily_overview(d, overview_h, stats, y_stats)
+    _distribution(img, d, top, stats, paired=show_chart)
+    if show_chart:
+        _clock_chart(img, d, _RIGHT, top, hours)
+    _activity(d, activity_y, stats)
+    _ranking(d, _MARGIN, rank_y, rank_h, groups, 'group_id', '活跃群聊', 'TOP GROUPS', _PINK)
+    _ranking(d, _RIGHT, rank_y, rank_h, users, 'user_id', '活跃用户', 'TOP USERS', _VIOLET)
+    return _finish(img, d, elapsed_ms, '各项涨跌均与昨日同期对比' if y_stats else '')

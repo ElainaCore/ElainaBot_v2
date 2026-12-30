@@ -145,7 +145,6 @@ def _fmt_diff(label, val, y_val, emoji):
 def _stats_from_snapshot(snapshot):
     return {
         'total': snapshot['total_messages'],
-        'private': snapshot['private_messages'],
         'received': snapshot['received_messages'],
         'sent': snapshot['sent_messages'],
         'users': snapshot['active_users'],
@@ -167,7 +166,7 @@ def _build_dau_message(stats, date, elapsed_ms, y_stats=None, is_today=False):
     y_groups = y_stats['groups_'] if y_stats else None
     y_received = y_stats.get('received') if y_stats else None
     y_sent = y_stats.get('sent') if y_stats else None
-    y_private = y_stats['private'] if y_stats else None
+    y_total = y_stats.get('total') if y_stats else None
 
     info.append(
         _fmt_diff(
@@ -185,6 +184,7 @@ def _build_dau_message(stats, date, elapsed_ms, y_stats=None, is_today=False):
             '👥',
         )
     )
+    info.append(_fmt_diff('消息总量', stats.get('total', stats.get('total_messages', 0)), y_total, '📨'))
     info.append(
         _fmt_diff(
             '上行消息数',
@@ -199,14 +199,6 @@ def _build_dau_message(stats, date, elapsed_ms, y_stats=None, is_today=False):
             stats.get('sent', stats.get('sent_messages', 0)),
             y_sent,
             '📤',
-        )
-    )
-    info.append(
-        _fmt_diff(
-            '私聊消息',
-            stats.get('private', stats.get('private_messages', 0)),
-            y_private,
-            '📱',
         )
     )
 
@@ -326,8 +318,9 @@ def _trend_counts(logs, key, row, *, is_today):
 
     missing = {field for field, value in counts.items() if value is None}
     messages = missing.difference(_LIFECYCLE_FIELDS)
-    if messages and row.get('message_stats_detail'):
-        detail = _dau_detail(row['message_stats_detail'])
+    detail = _dau_detail(row.get('message_stats_detail'))
+    hours = detail.get('hourly_distribution')
+    if messages and detail:
         for field in messages:
             counts[field] = detail.get(field)
         messages = {field for field in messages if counts[field] is None}
@@ -338,6 +331,8 @@ def _trend_counts(logs, key, row, *, is_today):
             log.warning(f'日活趋势跳过无法读取的 {key} 消息汇总: {exc}')
         else:
             if not snapshot['pending'] and (is_today or snapshot['total_messages']):
+                if hours is None:
+                    hours = snapshot.get('hourly_distribution')
                 for field in messages:
                     counts[field] = snapshot.get(field)
 
@@ -352,6 +347,9 @@ def _trend_counts(logs, key, row, *, is_today):
             if any(value is not None for value in counts.values()) or any(events.values()):
                 for field in changes:
                     counts[field] = events[field]
+    # 分时数据只作图表补充，旧日报缺少该字段时不额外查库。
+    if hours is not None and counts['total_messages'] is not None:
+        counts['hourly_distribution'] = hours
     return counts
 
 
@@ -496,7 +494,6 @@ def _stats_from_archive(data):
         'total': data.get('total_messages', 0),
         'received': data.get('received_messages', 0) or 0,
         'sent': data.get('sent_messages', 0) or 0,
-        'private': data.get('private_messages', 0),
         'group_join': data.get('group_join_count', 0) or 0,
         'group_leave': data.get('group_leave_count', 0) or 0,
         'peak_hour': detail.get('peak_hour', 0),
