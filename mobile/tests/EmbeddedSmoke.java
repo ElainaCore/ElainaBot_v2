@@ -380,6 +380,9 @@ final class EmbeddedSmoke {
     }
 
     private void hold(String selector) throws Exception {
+        touch(selector,620);
+    }
+    private void touch(String selector,int duration) throws Exception {
         JSONArray rect = new JSONArray(eval(shell,"(()=>{const r=document.querySelector("+JSONObject.quote(selector)+").getBoundingClientRect();"
                 +"return [(r.left+r.width/2)*devicePixelRatio,(r.top+r.height/2)*devicePixelRatio]})()"));
         long down = SystemClock.uptimeMillis();
@@ -391,7 +394,7 @@ final class EmbeddedSmoke {
                 try { root.dispatchTouchEvent(event); } finally { event.recycle(); }
                 return null;
             });
-            Thread.sleep(action==MotionEvent.ACTION_DOWN ? 620 : 150);
+            Thread.sleep(action==MotionEvent.ACTION_DOWN ? duration : 150);
         }
     }
     private void swipeDialog(String key) throws Exception {
@@ -734,6 +737,28 @@ final class EmbeddedSmoke {
                     "Math.abs(document.querySelector('.ec-toolbar')?.getBoundingClientRect().top)<=1");
             double chat = Double.parseDouble(eval(shell,"document.querySelector('.ec-toolbar').getBoundingClientRect().top"));
             measurements.append(" chatToolbarY=").append(windowTop()+Math.round(chat*scale));
+            // Wait for the initial bottom scroll and role badges before touching the last message.
+            String avatar=".ec-log .ec-row:last-child:not(.ec-mine) > .face";
+            expect(shell,"Received avatar ready for touch","(()=>{const a=document.querySelector('"+avatar+"'),"
+                    +"r=a?.getBoundingClientRect();return r && a.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2))})()");
+            Thread.sleep(450);
+            int fullHeight=ui(shell::getHeight);
+            hold(avatar);
+            expect(shell,"Avatar hold focuses the draft at the new chip","document.activeElement===document.querySelector('.ec-draft')"
+                    +" && document.querySelector('.ec-draft-mention') && !document.querySelector('.ec-at-picker')");
+            Callable<Boolean> keyboardVisible=()->ui(()->shell.getHeight()<fullHeight-80 ||
+                    android.os.Build.VERSION.SDK_INT>=30 && shell.getRootWindowInsets().isVisible(android.view.WindowInsets.Type.ime()));
+            until("Keyboard shown after avatar hold",keyboardVisible);
+            measurements.append(" keyboardShown=true");
+            eval(shell,"document.execCommand('insertText',false,'@')");
+            String candidate=".ec-at-list [data-at-index]";
+            expect(shell,"Member list opens with keyboard visible","document.querySelector('"+candidate+"')");
+            Thread.sleep(250);
+            if (screenshots) capture("mention-ime");
+            touch(candidate,60);
+            expect(shell,"Touch selection keeps focus and both chips","document.querySelectorAll('.ec-draft-mention').length===2"
+                    +" && document.activeElement===document.querySelector('.ec-draft') && !document.querySelector('.ec-at-picker')");
+            until("Keyboard still visible after choosing a member",keyboardVisible);
             return checks;
         } finally {
             if (activity!=null) {

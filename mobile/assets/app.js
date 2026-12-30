@@ -106,7 +106,9 @@
       if (section && model?.ready) { go(0); return true; }
       return false;
     }
-    const wasChat = stack[stack.length-1].el.querySelector('.ec-chat');
+    const current = stack[stack.length-1].el;
+    if (current.dismissOverlay?.()) return true;
+    const wasChat = current.querySelector('.ec-chat');
     pop();
     if (wasChat && model?.bot) {
       model.justRead = model.openKey;
@@ -146,7 +148,7 @@
       s.shell.prepend(preview);
       preview.querySelector('.scroll').scrollTop = model.positions[0];
       s.under = preview;
-    } else if (!s.layer.matches('.sheet-wrap,.ec-overlay,.ec-action-layer')) {
+    } else if (s.page===s.layer && !s.layer.matches('.sheet-wrap,.ec-overlay,.ec-action-layer')) {
       s.under = s.chat ? home : s.layer.previousElementSibling || home;
     }
     s.under?.classList.add('slide-under');
@@ -170,7 +172,7 @@
     s.finish = event => {
       if (swipe!==s || (event && (event.target!==s.layer || event.propertyName!=='transform'))) return;
       resetSwipe();
-      if (!close || (s.tab ? stack.length || section!==s.tab : pages.lastElementChild!==s.layer)) return;
+      if (!close || !s.layer.isConnected || (s.tab ? stack.length || section!==s.tab : pages.lastElementChild!==s.page)) return;
       back();
       if (s.chat) clearPages(); // A chat opened via search still goes directly home.
     };
@@ -187,9 +189,10 @@
       return;
     }
     if (embedded || !e.isPrimary || e.button!==0 || (e.pointerType && e.pointerType!=='touch')) return;
-    const layer = pages.lastElementChild || (section && model?.ready ? home : null);
+    const page = pages.lastElementChild || (section && model?.ready ? home : null);
+    const layer = page?.querySelector('.ec-at-picker') || page;
     if (!layer?.contains(e.target) || e.target.closest('input,textarea,select,[contenteditable],.ec-compose,pre,.ec-table,.ec-tex-math,.ec-preview.zoomed,.dialog-swipe')) return;
-    swipe = {id:e.pointerId,layer,shell:pages.parentElement,x:e.clientX,y:e.clientY,
+    swipe = {id:e.pointerId,layer,page,shell:pages.parentElement,x:e.clientX,y:e.clientY,
       chat:!!layer.querySelector('.ec-chat'),tab:layer===home?section:0,
       start:e.timeStamp,last:e.timeStamp,dx:0,speed:0};
   },true);

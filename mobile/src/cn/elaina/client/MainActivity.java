@@ -14,6 +14,7 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.view.View;
 import android.view.WindowInsets;
+import android.view.inputmethod.InputMethodManager;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebResourceRequest;
@@ -234,6 +235,18 @@ public final class MainActivity extends Activity {
         }
     }
     private final class Bridge {
+        // A long press runs from a WebView timer. Focusing the editable region
+        // moves the caret but some keyboards still need an explicit IME request.
+        @JavascriptInterface public void showKeyboard() {
+            runOnUiThread(() -> {
+                if (paused || panel != null || isFinishing() || isDestroyed() || !view.hasWindowFocus()) return;
+                view.requestFocus();
+                view.evaluateJavascript("document.activeElement?.matches('.ec-draft') === true", focused -> {
+                    if ("true".equals(focused) && !paused && panel == null && view.hasWindowFocus())
+                        getSystemService(InputMethodManager.class).showSoftInput(view,InputMethodManager.SHOW_IMPLICIT);
+                });
+            });
+        }
         @JavascriptInterface public void playVoice(int ticket, String site, String source) {
             runOnUiThread(() -> {
                 if (isDestroyed() || isFinishing()) return;

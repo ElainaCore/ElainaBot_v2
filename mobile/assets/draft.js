@@ -53,10 +53,35 @@ window.ElainaDraft = function(field, names, changed, submit) {
             else if (caret.top<box.top) field.scrollTop -= box.top-caret.top;
         }
     }
-    function insert(value,focus=true) {
+    function mentionQuery() {
+        const range = selection();
+        if (!range?.collapsed || document.activeElement!==field) return;
+        let node=range.startContainer, offset=range.startOffset, query='';
+        if (node===field) {
+            node=field.childNodes[offset-1];
+            offset=node?.length;
+        }
+        // IMEs can split a single query across several text nodes. Never cross a
+        // chip or a line break, or interpret the visible @ inside an existing chip.
+        while (node?.nodeType===Node.TEXT_NODE && node.parentNode===field) {
+            const prefix=node.data.slice(0,offset);
+            const at=Math.max(prefix.lastIndexOf('@'),prefix.lastIndexOf('＠'));
+            query=prefix.slice(at+1)+query;
+            if (query.length>128 || /[\n\r]/.test(query)) return;
+            if (at!==-1) {
+                if (/^\s/.test(query)) return;
+                range.setStart(node,at);
+                return {query,range};
+            }
+            node=node.previousSibling;
+            offset=node?.length;
+        }
+    }
+    function insert(value,focus=true,replace) {
         // While the emoji panel is open WebView can retain an old, unfocused selection.
         const bookmark = saved && field.contains(saved.commonAncestorContainer) ? saved.cloneRange() : null;
-        const range = (document.activeElement===field ? selection() : bookmark) || bookmark || end();
+        const range = replace || (document.activeElement===field ? selection() : bookmark) || bookmark || end();
+        if (!field.contains(range.commonAncestorContainer)) return;
         const fragment = parts(value.replace(/\r\n?/g,'\n'));
         const last = fragment.lastChild;
         if (!last) return;
@@ -101,7 +126,13 @@ window.ElainaDraft = function(field, names, changed, submit) {
         }
     });
     return {
-        insert,
+        insert, mentionQuery,
+        focus() {
+            if (document.activeElement===field) return;
+            const range=saved && field.contains(saved.commonAncestorContainer) ? saved.cloneRange() : end();
+            field.focus({preventScroll:true});
+            place(range);
+        },
         get value() { return read(); },
         set value(text) {
             field.replaceChildren(parts(text));

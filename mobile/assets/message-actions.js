@@ -10,11 +10,12 @@ window.ElainaActions = (() => {
         more:'<circle cx="4" cy="12" r="2.3"/><circle cx="12" cy="12" r="2.3"/><circle cx="20" cy="12" r="2.3"/>'
     };
     const selector='.ec-bubble,.ec-record-card,.ec-row:not(.ec-mine) > .face';
-    function listen(log,open) {
-        let hold, consumed=false;
+    function listen(log,open,onMentionEnd) {
+        let hold, consumed=false, mentionPointer;
         const cancel=()=>{ clearTimeout(hold?.timer); hold=null; };
         const start=e=>{
             cancel();
+            mentionPointer=null;
             if (!e.isPrimary || e.button!==0) return;
             consumed=false;
             const target=e.target.closest(selector);
@@ -24,17 +25,23 @@ window.ElainaActions = (() => {
                 hold=null;
                 if (document.hidden || !target.isConnected || Math.abs(scroll.scrollTop-top)>5) return;
                 consumed=open(target,e.clientY);
+                if (consumed && target.matches('.face')) mentionPointer=e.pointerId;
             },460)};
         };
         const move=e=>{
             if (hold && Math.hypot(e.clientX-hold.x,e.clientY-hold.y)>10) cancel();
         };
         // A drag, second finger, system interruption or release cancels the hold.
+        const finish=e=>{
+            cancel();
+            if (e.type==='pointerup' && e.pointerId===mentionPointer) onMentionEnd();
+            mentionPointer=null;
+        };
         document.addEventListener('pointerdown',start,true);
         document.addEventListener('pointermove',move,{capture:true,passive:true});
         const ends=['pointerup','pointercancel','visibilitychange'];
-        ends.forEach(type=>document.addEventListener(type,cancel,true));
-        window.addEventListener('blur',cancel);
+        ends.forEach(type=>document.addEventListener(type,finish,true));
+        window.addEventListener('blur',finish);
         for (const type of ['contextmenu','dragstart']) log.addEventListener(type,e=>{
             if (e.target.closest(selector)) e.preventDefault();
         });
@@ -48,8 +55,8 @@ window.ElainaActions = (() => {
             cancel();
             document.removeEventListener('pointerdown',start,true);
             document.removeEventListener('pointermove',move,true);
-            ends.forEach(type=>document.removeEventListener(type,cancel,true));
-            window.removeEventListener('blur',cancel);
+            ends.forEach(type=>document.removeEventListener(type,finish,true));
+            window.removeEventListener('blur',finish);
         };
     }
     function show(bubble,touchY,actions,onClose) {

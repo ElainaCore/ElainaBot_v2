@@ -53,6 +53,7 @@ final class WebViewSmoke {
     private volatile boolean expectAllBots;
     private volatile boolean switchOnReturn;
     private volatile boolean checkingDraft;
+    private volatile int keyboardRequests;
     private volatile JSONObject lastSend;
     private volatile boolean fetchedRaw;
     private volatile String copiedId;
@@ -67,6 +68,7 @@ final class WebViewSmoke {
         @JavascriptInterface public String network() { return "WiFi"; }
         @JavascriptInterface public int bottomInset() { return 0; }
         @JavascriptInterface public void bars(boolean chat, boolean root) {}
+        @JavascriptInterface public void showKeyboard() { keyboardRequests++; }
         @JavascriptInterface public void panelControl(int seq,String action,String args) {}
         @JavascriptInterface public void call(int seq, String action, String args) {
             if ("request".equals(action)) {
@@ -1151,6 +1153,10 @@ final class WebViewSmoke {
         click("#feed .msg-search");
         click(".search-page .contact-main[data-key='user.U1000010']");
         expect("Private conversation above search", "document.querySelector('.ec-log .ec-bubble')");
+        eval("(()=>{const field=document.querySelector('.ec-draft');field.focus();document.execCommand('insertText',false,'@杰')})()");
+        expect("Private @ stays ordinary text","!document.querySelector('.ec-at-picker,.ec-draft-mention')"
+                +" && document.querySelector('.ec-draft').textContent==='@杰'");
+        fill(".ec-draft","");
         eval("window.chatPointer=(type,x,y,selector='.ec-scroll',primary=true)=>document.querySelector(selector)"
                 + ".dispatchEvent(new PointerEvent(type,{pointerType:'touch',pointerId:primary?31:32,isPrimary:primary,"
                 + "button:0,bubbles:true,clientX:x,clientY:y}))");
@@ -1261,6 +1267,68 @@ final class WebViewSmoke {
                     +"document.querySelector('.ec-action-layer').getBoundingClientRect(),document.querySelector('.ec-scroll').scrollTop]})()"));
     }
 
+    private void checkMentionPicker(boolean screenshots) throws Exception {
+        click("#feed .dialog-row[data-key='group.G1000015']");
+        expect("Group history ready for picker","document.querySelector('.ec-log .ec-bubble')");
+        String field=".ec-draft";
+        eval("window.atBox=document.querySelector('.ec-draft');window.typeAt=text=>document.execCommand('insertText',false,text);"
+                +"atBox.focus();typeAt('@')");
+        expect("Typing @ lists members without losing focus","document.activeElement===atBox && atBox.textContent==='@'"
+                +" && document.querySelectorAll('.ec-at-list [data-at-index]').length>=8"
+                +" && document.querySelector('.ec-at-list .admin') && document.querySelector('.ec-at-list .owner')");
+        if(screenshots) {
+            eval("document.querySelector('.ec-at-picker section').getAnimations().forEach(a=>a.finish())");
+            capture("mention-picker");
+        }
+        eval("window.atList=document.querySelector('.ec-at-list');atList.scrollTop=atList.scrollHeight");
+        expect("Scrolling loads all remaining members","atList.childElementCount===parseInt(document.querySelector('.ec-at-picker header span').textContent)");
+        eval("atBox.dispatchEvent(new CompositionEvent('compositionstart'));typeAt('杰');"
+                +"atBox.dispatchEvent(new CompositionEvent('compositionend'))");
+        expect("Chinese IME narrows to a single member","document.querySelectorAll('[data-at-index]').length===1"
+                +" && document.querySelector('[data-at-index]').textContent.includes('杰宝软糖喵') && document.activeElement===atBox");
+        if(screenshots) capture("mention-filter");
+        lastSend=null;
+        click(".ec-send");
+        expect("Sending a matching query without selection keeps it literal","!atBox.textContent && !document.querySelector('.ec-at-picker,[data-delivery]')"
+                +" && document.querySelector('.ec-log').textContent.includes('@杰')");
+        if(lastSend==null || !"@杰".equals(lastSend.getString("content"))) throw new AssertionError("Unexpected implicit mention: "+lastSend);
+        eval("atBox.focus();typeAt('@未匹配');");
+        expect("No match does not edit the draft","document.querySelector('.ec-at-list')?.textContent.includes('没有匹配')");
+        eval("App.back()");
+        expect("Back only closes picker","atBox.isConnected && !document.querySelector('.ec-at-picker') && atBox.textContent==='@未匹配'");
+        eval("typeAt('继续打字')");
+        expect("Dismissed query stays plain","!document.querySelector('.ec-at-picker') && atBox.textContent==='@未匹配继续打字'");
+        eval("typeAt('＠晚风')");
+        expect("Full-width @ starts a fresh query","document.querySelectorAll('[data-at-index]').length===1"
+                +" && document.querySelector('[data-at-index]').textContent.includes('晚风')");
+        click("[data-at-cancel]");
+        expect("Cancel preserves full-width text","atBox.textContent==='@未匹配继续打字＠晚风' && !document.querySelector('.ec-at-picker')");
+        eval("typeAt('@');swipePage('.ec-at-picker')");
+        expect("Swiping the member list leaves the chat and draft open","atBox.isConnected && atBox.textContent.endsWith('@')"
+                +" && !document.querySelector('.ec-at-picker,.chat-shade')");
+        fill(field,"前后");
+        eval("atBox.focus();getSelection().collapse(atBox.firstChild,1);typeAt('@杰')");
+        expect("Query at caret excludes trailing text","document.querySelectorAll('[data-at-index]').length===1");
+        click("[data-at-index]");
+        expect("Selection replaces only the query","atBox.textContent==='前@杰宝软糖喵后' && !document.querySelector('.ec-at-picker')"
+                +" && document.activeElement===atBox && atBox.querySelector('.ec-draft-mention')?.dataset.mention==='<@U1000011>'");
+        eval("typeAt('和@晚风')");
+        expect("Another query after the chip","document.querySelectorAll('[data-at-index]').length===1"
+                +" && document.querySelector('[data-at-index]').textContent.includes('晚风')");
+        click("[data-at-index]");
+        expect("Two different chips surrounded by text","atBox.querySelectorAll('.ec-draft-mention').length===2"
+                +" && atBox.textContent==='前@杰宝软糖喵和@晚风后'");
+        if(screenshots) capture("mention-selected");
+        lastSend=null;
+        click(".ec-send");
+        expect("Two chips delivered","!atBox.textContent && !document.querySelector('[data-delivery]')");
+        if(lastSend==null || !"前<@U1000011>和<@U1000013>后".equals(lastSend.getString("content")))
+            throw new AssertionError("Selected IDs were not preserved: "+lastSend);
+        eval("atBox.focus();typeAt('@');document.execCommand('delete')");
+        expect("Backspace cancels lookup","!document.querySelector('.ec-at-picker') && !atBox.textContent");
+        click(".ec-toolbar [data-act=back]");
+    }
+
     private void checkMessageActions(boolean screenshots) throws Exception {
         click("#feed .dialog-row[data-key='group.G1000015']");
         expect("Moderator test conversation", "document.querySelector('.ec-log')?.textContent.includes('可以直接引用这条消息吗？')");
@@ -1305,9 +1373,15 @@ final class WebViewSmoke {
         Thread.sleep(570);
         eval("heldPointer('pointerup')");
         expect("Own avatar does not mention the recipient","!"+draft+".textContent && !document.querySelector('.ec-action-layer')");
-        eval("box.focus();getSelection().collapse(box,0);"+avatar);
-        expect("Mention alone is a single line","box.querySelector('.ec-draft-mention')");
-        eval("heldPointer('pointerup');window.lineHeight=parseFloat(getComputedStyle(box).lineHeight);window.oneLine=box.offsetHeight;"
+        int beforeKeyboard=keyboardRequests;
+        eval("box.blur();"+avatar);
+        expect("Hold focuses an inactive composer","box.querySelector('.ec-draft-mention') && document.activeElement===box"
+                +" && !document.querySelector('.ec-at-picker')");
+        eval("box.blur();heldPointer('pointerup')");
+        expect("Release restores focus after native context menu blur","document.activeElement===box"
+                +" && box.querySelectorAll('.ec-draft-mention').length===1 && getSelection().isCollapsed");
+        if(keyboardRequests!=beforeKeyboard+1) throw new AssertionError("Avatar hold did not request the keyboard");
+        eval("window.lineHeight=parseFloat(getComputedStyle(box).lineHeight);window.oneLine=box.offsetHeight;"
                 +"window.enterKey=(type,more={})=>box.dispatchEvent(new KeyboardEvent(type,{key:'Enter',cancelable:true,...more}));"
                 +"window.breakInput=kind=>box.dispatchEvent(new InputEvent('beforeinput',{inputType:kind,cancelable:true}));"
                 +"enterKey('keydown',{isComposing:true});enterKey('keyup')");
@@ -1465,6 +1539,7 @@ final class WebViewSmoke {
             checkLatex(screenshots);
             checkBotMentions(screenshots);
             checkPrivateSwipe();
+            checkMentionPicker(screenshots);
             checkMessageActions(screenshots);
             expect("Search leads directly to conversations without helper, host row or verification icons",
                     "document.querySelector('#feed .msg-search + .dialog-swipe > .dialog-row[data-do=chat]') && "

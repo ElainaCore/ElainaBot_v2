@@ -178,7 +178,7 @@
         const heading = () => `<span>${esc(title)}${count()}</span>
             ${group?.recv_msg_setting || group?.is_full_access ? `<i aria-label="消息接收范围">${icon('ear')}</i>` : ''}`;
         const btn = (key, name) => `<button type="button" class="ec-btn" data-act="${key}" aria-label="${name}">${icon(key)}</button>`;
-        let closed = false, timer, resizeObserver, rawObserver, releaseHold;
+        let closed = false, timer, resizeObserver, rawObserver, releaseHold, mentions;
         const root = App.pushPage(`
             <section class="ec-chat">
                 <header class="ec-toolbar">
@@ -211,6 +211,7 @@
             clearInterval(timer);
             clearTimeout(syncTimer);
             releaseHold?.();
+            mentions?.close();
             document.removeEventListener('visibilitychange', refresh);
             if (resizeObserver) resizeObserver.disconnect();
             rawObserver?.disconnect();
@@ -241,6 +242,7 @@
         const botNames = App.botNames, names = new Map(botNames);
         if (!group) names.set(target.chat_id, title);
         const editor = ElainaDraft(input,names,updateInput,submit);
+        if (group) mentions=ElainaMentions({root,input,editor,groupKey,names,roles,getRoles,insertDraft});
         let entries = new Map(), ordered = [], anchor = null, touching = false, gap = false;
         const distance = () => scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop;
         function remember() {
@@ -1233,10 +1235,12 @@
             sendButton.textContent = sending ? '发送中' : direct ? '发送' : sendType==='media' ? '选择' : '编辑';
         }
         updateInput();
-        function insertDraft(value) {
+        function insertDraft(value,replace) {
             if (!directInput()) sendType='markdown';
             toolsPanel('');
-            editor.insert(value);
+            mentions?.close();
+            editor.insert(value,true,replace);
+            if (replace) Elaina.showKeyboard();
         }
         function toolsPanel(value) {
             panel = panel === value ? '' : value;
@@ -1258,6 +1262,7 @@
         }
         async function send(attachment,special) {
             if (!alive() || !ready || sending) return;
+            mentions?.close();
             const draft = editor.value;
             const content = special?.content ?? draft.trim();
             if (!content && !attachment) return;
@@ -1422,7 +1427,13 @@
             }
         }
         root.addEventListener('click',chatClick);
-        releaseHold=ElainaActions.listen(log,messageActions);
+        releaseHold=ElainaActions.listen(log,messageActions,()=>{
+            // WebView can blur the draft for a native context menu after the
+            // long-press timer fires. Restore the caret when the finger lifts.
+            if (!alive() || modal || root.hasAttribute('aria-hidden')) return;
+            editor.focus();
+            Elaina.showKeyboard();
+        });
         scroller.addEventListener('click', () => { if (panel) toolsPanel(''); });
         document.addEventListener('visibilitychange', refresh);
         load();
