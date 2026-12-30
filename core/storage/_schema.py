@@ -148,7 +148,8 @@ _SCHEMAS = {
             at_bot INTEGER DEFAULT 1,
             command_tracked INTEGER DEFAULT 0,
             context TEXT DEFAULT '',
-            nudge TEXT
+            nudge TEXT,
+            raw_user_id TEXT
         )
     """,
     'framework': """
@@ -241,7 +242,7 @@ _SCHEMAS = {
 
 # INSERT SQL
 _INSERTS = {
-    'message': 'INSERT INTO log (timestamp, message_id, reference_id, user_id, group_id, content, raw_message, plugin_name, direction, at_bot, context, command_tracked, nudge) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
+    'message': 'INSERT INTO log (timestamp, message_id, reference_id, user_id, group_id, content, raw_message, plugin_name, direction, at_bot, context, command_tracked, nudge, raw_user_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
     'framework': 'INSERT INTO log (timestamp, content, level) VALUES (?,?,?)',
     'error': 'INSERT INTO log (timestamp, appid, module_type, module_name, content, traceback, context) VALUES (?,?,?,?,?,?,?)',
     'lifecycle': 'INSERT INTO log (timestamp, type, user_id, group_id, extra) VALUES (?,?,?,?,?)',

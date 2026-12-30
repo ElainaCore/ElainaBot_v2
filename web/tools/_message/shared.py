@@ -88,6 +88,29 @@ def _get_bot(appid=''):
     return next(iter(bots.values()), None)
 
 
+def fill_private_openids(rows, id_key):
+    """会话列表和缺少原文的旧私聊按机器人分批查头像，避免混用不同 AppID 的 OpenID。"""
+    by_bot = {}
+    for row in rows:
+        if row.get(id_key) and not row.get('raw_user_id') and row.get('direction') != 'send':
+            by_bot.setdefault(row['appid'], {}).setdefault(row[id_key], []).append(row)
+    for appid, users in by_bot.items():
+        bot = _get_bot(appid)
+        if not bot:
+            continue
+        placeholders = ','.join('?' for _ in users)
+        try:
+            mappings = bot.log_service.query_data(
+                f"SELECT union_openid, user_openid FROM c2c_openids WHERE union_openid IN ({placeholders}) AND user_openid<>''",
+                tuple(users),
+            )
+            for mapping in mappings:
+                for row in users[mapping['union_openid']]:
+                    row['raw_user_id'] = mapping['user_openid']
+        except Exception as exc:
+            log.debug('查询私聊头像 OpenID 失败 %s: %s', appid, exc)
+
+
 def _get_group_metadata(appid_filter=''):
     """批量返回群名称、人数、在群状态和功能开关。"""
     if not _bot_manager:

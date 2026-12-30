@@ -127,8 +127,10 @@ def _build_chat_page(chat_type, appid_filter, search, page, page_size):
     labels = {gid: _remark_name(value) for gid, value in remarks.items()} if search or chat_type == 'remark' else {}
     query = query_group_directory if chat_type in ('full_access', 'remark') else query_chats_page
     items, total, page, pending = query(chat_type, appid_filter, search, page, page_size, labels)
+    items = _fill_chat_previews_sync(items, private=chat_type == 'user')
     if chat_type == 'user':
         names = _batch_get_nicknames([item['chat_id'] for item in items])
+        _shared.fill_private_openids(items, 'chat_id')
         for item in items:
             item['nickname'] = names.get(item['chat_id'], f"用户{item['chat_id'][-6:]}")
     else:
@@ -162,7 +164,7 @@ def _build_chat_page(chat_type, appid_filter, search, page, page_size):
                     log.debug('查询全量群状态失败 %s: %s', appid, exc)
         for item in items:
             _enrich_group_chat(item, remarks, metadata, full_access_ids)
-    return _fill_chat_previews_sync(items), total, page, pending
+    return items, total, page, pending
 
 
 async def handle_get_chats(request: web.Request):
@@ -274,6 +276,7 @@ async def handle_get_chat_history(request: web.Request):
                 'message_id': r.get('message_id', ''),
                 'reference_id': r.get('reference_id', ''),
                 'user_id': uid,
+                'raw_user_id': r.get('raw_user_id'),
                 'appid': r.get('appid', ''),
                 'bot_qq': r.get('bot_qq', '') if is_bot else '',
                 'nickname': (r.get('bot_name', '') or 'Bot') if is_bot else nickname,

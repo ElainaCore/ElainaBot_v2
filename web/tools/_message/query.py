@@ -12,8 +12,8 @@ from pathlib import Path
 
 import web.tools._message.shared as _shared
 from web.tools._bots import iter_bots
-from web.tools._message.chat_index import chat_snapshot
-from web.tools._message.history import CHAT_EVENT_FILTER, CHAT_EVENT_TYPES, _read
+from web.tools._message.chat_index import _reader, chat_snapshot
+from web.tools._message.history import CHAT_EVENT_FILTER, CHAT_EVENT_TYPES, legacy_raw_user_id
 
 log = logging.getLogger('ElainaBot.web.message')
 
@@ -223,28 +223,36 @@ def query_group_directory(chat_type, appid_filter, search, page, page_size, rema
         return items, total, page, False
 
 
-def _fill_chat_previews_sync(chats):
+def _fill_chat_previews_sync(chats, *, private=False):
     """分页完成后只读本页的短预览，不为几万会话加载完整正文。"""
     chats = [dict(chat) for chat in chats]
     by_path = {}
     for item in chats:
         if item.get('last_id'):
-            by_path.setdefault((item['appid'], item['last_date']), []).append(item['last_id'])
-    id_to_content = {}
-    for (appid, d), ids in by_path.items():
+            item['last_content'] = ''
+            by_path.setdefault((item['appid'], item['last_date']), {})[item['last_id']] = item
+    for (appid, d), items in by_path.items():
         inst = _shared._bot_manager._bots.get(appid)
-        if not inst or not ids:
+        if not inst:
             continue
-        for i in range(0, len(ids), 500):
-            chunk = ids[i : i + 500]
-            ph = ','.join('?' * len(chunk))
-            try:
-                rows = _read(inst, 'message', d, f'SELECT id, substr(content,1,240) AS content FROM log WHERE id IN ({ph})', tuple(chunk))
-                for r in rows:
-                    id_to_content[(appid, r.get('id'))] = r.get('content', '')
-            except Exception as e:
-                log.debug(f'查询消息内容失败: {e}')
-    for item in chats:
-        if item.get('last_id'):
-            item['last_content'] = id_to_content.get((item['appid'], item['last_id']), '')
+        try:
+            with closing(_reader(inst.log_service._resolve_db_path('message', d))) as conn:
+                avatar = 'NULL'
+                if private:
+                    # 频道私信没有单聊地址映射。最后一条可能是机器人回复，按私聊时间索引取最近的来信。
+                    fields = {col[1] for col in conn.execute('PRAGMA table_info(log)')}
+                    column = 'r.raw_user_id' if 'raw_user_id' in fields else 'NULL'
+                    conn.create_function('legacy_openid', 2, legacy_raw_user_id)
+                    avatar = f"""(SELECT COALESCE({column}, legacy_openid(r.user_id,r.raw_message))
+                                  FROM log r WHERE r.user_id=m.user_id
+                                  AND r.group_id IN ('', 'c2c') AND r.direction='receive'
+                                  ORDER BY r.timestamp DESC, r.id DESC LIMIT 1)"""
+                ph = ','.join('?' for _ in items)
+                sql = f'SELECT m.id, substr(m.content,1,240), {avatar} FROM log m WHERE m.id IN ({ph})'
+                for ident, content, raw_user_id in conn.execute(sql, tuple(items)):
+                    items[ident]['last_content'] = content
+                    if raw_user_id:
+                        items[ident]['raw_user_id'] = raw_user_id
+        except sqlite3.Error as exc:
+            log.debug('查询消息内容失败: %s', exc)
     return chats

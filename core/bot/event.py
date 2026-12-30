@@ -617,6 +617,8 @@ class EventHandlerMixin:
         data = {
             'message_id': event.message_id or '',
             'user_id': event.user_id or '',
+            # 头像需要原始 OpenID。未反转时写空串，NULL 留给需从原文恢复的旧记录。
+            'raw_user_id': event.raw_user_id if event.raw_user_id != event.user_id else '',
             'reference_id': getattr(event, 'message_reference_id', '') or '',
             'group_id': event.group_id or '',
             'content': content,

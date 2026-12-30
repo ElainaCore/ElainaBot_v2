@@ -107,6 +107,35 @@ def _restore_media_content(row, sender=None):
     row['content'] = (f'{caption}\n{label}' if caption else label) + footer
 
 
+def logged_raw_user_id(row):
+    if row.get('direction') != 'receive':
+        return None
+    if row.get('raw_user_id') is not None:
+        return row['raw_user_id'] or None
+    return legacy_raw_user_id(row.get('user_id'), row.get('raw_message'), row.get('group_id'))
+
+
+def legacy_raw_user_id(user_id, raw, group_id=''):
+    """旧记录只在日志 ID 确实是作者的 Union ID 时才还原头像 OpenID。"""
+    if not user_id or not isinstance(raw, str) or '"union_openid"' not in raw:
+        return None
+    try:
+        payload = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+    data = payload.get('d', payload) if isinstance(payload, dict) else None
+    author = data.get('author') if isinstance(data, dict) else None
+    if not isinstance(author, dict) or author.get('union_openid') != user_id:
+        return None
+    # 与消息解析器一致，单聊优先取 user_openid，群聊优先取 member_openid。
+    if payload.get('t') == C2C_MESSAGE_CREATE or (not payload.get('t') and group_id in ('', 'c2c', None)):
+        openid = author.get('user_openid')
+        if isinstance(openid, str) and openid:
+            return openid
+    openid = author.get('member_openid') or author.get('id')
+    return openid if isinstance(openid, str) and openid else None
+
+
 def logged_nudge(row):
     """兼容只保存了 QQ 原始事件的旧日志。普通文本不能作为戳一戳的判断依据。"""
     raw = row.get('raw_message')
@@ -157,9 +186,8 @@ def _read(inst, kind, day, sql, params, *, include_raw=True, details=False):
         if details:
             # 只读历史库不执行迁移，按当天实际存在的列投影。
             fields = {col['name'] for col in conn.execute('PRAGMA table_info(log)')}
-            columns, optional = ('id', 'extra') if kind == 'lifecycle' else (_COLS, 'nudge')
-            if optional in fields:
-                columns += f',{optional}'
+            columns, optional = ('id', ('extra',)) if kind == 'lifecycle' else (_COLS, ('nudge', 'raw_user_id'))
+            columns += ''.join(f',{col}' for col in optional if col in fields)
             sql = f'SELECT {columns} FROM log WHERE {sql}'
         if kind == 'lifecycle':
             return [dict(entry) for entry in conn.execute(sql, params)]
@@ -168,6 +196,7 @@ def _read(inst, kind, day, sql, params, *, include_raw=True, details=False):
             row = dict(entry)
             if details:
                 row['nudge'] = logged_nudge(row)
+                row['raw_user_id'] = logged_raw_user_id(row)
             _restore_media_content(row, getattr(inst, 'sender', None))
             if not include_raw:
                 raw = row.pop('raw_message', '')
@@ -242,6 +271,8 @@ def query_page(chat_type, chat_id, appid='', *, cursor='', before_date='', limit
             row.update(_logged_group_change(row, detail.get('extra')) if kind == 'lifecycle' else detail)
     # 日期库可能恰在两次查询之间被保留策略回收。
     page = [row for row in reversed(rows) if 'event_type' in row or 'content' in row]
+    if chat_type == 'user':
+        shared.fill_private_openids(page, 'user_id')
     return page, next_cursor, oldest, has_more
 
 

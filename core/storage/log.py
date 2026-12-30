@@ -199,6 +199,7 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
                 _json_field(data, 'context', ''),
                 int(bool(data.get('command_tracked'))),
                 _json_field(data, 'nudge') if data.get('nudge') else None,
+                _s(data['raw_user_id']) if data.get('raw_user_id') is not None else None,
             )
         common = self._extract_common_row(log_type, data, ts)
         if common:
