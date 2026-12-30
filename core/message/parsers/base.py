@@ -65,6 +65,26 @@ class MessageUtils:
         return urls
 
     @staticmethod
+    def group_file_attachments(attachments):
+        """只保留群文件卡片需要的字段，文件名和签名链接不拼入消息正文。"""
+        if not isinstance(attachments, list):
+            return []
+        files = []
+        for item in attachments:
+            if not isinstance(item, dict) or str(item.get('content_type')).lower() != 'file':
+                continue
+            filename, size = item.get('filename'), item.get('size')
+            file = {
+                'content_type': 'file',
+                'filename': filename if isinstance(filename, str) else '',
+                'url': MessageUtils._media_url(item.get('url')),
+            }
+            if isinstance(size, (int, str)) and str(size).isascii() and str(size).isdigit():
+                file['size'] = size
+            files.append(file)
+        return files
+
+    @staticmethod
     def append_images(content, urls):
         """补齐旧日志或解析器已附带首图的消息，保留重复发送同一图片的次数。"""
         existing = re.findall(r'(?:<|\[图片\]\s*|^)(https?://[^<>\s]+)', content)

@@ -57,6 +57,17 @@ def _restore_media_content(row, sender=None):
     raw = row.get('raw_message')
     content = row.get('content') or ''
     outgoing = row.get('direction') == 'send'
+    group = row.get('direction') == 'receive' and row.get('group_id') not in (None, '', 'c2c')
+    stored = row.pop('group_files', None)
+    if group and stored and not raw:
+        try:
+            files = MessageUtils.group_file_attachments(json.loads(stored) if isinstance(stored, str) else stored)
+        except (ValueError, RecursionError):
+            return
+        if files:
+            row['group_files'] = files
+            row['content'] = content or '[群文件]'
+        return
     if not isinstance(raw, str) or not raw.lstrip().startswith('{'):
         return
     if outgoing:
@@ -82,6 +93,9 @@ def _restore_media_content(row, sender=None):
             row['image_count'] = len(images)
         elif not content:
             row['content'] = MessageUtils.media_attachment_label(attachments)
+        if group and (files := MessageUtils.group_file_attachments(attachments)):
+            row['group_files'] = files
+            row['content'] = row.get('content') or '[群文件]'
         return
     footer = ''
     if marker and data.get('keyboard'):
@@ -192,7 +206,7 @@ def _read(inst, kind, day, sql, params, *, include_raw=True, details=False):
         if details:
             # 只读历史库不执行迁移，按当天实际存在的列投影。
             fields = {col['name'] for col in conn.execute('PRAGMA table_info(log)')}
-            columns, optional = ('id', ('extra',)) if kind == 'lifecycle' else (_COLS, ('nudge', 'raw_user_id'))
+            columns, optional = ('id', ('extra',)) if kind == 'lifecycle' else (_COLS, ('nudge', 'raw_user_id', 'group_files'))
             columns += ''.join(f',{col}' for col in optional if col in fields)
             sql = f'SELECT {columns} FROM log WHERE {sql}'
         if kind == 'lifecycle':

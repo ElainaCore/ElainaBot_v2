@@ -629,6 +629,9 @@ class EventHandlerMixin:
             'direction': 'receive',
             'at_bot': not is_non_at_group_message(event),
         }
+        if event.is_group and (files := MessageUtils.group_file_attachments(event.attachments)):
+            data['group_files'] = files
+            data['content'] = content or '[群文件]'
         if getattr(event, 'is_nudge', False):
             data['nudge'] = summarize_nudge(event.nudge, direct=event.is_direct)
         return data

@@ -200,6 +200,8 @@ class LogService(_BaseLogService, ShareMixin, WakeupMixin, SubscribeMixin):
                 int(bool(data.get('command_tracked'))),
                 _json_field(data, 'nudge') if data.get('nudge') else None,
                 _s(data['raw_user_id']) if data.get('raw_user_id') is not None else None,
+                # 有原文时历史接口直接从中提取附件，避免重复保存链接。
+                _json_field(data, 'group_files') if data.get('group_files') and not data.get('raw_message') else None,
             )
         common = self._extract_common_row(log_type, data, ts)
         if common:

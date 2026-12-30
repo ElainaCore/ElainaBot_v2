@@ -37,6 +37,7 @@ from core.plugin.web_pages import get_page_html, get_pages, match_route
 from core.storage.log import SharedLogService
 from web.response import error, json_body, ok
 from web.tools._bots import configured_bot_payload, iter_bots, running_bot_payload
+from web.tools._message.group_files import handle_group_file
 from web.tools._message.history import logged_nudge, logged_raw_user_id
 from web.tools._message.shared import set_context as _msg_set_ctx
 
@@ -104,6 +105,7 @@ def get_routes() -> list:
         # ── 消息 ──
         web.post('/api/message/chats', _(message_handler.handle_get_chats)),
         web.post('/api/message/history', _(message_handler.handle_get_chat_history)),
+        web.get('/api/message/group-file', _(handle_group_file)),
         web.post('/api/message/send', _(message_handler.handle_send_message)),
         web.post('/api/message/nickname', _(message_handler.handle_get_nickname)),
         web.post('/api/message/nicknames', _(message_handler.handle_get_nicknames_batch)),

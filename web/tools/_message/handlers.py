@@ -290,6 +290,7 @@ async def handle_get_chat_history(request: web.Request):
                 'raw_message': raw if include_raw and not recalled else '',
                 'raw_available': bool(raw and not recalled) if include_raw else r['raw_available'],
                 **({'image_count': r['image_count']} if 'image_count' in r else {}),
+                **({'group_files': r['group_files']} if r.get('group_files') and not recalled else {}),
                 'reference': compact_reference(raw) if include_raw else r['reference'],
                 'recalled': recalled,
             }
@@ -610,7 +611,7 @@ def _mark_recalled(bot, message_id):
     """在数据库中标记消息为已撤回"""
     today = _date.today()
     dates = [(today - timedelta(days=i)).strftime('%Y-%m-%d') for i in range(3)]
-    sql = "UPDATE log SET raw_message='[recalled]' WHERE message_id=?"
+    sql = "UPDATE log SET raw_message='[recalled]', group_files=NULL WHERE message_id=?"
     svc = bot.log_service
     for d in dates:
         db_path = svc._resolve_db_path('message', date=d)
