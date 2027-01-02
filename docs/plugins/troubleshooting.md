@@ -82,7 +82,16 @@ await event.reply(text or '暂无公告', msg_type=0)
 | `50000000` 至 `59999999` | 指数退避并加入随机抖动，消息请求最多重试两次。重发消息需原 `msg_id` 和 `msg_seq` |
 | `40011027` | 刷新一次凭证 |
 | 图片、语音、视频 URL 上传失败 | 下载后改用文件内容上传。`reply_file()` 失败返回 `None`，可改传本地路径 |
-| 回复或主动推送最终失败 | 保留原响应，触发 [`send_failed`](../modules/event-hooks.md#观察消息发送)。未补救且开启 `message.send_error_response` 时尝试一次 `api_error` 模板 |
+| 回复或主动推送最终失败 | 保留原响应，触发 [`send_failed`](../modules/event-hooks.md#观察消息发送)。补救未成功且开启 `message.send_error_response` 时，按下方规则决定是否发送一次 `api_error` 模板 |
+
+以下[错误模板拦截规则](../../core/message/_status.py)只适用于 [群聊消息](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_messages.post.html) 和 [单聊消息](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_messages.post.html)。框架根据实际发送路径和最终的 `err_code` 判断，插件向同一会话补救时也适用。频道、子频道和频道私信沿用原有模板配置。
+
+- 群聊中机器人被禁言（`40054002`）、全群禁言（`40054008`）、机器人已退群或群推送达到日限额（`40034146`）。
+- 单聊中无好友关系、用户拒收、未开启推送或达到用户日限额（`40034145`）。
+- 两类会话中回复已过期、发送限频、无主动推送权限、目标失效、机器人下线或刷新凭证后仍返回 `40011027`。
+- 消息已去重、已提交审核或已发出，发送失败提示可能造成误解。
+
+内容过长、Markdown 格式错误等仍按配置提示。
 
 后续发送由 QQ 判定，本地关系、开关和日限额记录不拦截新请求。启用 Union ID 转换时优先用映射的单聊 OpenID，无映射时沿用传入值。
 

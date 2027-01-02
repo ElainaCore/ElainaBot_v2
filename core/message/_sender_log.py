@@ -8,6 +8,7 @@ import json
 from core.base.config import cfg
 from core.base.logger import FRAMEWORK, report_error_raw
 from core.message._http import MSG_TYPE_MEDIA, _send_log_context, log
+from core.message._status import should_skip_error_template
 from core.message.keyboard import keyboard_log_labels
 from core.message.media_preview import cached_preview, preview_from_media, preview_label
 from core.message.response import extract_message_id, extract_reference_id
@@ -15,7 +16,7 @@ from core.message.template import tpl
 from core.module.hook import get_hook_manager as _get_hooks
 from core.network.api_errors import clean_for_log, qq_error_code
 
-# 发送失败处理上下文: None=不在链路内, 否则 {'failed': bool} 记录链路内是否再失败 (切断递归)
+# 同一次插件补救共享失败状态，避免递归触发 send_failed。
 _failure_ctx = contextvars.ContextVar('_failure_ctx', default=None)
 
 
@@ -219,14 +220,19 @@ class _SenderLogMixin:
         return True, data
 
     async def _handle_send_failure(self, endpoint, data, event=None):
-        """发送失败处理: 先回传 send_failed 钩子补救, 未处理或补救也失败时回发 api_error 模板; 返回插件补救是否成功"""
+        """先让 send_failed 钩子补救，再判断是否发送 api_error 模板。返回插件补救是否成功。"""
+        code = qq_error_code(data)
+        target = (self._appid, endpoint)
+        skip_template = should_skip_error_template(endpoint, code)
         ctx = _failure_ctx.get()
         if ctx is not None:
             ctx['failed'] = True
+            # 补救时才发现禁言等限制，也应停止向原会话发送模板。
+            if skip_template and ctx['target'] == target:
+                ctx['skip_template'] = True
             return False
-        code = qq_error_code(data)
         message = data.get('message', '') if isinstance(data, dict) else str(data)
-        ctx = {'failed': False}
+        ctx = {'failed': False, 'target': target, 'skip_template': skip_template}
         token = _failure_ctx.set(ctx)
         try:
             hooks = _get_hooks()
@@ -237,7 +243,7 @@ class _SenderLogMixin:
                 }) is None
                 if handled and not ctx['failed']:
                     return True  # 插件已处理且补救成功, 不发模板
-            if not cfg.get_bot_setting(self._appid, 'message.send_error_response', True):
+            if ctx['skip_template'] or not cfg.get_bot_setting(self._appid, 'message.send_error_response', True):
                 return False
             if tpl.get_raw('api_error', self._appid) is None:
                 return False

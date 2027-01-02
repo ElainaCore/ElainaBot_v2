@@ -7,9 +7,10 @@ from enum import Enum, auto
 from typing import NamedTuple
 from urllib.parse import parse_qsl, unquote
 
-from core.network.api_errors import qq_error_code, qq_request_url
+from core.network.api_errors import TOKEN_EXPIRED, qq_error_code, qq_request_url
 
 _TARGET_PATH = re.compile(r'^/(?:v\d+/)?(users|groups)/([^/]+)(?:/|$)')
+_SEND_PATH = re.compile(r'/v2/(groups|users)/[^/?#]+/messages')
 _MEMBER_PATH = re.compile(r'(?:members|approval_join_request)/([^/]+)(?:/|$)')
 _ID_FIELDS = {
     'users': ('user_openid', 'user_id', 'user_openids', 'user_ids'),
@@ -23,6 +24,30 @@ NOT_FRIENDS = 40054004
 USER_REJECTED = 40054013
 GROUP_PUSH_DISABLED = 40034105
 VOICE_TOO_LONG = 40093013
+
+# QQ 群聊和单聊发送接口共用的错误码，含调用指南单列的发送限制。
+_SHARED_SEND_ERRORS = frozenset({
+    # HTTP 层处理后凭证仍失效、目标已失效或机器人已下线
+    TOKEN_EXPIRED, RESOURCE_MISSING, 40054016,
+    # msg_id / event_id 无效、过期或已用完回复次数
+    304103, 40034005, 40034024, 40034025, 40034026, 40034027, 40034031, 40034036, 40034128,
+    # 发送限频、主动消息未授权或处于禁发时段
+    40034100, GROUP_PUSH_DISABLED, 40034111, 40034133,
+    # 已去重或已提交审核，避免误报发送失败
+    40034014, 40034120, 40034136, 40054005,
+})
+_SKIP_TEMPLATE_BY_TARGET = {
+    # 退群、禁言、群推送日限额、消息已发出但群待办设置失败
+    'groups': _SHARED_SEND_ERRORS | {NOT_IN_GROUP, 40034101, 40054003, 40054002, 40054008, 40034146, 40073003},
+    # 非好友、拒收、未开启单聊推送、用户推送日限额
+    'users': _SHARED_SEND_ERRORS | {NOT_FRIENDS, USER_REJECTED, 40034035, 40034102, 40034145},
+}
+
+
+def should_skip_error_template(endpoint: str, code: int) -> bool:
+    """按实际发送路径区分群聊和单聊，频道及频道私信不套用这些规则。"""
+    match = _SEND_PATH.fullmatch(endpoint.partition('?')[0])
+    return match is not None and code in _SKIP_TEMPLATE_BY_TARGET[match[1]]
 
 
 class Action(Enum):
