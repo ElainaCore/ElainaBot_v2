@@ -8,7 +8,7 @@ from time import perf_counter, time
 from core.base.config import cfg
 from core.plugin.decorators import handler
 
-from ._reply import reply
+from ._reply import blockquote, code_block, reply
 
 # ==================== 延迟检测 ====================
 
@@ -45,12 +45,10 @@ async def ping(event, match):
     api_text = f'{api_ms}ms' if api_ms >= 0 else '超时'
     ts = _parse_ts(event.timestamp)
     msg_ms = round((time() - ts) * 1000) if ts else '未知'
-    await reply(
-        event,
-        f'<@{event.user_id}>\npong 🏓\nAPI延迟: {api_text}\n消息延迟: {msg_ms}ms'
-        if msg_ms != '未知'
-        else f'<@{event.user_id}>\npong 🏓\nAPI延迟: {api_text}',
-    )
+    content = f'pong 🏓\nAPI延迟: {api_text}'
+    if msg_ms != '未知':
+        content += f'\n消息延迟: {msg_ms}ms'
+    await reply(event, content)
 
 
 # ==================== 我的标识 ====================
@@ -58,10 +56,7 @@ async def ping(event, match):
 
 @handler(r'^我的id$', name='我的ID', desc='查看自己的用户/群组ID')
 async def getid(event, match):
-    info = [
-        f'<@{event.user_id}>',
-        f'用户ID: {event.user_id}',
-    ]
+    info = [f'用户ID: {event.user_id}']
     if event.is_group and event.group_id:
         info.append(f'群组ID: {event.group_id}')
     elif event.is_direct:
@@ -118,7 +113,7 @@ async def about_info(event, match):
         plugins, handler_count = [], 0
 
     msg_parts = [
-        f'<@{event.user_id}> 关于{bot_name}',
+        f'关于{bot_name}',
         '───────────────',
         f'🔌 连接方式: {conn_mode}',
     ]
@@ -133,10 +128,10 @@ async def about_info(event, match):
             f'💫 已加载插件: {len(plugins)}',
             f'⚡ 已加载处理器: {handler_count}',
             '',
-            f'>Tip: 只有艾特{bot_name}，{bot_name}才能接收到你的消息~！',
+            blockquote(appid, f'Tip: 只有艾特{bot_name}，{bot_name}才能接收到你的消息~！'),
         ]
     )
-    await reply(event, '\n'.join(msg_parts))
+    await reply(event, '\n'.join(msg_parts), mention_sep=' ')
 
 
 # ==================== 原始数据 ====================
@@ -154,4 +149,4 @@ async def get_raw_data(event, match):
             raw_str = raw
     else:
         raw_str = '(无)'
-    await reply(event, f'<@{event.user_id}>\n原始事件:\n```json\n{raw_str}\n```')
+    await reply(event, '原始事件:\n' + code_block(event.appid, raw_str, 'json'))

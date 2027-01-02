@@ -7,7 +7,6 @@ import struct
 from datetime import datetime, timedelta
 from time import perf_counter
 
-from core.base.config import cfg
 from core.base.logger import PLUGIN, get_logger
 from core.message.event import INTERACTION_CREATE, MESSAGE_TYPES
 from core.plugin.decorators import handler
@@ -18,7 +17,7 @@ from core.storage.lifecycle_stats import (
 )
 
 from ._dau_image import TREND_METRICS, render_dau_image, render_dau_trend
-from ._reply import reply
+from ._reply import reply, use_markdown
 from ._shared import mask_id
 
 log = get_logger(PLUGIN, '系统管理')
@@ -76,16 +75,15 @@ def _dau_buttons(now):
 async def _reply_dau(event, now, message='', *, image=None, retry_notice=False):
     """所有视图都按当前日期导航，普通图片不支持键盘，改用命令提示。"""
     buttons = _dau_buttons(now)
-    mention = f'<@{event.user_id}>'
-    if cfg.get_bot_setting(event.appid, 'message.use_markdown', True):
+    if use_markdown(event.appid):
         if image:
             url, w, h = image
             message = f'![活跃统计 #{w}px #{h}px]({url})'
-        return await reply(event, f'{mention}\n{message}', buttons=buttons, retry_notice=retry_notice)
+        return await reply(event, message, buttons=buttons, retry_notice=retry_notice)
     commands = '  '.join(f'{b["text"]} {b["data"]}' for b in buttons[0])
     if image:
-        return await event.reply_image(image[0], f'{mention}\n{commands}')
-    return await reply(event, f'{mention}\n{message}\n{commands}', retry_notice=retry_notice)
+        return await event.reply_image(image[0], commands)
+    return await reply(event, f'{message}\n{commands}', retry_notice=retry_notice)
 
 
 def _png_size(data):
@@ -240,7 +238,7 @@ def _build_dau_message(stats, date, elapsed_ms, y_stats=None, is_today=False):
 async def get_stats(event, match):
     bot = _get_bot(event)
     if not bot:
-        return await reply(event, f'<@{event.user_id}>\n❌ 无法获取机器人实例')
+        return await reply(event, '❌ 无法获取机器人实例')
 
     started_at = perf_counter()
     ls = bot.log_service
@@ -254,10 +252,7 @@ async def get_stats(event, match):
 
     user_count, group_count, member_count, (cur, top_gid, top_cnt, rank) = await asyncio.gather(users_q, groups_q, members_q, group_stats_q)
 
-    info = [
-        f'<@{event.user_id}>',
-        f'📊 [{bot.name}] 统计信息',
-    ]
+    info = [f'📊 [{bot.name}] 统计信息']
 
     if cur_gid and cur is not None:
         info.append(f'👥 当前群成员: {cur}')
@@ -291,7 +286,7 @@ async def handle_dau(event, match):
     now = datetime.now()
     bot = _get_bot(event)
     if not bot:
-        return await reply(event, f'<@{event.user_id}>\n❌ 无法获取机器人实例')
+        return await reply(event, '❌ 无法获取机器人实例')
 
     date_str = match.group(1)
     if not date_str:

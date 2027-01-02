@@ -4,14 +4,13 @@ import asyncio
 import contextlib
 from pathlib import Path
 
-from core.base.config import cfg
 from core.base.logger import PLUGIN, get_logger
 from core.message.event import INTERACTION_CREATE, MESSAGE_TYPES
 from core.plugin.decorators import handler, on_load, on_unload
 from web.tools._bot.scan_login import QQScanLogin
 from web.tools._openapi import handler as openapi_store
 
-from ._reply import reply, sender_reply
+from ._reply import blockquote, code_block, reply, use_markdown
 
 log = get_logger(PLUGIN, '开放平台')
 
@@ -41,10 +40,6 @@ def _get_ud(user_id):
     return openapi_store._get_user_data(user_id)
 
 
-def _use_md(event):
-    return cfg.get_bot_setting(event.appid, 'message.use_markdown', True)
-
-
 def _nav_buttons():
     """通用导航按钮行"""
     return [
@@ -61,11 +56,9 @@ def _login_button():
 
 
 async def _reply_login_required(event, message):
-    content = f'<@{event.user_id}>{message}'
-    if _use_md(event):
-        await reply(event, content, buttons=_login_button())
-    else:
-        await reply(event, content)
+    if not use_markdown(event.appid):
+        message += '，请发送「管理登录」。'
+    await reply(event, message, mention_sep=' ', buttons=_login_button())
 
 
 @on_load
@@ -93,12 +86,12 @@ async def _shutdown():
 async def login(event, match):
     api = _get_api()
     if not api:
-        await reply(event, f'<@{event.user_id}>\nbot_api 模块未加载，无法登录')
+        await reply(event, 'bot_api 模块未加载，无法登录')
         return
 
-    use_md = _use_md(event)
-    if not use_md and not event.is_direct:
-        await reply(event, f'<@{event.user_id}>\n请私聊机器人发送「管理登录」，获取专用授权链接。')
+    private_hint = '请私聊机器人发送「管理登录」，获取专用授权链接。'
+    if not event.is_direct and not use_markdown(event.appid):
+        await reply(event, private_hint)
         return
 
     user_id = event.user_id
@@ -113,7 +106,7 @@ async def login(event, match):
         return
     active_login = _login_tasks.get(user_id)
     if active_login and (active_login[1] is None or not active_login[1].done()):
-        await reply(event, f'<@{event.user_id}>\n登录请求正在处理中，请稍后重试。', retry_notice=True)
+        await reply(event, '登录请求正在处理中，请稍后重试。', retry_notice=True)
         return
 
     _login_tasks[user_id] = (now, None)
@@ -123,16 +116,21 @@ async def login(event, match):
         result = await session.start()
         url = result.get('login_url')
         if result['status'] == 'failed' or not url:
-            await reply(event, f'<@{user_id}>\n{result.get("error") or "获取手机 QQ 授权链接失败，请稍后重试"}', retry_notice=True)
+            await reply(event, result.get('error') or '获取手机 QQ 授权链接失败，请稍后重试', retry_notice=True)
             return
 
-        content = f'<@{user_id}>\n请在手机 QQ 中打开授权链接，选择开发者主体并确认。\n\n>当你选择登录，代表你已经同意将数据托管给伊蕾娜Bot。'
+        notice = blockquote(event.appid, '当你选择登录，代表你已经同意将数据托管给伊蕾娜Bot。')
+        content = f'请在手机 QQ 中打开授权链接，选择开发者主体并确认。\n\n{notice}'
 
-        if use_md:
+        if use_markdown(event.appid):
             login_btn = {'text': '在手机 QQ 中授权', 'data': url, 'type': 0, 'style': 4}
             if not event.is_direct:
                 login_btn['list'] = [user_id]
             await reply(event, content, buttons=[[login_btn]])
+        elif not event.is_direct:
+            # 请求授权链接期间可能关闭了 Markdown，群聊仍不能直接展示链接。
+            await reply(event, private_hint)
+            return
         else:
             display_url = url
             if '://' in url:
@@ -146,15 +144,14 @@ async def login(event, match):
             await reply(event, f'{content}\n\n登录链接: {display_url}')
 
         # 处理器返回后事件发送器会被清空，因此提前保留发送器引用
-        sender = event._sender
-        task = asyncio.create_task(_poll_login(event, sender, user_id, session, use_md))
+        task = asyncio.create_task(_poll_login(event, event.sender, user_id, session))
         _login_tasks[user_id] = (now, task)
     finally:
         if task is None:
             _login_tasks.pop(user_id, None)
 
 
-async def _poll_login(event, sender, user_id, session, use_md):
+async def _poll_login(event, sender, user_id, session):
     api = _get_api()
     loop = asyncio.get_running_loop()
     deadline = loop.time() + session.TTL
@@ -196,14 +193,13 @@ async def _poll_login(event, sender, user_id, session, use_md):
                 retry_notice = True
                 break
 
-            content = f'<@{user_id}>\n[{uin}]登录成功'
+            content = f'[{uin}]登录成功'
             if app_id:
                 content += f'\n\nAppID：{app_id}\n发送「切换appid 目标ID」可切换机器人。'
             else:
                 content += '\n\n该主体下暂无机器人。'
-            buttons = _nav_buttons() if use_md else None
             try:
-                await sender_reply(sender, event, content, buttons=buttons)
+                await reply(event, content, sender=sender, buttons=_nav_buttons())
             except Exception as exc:
                 log.warning(f'登录成功回复失败: {exc}')
 
@@ -211,7 +207,7 @@ async def _poll_login(event, sender, user_id, session, use_md):
             return
 
         with contextlib.suppress(Exception):
-            await sender_reply(sender, event, f'<@{user_id}>{message}', retry_notice=retry_notice)
+            await reply(event, message, sender=sender, mention_sep='', retry_notice=retry_notice)
     finally:
         _login_tasks.pop(user_id, None)
 
@@ -231,14 +227,14 @@ async def get_message(event, match):
             and not (event.guild_id or event.channel_id or event.group_id)
         )
     if not private:
-        await reply(event, '请私聊机器人发送「bot通知」查看你的开放平台私信。')
+        await reply(event, '请私聊机器人发送「bot通知」查看你的开放平台私信。', mention_sep=None)
         return
     api = _get_api()
     if not api:
         return
     ud = _get_ud(event.user_id)
     if not ud:
-        await _reply_login_required(event, ' 未查询到你的登录信息')
+        await _reply_login_required(event, '未查询到你的登录信息')
         return
 
     res = await api.get_private_messages(uin=ud.get('uin'), quid=ud.get('developerId'), ticket=ud.get('ticket'))
@@ -247,7 +243,8 @@ async def get_message(event, match):
         await _reply_login_required(event, '登录状态失效')
         return
 
-    msglist = [f'<@{event.user_id}>\nUin:{ud.get("uin")}\nAppid:{ud.get("appId")}\n\n```python']
+    header = f'Uin:{ud.get("uin")}\nAppid:{ud.get("appId")}'
+    msglist = []
     messages = res.get('messages', [])
     for j, message in enumerate(messages[:8]):
         if j > 0:
@@ -256,13 +253,8 @@ async def get_message(event, match):
         message_time = message.get('send_time', '')
         msglist.append(message_content)
         msglist.append(message_time)
-    msglist.append('\n```\n')
-    content = '\n'.join(msglist)
-
-    if _use_md(event):
-        await reply(event, content, buttons=_nav_buttons())
-    else:
-        await reply(event, content)
+    body = code_block(event.appid, '\n'.join(msglist), 'python')
+    await reply(event, f'{header}\n\n{body}', buttons=_nav_buttons())
 
 
 # ==================== 机器人列表 ====================
@@ -275,7 +267,7 @@ async def get_botlist(event, match):
         return
     ud = _get_ud(event.user_id)
     if not ud:
-        await _reply_login_required(event, ' 未查询到你的登录信息')
+        await _reply_login_required(event, '未查询到你的登录信息')
         return
 
     res = await api.get_bot_list(uin=ud.get('uin'), quid=ud.get('developerId'), ticket=ud.get('ticket'))
@@ -284,7 +276,8 @@ async def get_botlist(event, match):
         await _reply_login_required(event, '登录状态失效')
         return
 
-    msglist = [f'<@{event.user_id}>\nUin:{ud.get("uin")}']
+    use_md = use_markdown(event.appid)
+    msglist = [f'Uin:{ud.get("uin")}']
     apps = res.get('data', {}).get('apps', [])
     for j, app in enumerate(apps):
         if j > 0:
@@ -292,16 +285,15 @@ async def get_botlist(event, match):
         app_name = app.get('app_name', '')
         app_id = app.get('app_id', '')
         app_desc = app.get('app_desc', '')
-        msglist.append(f'<qqbot-cmd-input text="切换appid+{app_id}" show="{app_id}/{app_name}" />')
+        if use_md:
+            msglist.append(f'<qqbot-cmd-input text="切换appid+{app_id}" show="{app_id}/{app_name}" />')
+        else:
+            msglist.append(f'{app_id}/{app_name}')
         if app_desc:
-            quoted_desc = app_desc.replace('\n', '\n> ')
-            msglist.append(f'> 介绍：{quoted_desc}')
-    content = '\n'.join(msglist)
-
-    if _use_md(event):
-        await reply(event, content, buttons=_nav_buttons())
-    else:
-        await reply(event, content)
+            msglist.append(blockquote(event.appid, f'介绍：{app_desc}'))
+    if apps and not use_md:
+        msglist.append('\n发送「切换appid 目标ID」可切换机器人。')
+    await reply(event, '\n'.join(msglist), buttons=_nav_buttons())
 
 
 # ==================== 机器人数据 ====================
@@ -314,7 +306,7 @@ async def get_botdata(event, match):
         return
     ud = _get_ud(event.user_id)
     if not ud:
-        await _reply_login_required(event, ' 未查询到你的登录信息')
+        await _reply_login_required(event, '未查询到你的登录信息')
         return
 
     days = match.group(1)
@@ -374,18 +366,9 @@ async def get_botdata(event, match):
     total_up = sum(int(fmt(msg_data, i)['上行消息人数']) for i in range(len(msg_data)))
     avg_dau = f'{total_up / 30:.2f}' if msg_data else '0'
 
-    day_list = [day_str(i) for i in range(actual_days)]
-    msglist = [
-        f'<@{event.user_id}>\nUid：{ud.get("uin")}\nappid：{ud.get("appId")}\n30天平均DAU: {avg_dau}\n\n```python',
-        *day_list,
-        '\n```\n',
-    ]
-    content = '\n'.join(msglist)
-
-    if _use_md(event):
-        await reply(event, content, buttons=_nav_buttons())
-    else:
-        await reply(event, content)
+    header = f'Uid：{ud.get("uin")}\nappid：{ud.get("appId")}\n30天平均DAU: {avg_dau}'
+    body = code_block(event.appid, '\n'.join(day_str(i) for i in range(actual_days)), 'python')
+    await reply(event, f'{header}\n\n{body}', buttons=_nav_buttons())
 
 
 # ==================== 切换应用标识 ====================
@@ -398,17 +381,17 @@ async def switch_appid(event, match):
         return
     ud = _get_ud(event.user_id)
     if not ud:
-        await _reply_login_required(event, ' 未查询到你的登录信息')
+        await _reply_login_required(event, '未查询到你的登录信息')
         return
 
     new_appid = match.group(1).strip()
     if not new_appid:
-        await reply(event, f'<@{event.user_id}>\n请提供有效的AppID')
+        await reply(event, '请提供有效的AppID')
         return
 
     current_appid = ud.get('appId')
     if current_appid == new_appid:
-        await reply(event, f'<@{event.user_id}>\n当前已经是使用AppID: {current_appid}')
+        await reply(event, f'当前已经是使用AppID: {current_appid}')
         return
 
     # 验证应用标识是否属于当前账号
@@ -429,20 +412,16 @@ async def switch_appid(event, match):
 
     if not valid:
         lines = [f'{i}. {a.get("app_name", "未命名")}: {a.get("app_id")}' for i, a in enumerate(apps, 1)]
-        await reply(event, f'<@{event.user_id}>\n提供的AppID无效，请从以下可用AppID中选择：\n\n```python\n{chr(10).join(lines)}\n```\n')
+        await reply(event, '提供的AppID无效，请从以下可用AppID中选择：\n\n' + code_block(event.appid, '\n'.join(lines), 'python'))
         return
 
     if _get_ud(event.user_id) is not ud:
-        await reply(event, f'<@{event.user_id}>\n登录信息已更新，请重新切换 AppID。')
+        await reply(event, '登录信息已更新，请重新切换 AppID。')
         return
     old_appid = ud.get('appId')
     if not openapi_store.save_legacy_user(event.user_id, {**ud, 'appId': new_appid}):
-        await reply(event, f'<@{event.user_id}>\n保存 AppID 失败，请稍后重试。', retry_notice=True)
+        await reply(event, '保存 AppID 失败，请稍后重试。', retry_notice=True)
         return
 
-    content = f'<@{event.user_id}>\nAppID已切换成功\n\n```python\n原AppID: {old_appid}\n新AppID: {new_appid}\n机器人: {app_name}\n```\n'
-
-    if _use_md(event):
-        await reply(event, content, buttons=_nav_buttons())
-    else:
-        await reply(event, content)
+    details = f'原AppID: {old_appid}\n新AppID: {new_appid}\n机器人: {app_name}'
+    await reply(event, 'AppID已切换成功\n\n' + code_block(event.appid, details, 'python'), buttons=_nav_buttons())
