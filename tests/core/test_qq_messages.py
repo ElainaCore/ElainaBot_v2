@@ -731,7 +731,7 @@ async def test_url_upload_falls_back_once_without_filtering_errors(sender, failu
 
 
 @pytest.mark.parametrize('code', [11293, 40054002, 40054003, 40054004, 40034145, 40011036, 50000001, 0])
-async def test_failure_hook_and_configured_template_receive_all_errors_once(sender, code, monkeypatch):
+async def test_c2c_failure_hook_always_runs_and_template_depends_on_code(sender, code, monkeypatch):
     hooks = SimpleNamespace(has=lambda name: name == 'send_failed', pipeline=AsyncMock(return_value={}))
     monkeypatch.setattr(_sender_log, '_get_hooks', lambda: hooks)
     monkeypatch.setattr(_sender_log.tpl, 'get_raw', lambda *args: '提示')
@@ -744,8 +744,11 @@ async def test_failure_hook_and_configured_template_receive_all_errors_once(send
     hooks.pipeline.assert_awaited_once()
     name, args = hooks.pipeline.await_args.args
     assert name == 'send_failed' and args['data'] == failure and args['code'] == code
-    assert post.await_count == 2
-    assert post.await_args.args[1]['markdown']['content'] == '提示'
+    if code in (40054004, 40034145):  # 单聊无好友关系或日限额耗尽
+        post.assert_awaited_once()
+    else:
+        assert post.await_count == 2
+        assert post.await_args.args[1]['markdown']['content'] == '提示'
 
 
 async def test_download_error_body_is_not_uploaded(sender, monkeypatch):
