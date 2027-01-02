@@ -26,6 +26,25 @@ def pytest_sessionfinish(session, exitstatus):
         shutil.rmtree(cache_dir, ignore_errors=True)
 
 
+@pytest.fixture
+def system_app(monkeypatch):
+    """按需加载系统指令，避免污染插件加载器和其他测试的注册表。"""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from core.plugin import decorators
+
+    for attr in ('_pending_handlers', '_pending_on_load', '_pending_on_unload'):
+        monkeypatch.setattr(decorators, attr, [])
+    with patch.dict(sys.modules):
+        for name in tuple(sys.modules):
+            if name in ('plugins', 'plugins.system') or name.startswith('plugins.system.'):
+                sys.modules.pop(name)
+        from plugins.system.app import admin, basic, openapi, stats
+
+        return SimpleNamespace(admin=admin, basic=basic, openapi=openapi, stats=stats)
+
+
 # ==================== 配置 Fixtures ====================
 
 

@@ -128,8 +128,9 @@ async def test_private_notification_delivered_in_direct_chat(monkeypatch, openap
     reply = AsyncMock()
     monkeypatch.setattr(openapi, '_get_api', lambda: SimpleNamespace(get_private_messages=lookup))
     monkeypatch.setattr(openapi, '_get_ud', lambda uid: {'uin': uid})
-    monkeypatch.setattr(openapi, '_use_md', lambda event: False)
+    monkeypatch.setattr('core.base.config.cfg.get_bot_setting', lambda appid, key, default: False if key == 'message.use_markdown' else default)
     monkeypatch.setattr(openapi, 'reply', reply)
     await openapi.get_message(event, None)
     lookup.assert_awaited_once()
     assert 'private notification' in reply.await_args.args[1]
+    assert '```' not in reply.await_args.args[1]
