@@ -156,8 +156,17 @@ def _format_changelog(commits, limit=10):
     return lines
 
 
-@handler(r'^框架更新$', name='框架更新', desc='更新框架到最新版本并自动重启', owner_only=True)
+@handler(r'^框架更新$', name='框架更新', desc='直接更新框架并自动重启，不备份', owner_only=True)
 async def update_framework(event, match):
+    await _run_framework_update(event, skip_backup=True)
+
+
+@handler(r'^框架备份更新$', name='框架备份更新', desc='先备份，再更新框架并自动重启', owner_only=True)
+async def backup_update_framework(event, match):
+    await _run_framework_update(event, skip_backup=False)
+
+
+async def _run_framework_update(event, *, skip_backup):
     try:
         updater = _get_framework_updater()
     except Exception as e:
@@ -190,12 +199,14 @@ async def update_framework(event, match):
     ]
     if total > 10:
         lines.append('……仅显示最新 10 条')
-    lines += ['', '⬇️ 开始下载更新...']
+    mode = '本次更新不备份' if skip_backup else '下载后先备份，备份成功后再更新'
+    lines += ['', f'⬇️ 开始下载更新，{mode}。']
     await reply(event, '\n'.join(lines))
 
-    result = await updater.update_to_version(check['latest_version'])
+    result = await updater.update_to_version(check['latest_version'], skip_backup=skip_backup)
     if not result.get('success'):
-        return await reply(event, f'<@{event.user_id}>\n❌ 更新失败: {result.get("message", "未知错误")}')
+        reason = (result.get('message') or '未知错误').removeprefix('更新失败: ')
+        return await reply(event, f'<@{event.user_id}>\n❌ 更新失败: {reason}')
 
     await _request_restart(event, f'<@{event.user_id}>\n✅ {result.get("message", "更新成功")}\n🔄 正在重启...')
 
