@@ -13,7 +13,7 @@ from core.base.restart import stop_child_processes
 from core.plugin._blacklist import get_blacklist_map, set_blacklist_map
 from core.plugin.decorators import handler, on_load
 
-from ._reply import reply
+from ._reply import format_message, reply
 from ._shared import load_json, mask_id, save_json
 
 log = get_logger(PLUGIN, '系统管理')
@@ -76,9 +76,9 @@ async def send_dm(event, match):
         content = message_content
 
     if not content:
-        await reply(event, '❌ 消息内容不能为空\n💡 使用格式：dm+消息内容')
+        await reply(event, '❌ 消息内容不能为空\n💡 使用格式：dm+消息内容', mention_sep=None)
         return
-    await reply(event, content, buttons=buttons)
+    await reply(event, content, mention_sep=None, buttons=buttons)
 
 
 # ==================== 重启 ====================
@@ -108,12 +108,12 @@ async def _request_restart(event, message):
         os.execv(sys.executable, [sys.executable, *sys.argv])
     elif not app.request_restart():
         _RESTART_STATUS_FILE.unlink(missing_ok=True)
-        await reply(event, '框架未运行或正在关闭，无法自动重启。')
+        await reply(event, '框架未运行或正在关闭，无法自动重启。', mention_sep=None)
 
 
 @handler(r'^重启$', name='重启', desc='重启机器人进程', owner_only=True)
 async def restart_bot(event, match):
-    await _request_restart(event, f'<@{event.user_id}>\n🔄 正在重启...')
+    await _request_restart(event, '🔄 正在重启...')
 
 
 # ==================== 框架更新 ====================
@@ -170,17 +170,17 @@ async def _run_framework_update(event, *, skip_backup):
     try:
         updater = _get_framework_updater()
     except Exception as e:
-        return await reply(event, f'<@{event.user_id}>\n❌ 更新器不可用: {e}')
+        return await reply(event, f'❌ 更新器不可用: {e}')
 
     if updater.get_progress().get('is_updating'):
-        return await reply(event, f'<@{event.user_id}>\n⏳ 已有更新任务在进行中，请稍后再试', retry_notice=True)
+        return await reply(event, '⏳ 已有更新任务在进行中，请稍后再试', retry_notice=True)
 
-    await reply(event, f'<@{event.user_id}>\n🔍 正在检查更新...')
+    await reply(event, '🔍 正在检查更新...')
     check = await updater.check_for_updates()
     if check.get('error'):
-        return await reply(event, f'<@{event.user_id}>\n❌ 检查更新失败: {check["error"]}')
+        return await reply(event, f'❌ 检查更新失败: {check["error"]}')
     if not check.get('has_update'):
-        return await reply(event, f'<@{event.user_id}>\n✅ 已是最新版本 ({updater.current_version})')
+        return await reply(event, f'✅ 已是最新版本 ({updater.current_version})')
 
     try:
         commits = await updater.fetch_changelog()
@@ -191,7 +191,6 @@ async def _run_framework_update(event, *, skip_backup):
     new_commits = _slice_changelog(commits, updater.current_version)
     total = len(new_commits)
     lines = [
-        f'<@{event.user_id}>',
         f'🆕 发现新版本 {check.get("latest_version", "")} (当前 {updater.current_version})',
         '',
         f'📋 本次更新内容 ({total} 条):',
@@ -206,9 +205,9 @@ async def _run_framework_update(event, *, skip_backup):
     result = await updater.update_to_version(check['latest_version'], skip_backup=skip_backup)
     if not result.get('success'):
         reason = (result.get('message') or '未知错误').removeprefix('更新失败: ')
-        return await reply(event, f'<@{event.user_id}>\n❌ 更新失败: {reason}')
+        return await reply(event, f'❌ 更新失败: {reason}')
 
-    await _request_restart(event, f'<@{event.user_id}>\n✅ {result.get("message", "更新成功")}\n🔄 正在重启...')
+    await _request_restart(event, f'✅ {result.get("message", "更新成功")}\n🔄 正在重启...')
 
 
 # ==================== 重启完成检测 ====================
@@ -217,42 +216,35 @@ async def _run_framework_update(event, *, skip_backup):
 async def _send_restart_notice(data):
     """等待机器人就绪，再用重启前保存的消息标识发送完成提示。"""
     try:
-        import random
-
         from core.application import get_app
 
         app = get_app()
-        if not app:
-            return
-        # 插件早于机器人加载，需要等待至少一个机器人实例就绪
-        bots = []
-        for _ in range(60):
-            bots = list(app._bots.values()) if hasattr(app, '_bots') else []
-            if bots:
-                break
-            await asyncio.sleep(1)
-        if not bots:
-            log.warning('发送重启完成消息失败: 机器人未就绪')
-            return
-
+        appid = data.get('appid')
         user_id = data.get('user_id')
         group_id = data.get('group_id')
         msg_id = data.get('message_id')
-        if not (user_id and msg_id):
+        if not (app and user_id and msg_id):
+            return
+
+        # 多机器人启动顺序不固定，原消息和消息设置都属于发起重启的机器人。
+        for _ in range(60):
+            bots = app._bots
+            bot_id = str(appid) if appid else next(iter(bots), None)
+            bot = bots.get(bot_id)
+            if bot:
+                break
+            await asyncio.sleep(1)
+        else:
+            log.warning('发送重启完成消息失败: 机器人未就绪')
             return
 
         start_time = datetime.datetime.fromisoformat(data['restart_time'])
         duration_ms = int((datetime.datetime.now() - start_time).total_seconds() * 1000)
-
-        endpoint = f'/v2/groups/{group_id}/messages' if group_id != 'c2c' else f'/v2/users/{user_id}/messages'
-        payload = {
-            'msg_type': 0,
-            'msg_seq': random.randint(10000, 999999),
-            'content': f'<@{user_id}>\n✅ 重启完成！\n🕒 耗时: {duration_ms}ms',
-            'msg_id': msg_id,
-        }
-        bot = (app._bots.get(data.get('appid')) if hasattr(app, '_bots') else None) or bots[0]
-        await bot.sender.post_json(endpoint, payload)
+        content, options = format_message(bot_id, user_id, f'✅ 重启完成！\n🕒 耗时: {duration_ms}ms')
+        if group_id == 'c2c':
+            await bot.sender.send_to_user(user_id, content, msg_id=msg_id, **options)
+        else:
+            await bot.sender.send_to_group(group_id, content, msg_id=msg_id, **options)
     except Exception as e:
         log.warning(f'发送重启完成消息失败: {e}')
 
@@ -289,7 +281,7 @@ def _bl_lines(lines, bl_map):
 
 @handler(r'^黑名单帮助$', name='黑名单帮助', desc='查看黑名单管理帮助', owner_only=True)
 async def show_blacklist_help(event, match):
-    lines = [f'<@{event.user_id}>', '📖 黑名单管理']
+    lines = ['📖 黑名单管理']
 
     # 用户黑名单
     lines.append('\n━━━ 🚫 用户黑名单 ━━━')
@@ -322,17 +314,17 @@ async def add_blacklist(event, match):
         bot_cfg = cfg.get_bot_config(event.appid)
         owner_ids = bot_cfg.get('owner_ids', []) if bot_cfg else []
         if user_id in owner_ids:
-            return await reply(event, f'<@{event.user_id}>\n无法将主人添加到黑名单')
+            return await reply(event, '无法将主人添加到黑名单')
     except Exception as e:
         log.debug(f'读取主人配置失败: {e}')
 
     bl = get_blacklist_map(event.appid, 'user')
     if user_id in bl:
-        return await reply(event, f'<@{event.user_id}>\n用户 {user_id} 已在黑名单中')
+        return await reply(event, f'用户 {user_id} 已在黑名单中')
     bl[user_id] = reason or None
     if not set_blacklist_map(event.appid, 'user', bl):
-        return await reply(event, f'<@{event.user_id}>\n写入配置失败，无法操作黑名单')
-    await reply(event, f'<@{event.user_id}>\n已添加用户 {user_id} 到黑名单' + (f'，理由：{reason}' if reason else ''))
+        return await reply(event, '写入配置失败，无法操作黑名单')
+    await reply(event, f'已添加用户 {user_id} 到黑名单' + (f'，理由：{reason}' if reason else ''))
 
 
 @handler(
@@ -345,11 +337,11 @@ async def remove_blacklist(event, match):
     user_id = match.group(1)
     bl = get_blacklist_map(event.appid, 'user')
     if user_id not in bl:
-        return await reply(event, f'<@{event.user_id}>\n用户 {user_id} 不在黑名单中')
+        return await reply(event, f'用户 {user_id} 不在黑名单中')
     del bl[user_id]
     if not set_blacklist_map(event.appid, 'user', bl):
-        return await reply(event, f'<@{event.user_id}>\n写入配置失败，无法操作黑名单')
-    await reply(event, f'<@{event.user_id}>\n已移除用户 {user_id}')
+        return await reply(event, '写入配置失败，无法操作黑名单')
+    await reply(event, f'已移除用户 {user_id}')
 
 
 # ==================== 群黑名单 ====================
@@ -366,11 +358,11 @@ async def add_group_blacklist(event, match):
     reason = (match.group(2) or '').strip()
     bl = get_blacklist_map(event.appid, 'group')
     if group_id in bl:
-        return await reply(event, f'<@{event.user_id}>\n群组 {group_id} 已在群黑名单中')
+        return await reply(event, f'群组 {group_id} 已在群黑名单中')
     bl[group_id] = reason or None
     if not set_blacklist_map(event.appid, 'group', bl):
-        return await reply(event, f'<@{event.user_id}>\n写入配置失败，无法操作黑名单')
-    await reply(event, f'<@{event.user_id}>\n已添加群组 {group_id} 到群黑名单' + (f'，理由：{reason}' if reason else ''))
+        return await reply(event, '写入配置失败，无法操作黑名单')
+    await reply(event, f'已添加群组 {group_id} 到群黑名单' + (f'，理由：{reason}' if reason else ''))
 
 
 @handler(
@@ -383,8 +375,8 @@ async def remove_group_blacklist(event, match):
     group_id = match.group(1)
     bl = get_blacklist_map(event.appid, 'group')
     if group_id not in bl:
-        return await reply(event, f'<@{event.user_id}>\n群组 {group_id} 不在群黑名单中')
+        return await reply(event, f'群组 {group_id} 不在群黑名单中')
     del bl[group_id]
     if not set_blacklist_map(event.appid, 'group', bl):
-        return await reply(event, f'<@{event.user_id}>\n写入配置失败，无法操作黑名单')
-    await reply(event, f'<@{event.user_id}>\n已移除群组 {group_id}')
+        return await reply(event, '写入配置失败，无法操作黑名单')
+    await reply(event, f'已移除群组 {group_id}')

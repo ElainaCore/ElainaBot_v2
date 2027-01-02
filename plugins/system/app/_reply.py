@@ -1,8 +1,33 @@
 from collections import OrderedDict
 from time import monotonic
 
+from core.base.config import cfg
+
 _RETRY_NOTICE_INTERVAL = 10.0
 _retry_notice_times: OrderedDict[tuple, float] = OrderedDict()
+
+
+def use_markdown(appid):
+    return cfg.get_bot_setting(appid, 'message.use_markdown', True)
+
+
+def code_block(appid, text, language):
+    return f'```{language}\n{text}\n```' if use_markdown(appid) else text
+
+
+def blockquote(appid, text):
+    return '> ' + text.replace('\n', '\n> ') if use_markdown(appid) else text
+
+
+def format_message(appid, user_id, content, *, mention_sep='\n', buttons=None):
+    """仅在 Markdown 下添加系统插件的提及和按钮，消息类型交给框架决定。"""
+    options = {'skip_suffix': True}
+    if use_markdown(appid):
+        if user_id and mention_sep is not None:
+            content = f'<@{user_id}>{mention_sep}{content}'
+        if buttons:
+            options['buttons'] = buttons
+    return content, options
 
 
 def _allow_retry_notice(event):
@@ -22,15 +47,10 @@ def _allow_retry_notice(event):
     return True
 
 
-async def reply(event, content=None, *, retry_notice=False, **kwargs):
+async def reply(event, content, *, sender=None, retry_notice=False, mention_sep='\n', buttons=None):
     if retry_notice and not _allow_retry_notice(event):
         return None
-    kwargs['skip_suffix'] = True
-    return await event.reply(content, **kwargs)
-
-
-async def sender_reply(sender, event, content=None, *, retry_notice=False, **kwargs):
-    if retry_notice and not _allow_retry_notice(event):
-        return None
-    kwargs['skip_suffix'] = True
-    return await sender.reply(event, content, **kwargs)
+    content, options = format_message(event.appid, event.user_id, content, mention_sep=mention_sep, buttons=buttons)
+    if sender is not None:
+        return await sender.reply(event, content, **options)
+    return await event.reply(content, **options)
