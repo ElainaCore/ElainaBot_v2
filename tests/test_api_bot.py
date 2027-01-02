@@ -176,15 +176,39 @@ class TestAdminRestart:
         module.reply = AsyncMock()
         return module
 
-    @pytest.mark.parametrize('action', ['restart_bot', 'update_framework'])
-    async def test_missing_app_replaces_process(self, admin, action):
-        event = SimpleNamespace(user_id='user', message_id='msg', appid='bot', is_group=False)
+    @pytest.fixture
+    def updater(self, admin):
         updater = Mock(current_version='v1')
         updater.get_progress.return_value = {}
         updater.check_for_updates = AsyncMock(return_value={'has_update': True, 'latest_version': 'v2'})
         updater.fetch_changelog = AsyncMock(return_value=[])
         updater.update_to_version = AsyncMock(return_value={'success': True})
         admin._get_framework_updater = lambda: updater
+        return updater
+
+    @pytest.mark.parametrize(('command', 'skip_backup'), [('框架更新', True), ('框架备份更新', False)])
+    async def test_update_command_backup_policy(self, admin, updater, command, skip_backup):
+        from core.plugin import decorators
+
+        action, = [h for h in decorators._pending_handlers if h['compiled'].fullmatch(command)]
+        assert action['owner_only']
+        admin._request_restart = AsyncMock()
+        await action['func'](SimpleNamespace(user_id='user'), action['compiled'].fullmatch(command))
+        updater.update_to_version.assert_awaited_once_with('v2', skip_backup=skip_backup)
+        assert ('不备份' if skip_backup else '先备份') in admin.reply.await_args.args[1]
+        admin._request_restart.assert_awaited_once()
+
+    async def test_backup_failure_does_not_restart_or_fall_back(self, admin, updater):
+        updater.update_to_version.return_value = {'success': False, 'message': '更新失败: 备份失败'}
+        admin._request_restart = AsyncMock()
+        await admin.backup_update_framework(SimpleNamespace(user_id='user'), None)
+        updater.update_to_version.assert_awaited_once_with('v2', skip_backup=False)
+        admin._request_restart.assert_not_awaited()
+        assert admin.reply.await_args.args[1].endswith('❌ 更新失败: 备份失败')
+
+    @pytest.mark.parametrize('action', ['restart_bot', 'update_framework'])
+    async def test_missing_app_replaces_process(self, admin, updater, action):
+        event = SimpleNamespace(user_id='user', message_id='msg', appid='bot', is_group=False)
         await getattr(admin, action)(event, None)
         admin.stop_child_processes.assert_called_once_with()
         admin.os.execv.assert_called_once_with(sys.executable, [sys.executable, *sys.argv])
